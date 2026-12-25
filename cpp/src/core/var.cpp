@@ -80,6 +80,20 @@ const char* Var::typeName(Type t)
     return "?";
 }
 
+bool Var::isEmpty() const
+{
+    switch (_type) {
+        case NONE:     return true;
+        case STRING:   return !_storage._str || _storage._str->value.empty();
+        case BIN:      return !_storage._bin || _storage._bin->value.empty();
+        case LIST:     return !_storage._list || _storage._list->empty();
+        case DICT:     return !_storage._dict || _storage._dict->empty();
+        case CALLABLE: return !_storage._callable || !(*_storage._callable);
+        case CUSTOM:   return !_storage._custom || !_storage._custom->value.has_value();
+        default:       return false;
+    }
+}
+
 // construction
 
 Var::Var() : _type(NONE), _storage{} { _storage._int = 0; }

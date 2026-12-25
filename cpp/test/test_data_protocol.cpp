@@ -747,3 +747,48 @@ VE_TEST(data_protocol_reorder_op) {
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), service::ERR_NOT_FOUND);
     }
 }
+
+VE_TEST(data_protocol_empty_children_array_and_error_payload_preserved) {
+    Data root("root");
+    root.set("leaf", 1);
+    service::Session session(&root, &root);
+
+    // 1. op::children on empty/leaf node serializes children as [] (not null).
+    {
+        Pipeline pipe;
+        pipe.contextData()->set("op", "children");
+        pipe.contextData()->at("params")->set("path", "leaf");
+        runEnvelope(&session, pipe);
+        VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
+        std::string json = schema::fromNode<schema::JsonS>(pipe.contextData(), schema::JsonS::compact());
+        VE_ASSERT(json.find("\"children\": []") != std::string::npos);
+    }
+
+    // 2. Failed command that writes structured details to out keeps `data` in reply.
+    command::reg("_test.fail_with_data", [](Data*, Data*, Data* out) -> Result {
+        out->set("exit_code", 2);
+        out->set("stderr", "disk full");
+        return Result::fail(-1, "process exited");
+    });
+    command::reg("_test.fail_empty", [](Data*, Data*, Data*) -> Result {
+        return Result::fail(-1, "plain error");
+    });
+
+    {
+        Pipeline pipe;
+        pipe.contextData()->set("cmd", "_test.fail_with_data");
+        runEnvelope(&session, pipe);
+        VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), -1);
+        VE_ASSERT_EQ(pipe.contextData()->get("message").toString(), std::string("process exited"));
+        VE_ASSERT(pipe.contextData()->find("data") != nullptr);
+        VE_ASSERT_EQ(pipe.contextData()->get("data/exit_code").toInt(), 2);
+        VE_ASSERT_EQ(pipe.contextData()->get("data/stderr").toString(), std::string("disk full"));
+    }
+    {
+        Pipeline pipe;
+        pipe.contextData()->set("cmd", "_test.fail_empty");
+        runEnvelope(&session, pipe);
+        VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), -1);
+        VE_ASSERT(pipe.contextData()->find("data") == nullptr);
+    }
+}

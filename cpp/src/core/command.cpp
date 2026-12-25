@@ -274,12 +274,27 @@ const Asset* outputSchema(const Asset* instr, const Asset* root, int depth)
     return resolveSchema(schema, root ? root : shardRoot(instr), depth);
 }
 
+static void collectLocalRefs(const Data* node, std::vector<std::string>& queue,
+                             std::unordered_set<std::string>& seen)
+{
+    if (!node) return;
+    if (const Data* ref_d = node->find("$ref")) {
+        const std::string ref = ref_d->get().toString();
+        if (ref.size() > 2 && ref[0] == '#' && ref[1] == '/') {
+            std::string p = ref.substr(2);
+            if (seen.insert(p).second) queue.push_back(std::move(p));
+        }
+    }
+    for (const Data* ch : *node) {
+        if (ch && ch->name() != "$ref") collectLocalRefs(ch, queue, seen);
+    }
+}
+
 void resolveSchemas(Data* d, const Asset* root, int depth)
 {
     if (!d || !root || depth <= 0) return;
 
-    // Expand only the schema slots used by command instructions. Do not walk
-    // into property trees (those may contain nested $ref for documentation).
+    // 1. Expand top-level $ref on input_schema / output_schema in place.
     auto expand = [&](const char* slot) {
         Data* slot_d = d->find(slot);
         if (!slot_d || slot_d->find("properties")) return;
@@ -293,6 +308,23 @@ void resolveSchemas(Data* d, const Asset* root, int depth)
     };
     expand("input_schema");
     expand("output_schema");
+
+    // 2. Collect transitive nested local refs (e.g. #/definitions/... inside
+    //    properties/items/oneOf) and attach them under d so describe output is
+    //    self-contained without dangling pointers.
+    std::vector<std::string> queue;
+    std::unordered_set<std::string> seen;
+    collectLocalRefs(d->find("input_schema"), queue, seen);
+    collectLocalRefs(d->find("output_schema"), queue, seen);
+
+    for (std::size_t i = 0; i < queue.size(); ++i) {
+        const std::string& path = queue[i];
+        const Asset* target = root->find(path);
+        if (!target) continue;
+        Data* dst = d->at(path);
+        dst->fromAsset(target);
+        collectLocalRefs(dst, queue, seen);
+    }
 }
 
 } // namespace command

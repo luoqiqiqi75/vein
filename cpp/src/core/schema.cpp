@@ -237,7 +237,7 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options)
     // Otherwise => Dict
     Var::DictV dict;
     const Var self_val = d->get();
-    if (!self_val.isNull()) {
+    if (!self_val.isNull() && !((self_val.isDict() || self_val.isList()) && self_val.isEmpty())) {
         dict["_value"] = self_val;
     }
 
@@ -329,6 +329,7 @@ static void varToDataImpl(const Var& var, Data* d)
     if (!d) return;
 
     if (var.type() == Var::DICT) {
+        d->set(Var(Var::DictV{}));
         auto& dict = var.toDict();
         for (auto& kv : dict) {
             if (kv.first == "_value") {
@@ -345,6 +346,7 @@ static void varToDataImpl(const Var& var, Data* d)
                 if (!c) continue;
 
                 if (kv.second.type() == Var::LIST) {
+                    c->set(Var(Var::ListV{}));
                     for (auto& elem : kv.second.toList()) {
                         varToDataImpl(elem, c->append());
                     }
@@ -354,6 +356,7 @@ static void varToDataImpl(const Var& var, Data* d)
             }
         }
     } else if (var.type() == Var::LIST) {
+        d->set(Var(Var::ListV{}));
         auto& list = var.toList();
         for (auto& elem : list) {
             varToDataImpl(elem, d->append());

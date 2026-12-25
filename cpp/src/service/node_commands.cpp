@@ -117,6 +117,7 @@ static Result children(Data* ctx, Data* params, Data* out)
     const bool with_value = params->get("value").toBool(false);
     const bool with_meta  = params->get("meta").toBool(false);
     Data* list = out->at("children");
+    list->set(Var(Var::ListV{}));
     auto entries = target->childEntries(offset, limit);
     if (entries.empty()) return Result::ok();
     list->reserve(entries.sizeAsInt(), 0);
@@ -271,6 +272,7 @@ static Result unsubscribe(Data* ctx, Data* params, Data*)
 static Result commandList(Data*, Data*, Data* data)
 {
     Data* commands = data->at("commands");
+    commands->set(Var(Var::ListV{}));
     for (const auto& key : command::factory().keys()) {
         Data* item = commands->append();
         item->set("name", key);
@@ -347,9 +349,21 @@ CmdRef resolveCmd(Data* ctx)
     return {nullptr, {}};
 }
 
+static bool isEmptyReplyData(const Data* d, bool is_batch)
+{
+    if (!d) return true;
+    if (!is_batch) return d->empty() && d->get().isNull();
+    if (!d->get().isNull()) return false;
+    for (auto* c : *d) {
+        if (c && (!c->empty() || !c->get().isNull())) return false;
+    }
+    return true;
+}
+
 static bool formatReply(Data* ctx, const Result& result)
 {
     if (result.isAccepted()) return false;
+    const bool is_batch = ctx->find("batch") != nullptr;
     ctx->erase("op");
     ctx->erase("cmd");
     ctx->erase("batch");
@@ -357,7 +371,9 @@ static bool formatReply(Data* ctx, const Result& result)
     ctx->erase("async");
     ctx->set("code", static_cast<std::int64_t>(result.code()));
     if (result.isError()) {
-        ctx->erase("data");
+        if (Data* d = ctx->find("data"); d && isEmptyReplyData(d, is_batch)) {
+            ctx->erase("data");
+        }
         if (!result.message().empty())
             ctx->set("message", result.message());
     }

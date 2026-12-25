@@ -525,6 +525,7 @@ public:
     OrderedHashMap(const Vector<K>& keys, const Vector<V>& values) { this->fromKVVectors(keys, values); }
 
     using ImplBase::has;
+    bool empty() const { return this->is_empty(); }
 };
 
 template<typename T>

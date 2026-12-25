@@ -148,6 +148,7 @@ struct NodeHttpServer::Private
             auto sv = subPath(path, isLong ? 6 : 2);
             if (sv.empty()) {
                 Data list;
+                list.set(Var(Var::ListV{}));
                 for (const auto& m : asset::mounts()) list.append()->set(m);
                 rep.fillJson(schema::fromData<schema::JsonS>(&list, schema::JsonS::compact()));
                 return;

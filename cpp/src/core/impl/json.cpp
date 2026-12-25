@@ -188,7 +188,8 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
     }
 
     const Var self_val = d->get();
-    const bool hasVal = !self_val.isNull();
+    const bool hasVal = !self_val.isNull()
+        && !((self_val.isDict() || self_val.isList()) && self_val.isEmpty());
     out += "{" + nl;
     Strings names;
     Hash<const NodeT*> first_by_name;
@@ -371,6 +372,7 @@ static void importObjectField(Data* d, const std::string& key, simdjson::ondeman
 
     auto ct = child_val.type().value();
     if (ct == simdjson::ondemand::json_type::array) {
+        c->set(Var(Var::ListV{}));
         for (auto elem : child_val.get_array()) {
             auto* slot = c->append();
             domToData(elem.value(), slot);
@@ -385,10 +387,12 @@ static void domToData(simdjson::ondemand::value val, Data* d)
 {
     auto t = val.type().value();
     if (t == simdjson::ondemand::json_type::object) {
+        d->set(Var(Var::DictV{}));
         for (auto field : val.get_object()) {
             importObjectField(d, std::string(field.unescaped_key().value()), field.value());
         }
     } else if (t == simdjson::ondemand::json_type::array) {
+        d->set(Var(Var::ListV{}));
         for (auto elem : val.get_array()) {
             auto* c = d->append();
             domToData(elem.value(), c);

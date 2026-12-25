@@ -1061,7 +1061,7 @@ class Data:
         if visible[0]._name == "":
             return [c.to_native(next_depth, auto_ignore) for c in visible]
         out: Dict[str, Any] = {}
-        if self._value is not None:
+        if self._value is not None and not (isinstance(self._value, (dict, list)) and not self._value):
             out["_value"] = self._value
         seen: Set[str] = set()
         anon_tail: List[Any] = []
@@ -1387,6 +1387,7 @@ class Data:
 def _native_to_data(name: str, obj: Any) -> Data:
     node = Data(name)
     if isinstance(obj, dict):
+        node._value = {}
         ch_list: List[Data] = []
         for k, v in obj.items():
             ks = str(k)
@@ -1407,6 +1408,7 @@ def _native_to_data(name: str, obj: Any) -> Data:
             node._index_dirty = True
             node._has_overlap = True
     elif isinstance(obj, list):
+        node._value = []
         ch_list = []
         for v in obj:
             ch = _native_to_data("", v)

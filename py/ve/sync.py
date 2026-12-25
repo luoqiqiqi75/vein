@@ -154,6 +154,8 @@ class SyncHub:
                     fail: Dict[str, Any] = {"code": code}
                     if step.get("message"):
                         fail["message"] = step["message"]
+                    if "data" in step and step["data"] is not None:
+                        fail["data"] = step["data"]
                     if req_id is not None:
                         fail["id"] = req_id
                     return fail
@@ -277,7 +279,7 @@ class SyncHub:
             inc_meta = bool(params.get("meta", False))
             entries = node.child_entries(offset, limit)
             if not entries:
-                return {"code": 0, "data": {"children": None}}
+                return {"code": 0, "data": {"children": []}}
             items: List[Dict[str, Any]] = []
             for k, ch in entries:
                 item: Dict[str, Any] = {"key": k}

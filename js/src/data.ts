@@ -963,7 +963,10 @@ export class Data {
       return visible.map((c) => c.toNative(nextDepth, autoIgnore));
     }
     const out: Record<string, unknown> = {};
-    if (this.#value !== null && this.#value !== undefined) {
+    const selfVal = this.#value;
+    const emptyHolder = (Array.isArray(selfVal) && selfVal.length === 0)
+      || (selfVal !== null && typeof selfVal === "object" && !(selfVal instanceof Uint8Array) && Object.keys(selfVal).length === 0);
+    if (selfVal !== null && selfVal !== undefined && !emptyHolder) {
       out._value = this.#value;
     }
     const seen = new Set<string>();
@@ -1290,8 +1293,10 @@ export class Data {
 function nativeToData(name: string, obj: unknown): Data {
   const node = new Data(name);
   if (Array.isArray(obj)) {
+    node.set([]);
     for (const item of obj) node.insert(nativeToData("", item));
   } else if (obj !== null && typeof obj === "object" && !(obj instanceof Uint8Array)) {
+    node.set({});
     for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
       if (k === "_value") {
         node.set(v === undefined ? null : v);

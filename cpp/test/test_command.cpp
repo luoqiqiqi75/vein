@@ -729,3 +729,53 @@ VE_TEST(result_convert_from_node_defaults_missing_fields)
     VE_ASSERT_EQ(target.code(), Result::FAILED);
     VE_ASSERT_EQ(target.message(), std::string());
 }
+
+VE_TEST(describe_resolves_transitive_nested_definitions)
+{
+    auto& f = command::factory();
+    VE_ASSERT(f.mount("_test_nested_defs", schema::toAsset<schema::JsonS>(R"({
+        "definitions": {
+            "pose": {
+                "type": "object",
+                "properties": {
+                    "frame": { "$ref": "#/definitions/frame_id" },
+                    "next":  { "$ref": "#/definitions/tree_node" }
+                }
+            },
+            "frame_id": { "type": "string", "enum": ["base", "tool"] },
+            "tree_node": {
+                "type": "object",
+                "properties": {
+                    "child": { "$ref": "#/definitions/tree_node" }
+                }
+            },
+            "unused_def": { "type": "integer" }
+        },
+        "move": {
+            "instruction": {
+                "description": "Move with nested refs",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "$ref": "#/definitions/pose" }
+                    }
+                }
+            }
+        }
+    })")));
+
+    bool checked = false;
+    VE_ASSERT(command::withInstruction(f, "_test_nested_defs.move",
+        [&](const Asset* instr, const Asset* root) {
+            Data out;
+            out.fromAsset(instr);
+            command::resolveSchemas(&out, root);
+            VE_ASSERT(out.find("definitions/pose/properties/frame/$ref") != nullptr);
+            VE_ASSERT(out.find("definitions/frame_id/type") != nullptr);
+            VE_ASSERT(out.find("definitions/tree_node/properties/child/$ref") != nullptr);
+            VE_ASSERT(out.find("definitions/unused_def") == nullptr);
+            checked = true;
+        }));
+    VE_ASSERT(checked);
+    VE_ASSERT(f.unmount("_test_nested_defs"));
+}

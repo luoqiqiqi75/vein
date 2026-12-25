@@ -181,7 +181,7 @@ export class SyncHub {
         const children = node.childEntries(Number(p.offset ?? 0), Number(p.limit ?? -1)).map(({key, data}) => ({
           key, ...(p.value ? {value: data.get()} : {}), ...(p.meta ? meta(data) : {}),
         }));
-        return {code: 0, data: {children: children.length ? children : null}};
+        return {code: 0, data: {children}};
       }
       case "erase":
         if (!path) return error("cannot erase root");

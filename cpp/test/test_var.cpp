@@ -725,3 +725,20 @@ VE_TEST(convert_enum_stream_adl_and_fallback) {
     oss << Var(42);
     VE_ASSERT_EQ(oss.str(), "42");
 }
+
+VE_TEST(var_is_empty_and_dict_empty) {
+    Var::DictV d;
+    VE_ASSERT(d.empty());
+    VE_ASSERT(Var().isEmpty());
+    VE_ASSERT(Var("").isEmpty());
+    VE_ASSERT(!Var("a").isEmpty());
+    VE_ASSERT(Var(Bytes{}).isEmpty());
+    VE_ASSERT(Var(Var::ListV{}).isEmpty());
+    VE_ASSERT(!Var(Var::ListV{Var(1)}).isEmpty());
+    VE_ASSERT(Var(Var::DictV{}).isEmpty());
+    d["k"] = Var(1);
+    VE_ASSERT(!d.empty());
+    VE_ASSERT(!Var(d).isEmpty());
+    VE_ASSERT(!Var(0).isEmpty());
+    VE_ASSERT(!Var(false).isEmpty());
+}

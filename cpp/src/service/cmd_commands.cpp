@@ -289,6 +289,7 @@ static Result search(Data* ctx, Data* in, Data* out)
     collect(start, o, paths);
 
     Data* matches = out->at("matches");
+    matches->set(Var(Var::ListV{}));
     for (auto& p : paths) matches->append()->set(p);
     out->set("count", static_cast<int64_t>(paths.size()));
     return Result::ok();
