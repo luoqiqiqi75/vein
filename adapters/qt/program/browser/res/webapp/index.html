@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>veQtBrowser</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #1a1a2e; color: #eee;
+    display: flex; flex-direction: column; align-items: center;
+    min-height: 100vh; padding: 40px 20px;
+  }
+  h1 { font-size: 2rem; margin-bottom: 8px; color: #e94560; }
+  .subtitle { color: #888; margin-bottom: 32px; }
+  .card {
+    background: #16213e; border-radius: 12px; padding: 24px;
+    width: 100%; max-width: 720px; margin-bottom: 16px;
+    box-shadow: 0 4px 24px rgba(0,0,0,.3);
+  }
+  .card h2 { font-size: 1rem; color: #e94560; margin-bottom: 12px; }
+  #status { color: #0f3460; font-weight: 600; }
+  #status.online { color: #4ecca3; }
+  #status.offline { color: #e94560; }
+  button {
+    background: #e94560; color: #fff; border: none;
+    padding: 10px 20px; border-radius: 8px; cursor: pointer;
+    font-size: 0.9rem; margin-right: 8px; margin-top: 8px;
+  }
+  button:hover { opacity: 0.85; }
+  #log {
+    background: #0f3460; border-radius: 8px; padding: 12px;
+    font-family: monospace; font-size: 0.85rem; color: #aaa;
+    max-height: 160px; overflow-y: auto; white-space: pre-wrap;
+    margin-top: 12px;
+  }
+  /* --- tree --- */
+  .tree, .tree ul { list-style: none; }
+  .tree ul { margin-left: 18px; border-left: 1px solid #1a1a2e; padding-left: 6px; }
+  .tree { font-family: monospace; font-size: 0.9rem; max-height: 480px; overflow-y: auto; }
+  .tree .row {
+    display: flex; align-items: center; gap: 6px;
+    padding: 3px 4px; border-radius: 4px; cursor: default;
+  }
+  .tree .row:hover { background: #1a1a2e; }
+  .tree .caret {
+    width: 14px; flex: none; text-align: center; cursor: pointer;
+    color: #e94560; user-select: none; font-size: 0.75rem;
+  }
+  .tree .caret.leaf { color: #444; cursor: default; }
+  .tree .name { color: #4ecca3; flex: none; }
+  .tree .name.anon { color: #888; font-style: italic; }
+  .tree .val { color: #ccc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tree .val.flash { color: #ffd166; transition: color 0.2s; }
+  .tree .badge {
+    color: #666; font-size: 0.75rem; flex: none; margin-left: auto;
+  }
+  .tree .empty { color: #666; font-style: italic; padding: 3px 4px; }
+</style>
+</head>
+<body>
+
+<h1>Vein Browser</h1>
+<p class="subtitle">ve::Data tree - live data viewer</p>
+
+<div class="card">
+  <h2>Connection</h2>
+  <p>WebSocket: <span id="status" class="offline">Disconnected</span></p>
+</div>
+
+<div class="card">
+  <h2>Data Tree</h2>
+  <ul id="tree" class="tree">
+    <li class="empty">Connect to load nodes...</li>
+  </ul>
+  <button onclick="reloadRoot()">Refresh</button>
+  <button onclick="testSet()">Set Test Value</button>
+</div>
+
+<div class="card">
+  <h2>Log</h2>
+  <div id="log"></div>
+</div>
+
+<script>
+function log(msg) {
+  var el = document.getElementById('log');
+  el.textContent += new Date().toLocaleTimeString() + '  ' + msg + '\n';
+  el.scrollTop = el.scrollHeight;
+}
+
+function updateStatus(online) {
+  var el = document.getElementById('status');
+  el.textContent = online ? 'Connected' : 'Disconnected';
+  el.className = online ? 'online' : 'offline';
+}
+
+const watchedLeaves = new Map();
+let client;
+
+function fmtValue(v) {
+  if (v === undefined) return '';
+  var s = JSON.stringify(v);
+  return s.length > 80 ? s.slice(0, 77) + '...' : s;
+}
+
+function setRowValue(path, value) {
+  const entry = watchedLeaves.get(path);
+  if (!entry) return;
+  entry.span.textContent = fmtValue(value);
+  entry.span.classList.add('flash');
+  setTimeout(function() { entry.span.classList.remove('flash'); }, 400);
+}
+
+async function watchLeaf(path, span) {
+  if (watchedLeaves.has(path)) return;
+  const entry = { span };
+  watchedLeaves.set(path, entry);
+  try {
+    const stop = await client.subscribe(path, setRowValue, { depth: 0 });
+    // A refresh or collapse can happen before the subscribe reply arrives.
+    if (watchedLeaves.get(path) === entry) entry.stop = stop;
+    else await stop();
+  } catch (error) {
+    if (watchedLeaves.get(path) === entry) watchedLeaves.delete(path);
+    log('Subscribe ' + path + ' failed: ' + error.message);
+  }
+}
+
+function unwatchPrefix(prefix = '') {
+  for (const [path, entry] of watchedLeaves) {
+    if (!prefix || path === prefix || path.startsWith(prefix + '/')) {
+      watchedLeaves.delete(path);
+      if (entry.stop) entry.stop().catch(error => log(error.message));
+    }
+  }
+}
+
+// One tree row. info comes from children(value, meta): {key, value, type, count}.
+function makeNodeLi(parentPath, info) {
+  var path = parentPath ? parentPath + '/' + info.key : info.key;
+  var li = document.createElement('li');
+  var row = document.createElement('div');
+  row.className = 'row';
+
+  var caret = document.createElement('span');
+  caret.className = 'caret';
+  var expandable = info.count > 0;
+  caret.textContent = expandable ? '▶' : '·';
+  if (!expandable) caret.classList.add('leaf');
+  row.appendChild(caret);
+
+  var name = document.createElement('span');
+  name.className = 'name' + (info.key.charAt(0) === '#' ? ' anon' : '');
+  name.textContent = info.key;
+  row.appendChild(name);
+
+  var val = document.createElement('span');
+  val.className = 'val';
+  if (info.type !== 'Null') val.textContent = fmtValue(info.value);
+  row.appendChild(val);
+
+  if (expandable) {
+    var badge = document.createElement('span');
+    badge.className = 'badge';
+    badge.textContent = info.count;
+    row.appendChild(badge);
+  }
+
+  li.appendChild(row);
+
+  if (expandable) {
+    var ul = document.createElement('ul');
+    ul.style.display = 'none';
+    li.appendChild(ul);
+    caret.onclick = function() {
+      var open = ul.style.display !== 'none';
+      if (open) {
+        ul.style.display = 'none';
+        caret.textContent = '▶';
+        unwatchPrefix(path);
+        ul.replaceChildren();
+        return;
+      }
+      ul.style.display = '';
+      caret.textContent = '▼';
+      loadChildren(path, ul);
+    };
+  } else if (info.type !== 'Null') {
+    // Leaf with value: watch it for live updates
+    watchLeaf(path, val);
+  }
+
+  return li;
+}
+
+// Lazy-load one level: one children() call carries keys, values and counts.
+function loadChildren(path, ul) {
+  ul.textContent = '';
+  const request = ul.request = Symbol();
+  client.children(path, { value: true, meta: true }).then(function(children) {
+    if (!ul.isConnected || ul.style.display === 'none' || ul.request !== request) return;
+    if (children.length === 0) {
+      var li = document.createElement('li');
+      li.className = 'empty';
+      li.textContent = '(no children)';
+      ul.appendChild(li);
+      return;
+    }
+    children.forEach(function(c) {
+      ul.appendChild(makeNodeLi(path, c));
+    });
+  }).catch(function(err) {
+    log('Load ' + (path || '/') + ' failed: ' + err.message);
+  });
+}
+
+function reloadRoot() {
+  if (!client?.connected) {
+    log('Not connected');
+    return;
+  }
+  unwatchPrefix();
+  loadChildren('', document.getElementById('tree'));
+  log('Tree reloaded');
+}
+
+function testSet() {
+  if (!client?.connected) {
+    log('Not connected');
+    return;
+  }
+  var ts = new Date().toISOString();
+  client.set('browser/test', ts).then(function() {
+    log('Set browser/test = ' + ts);
+  }).catch(function(err) {
+    log('Set failed: ' + err.message);
+  });
+}
+
+const wsPort = Number(new URLSearchParams(location.hash.slice(1)).get('ws')) || 12100;
+window._ve_ws_url = 'ws://127.0.0.1:' + wsPort;
+
+function veServiceCallback(svc) {
+  client = svc;
+  log('veservice connected');
+  updateStatus(true);
+  client.onDisconnect = () => {
+    watchedLeaves.clear();
+    updateStatus(false);
+  };
+  reloadRoot();
+}
+</script>
+<script src="veservice.js"></script>
+
+</body>
+</html>

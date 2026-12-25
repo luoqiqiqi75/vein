@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local · Vein examples</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./demo.css">
+<header><strong>ve</strong> Vein examples</header>
+<h1>A local counter</h1>
+<p>A command updates a Data node. Its change listener redraws the number. Everything happens in this tab.</p>
+<nav aria-label="Choose an example">
+  <a href="index.html" aria-current="page">Local</a>
+  <a href="veservice.html">veservice</a>
+  <a href="rpc.html">ve.rpc</a>
+</nav>
+<main>
+  <code>system/tick</code>
+  <section aria-label="Counter">
+    <output aria-label="Current tick">–</output>
+    <button disabled>Advance +1</button>
+  </section>
+  <small aria-live="polite">Build the JS package before opening this page.</small>
+</main>
+<footer>Try editing the command in index.html and reload.</footer>
+<script src="./demo.js"></script>
+<script type="module">
+  import ve from "../../js/dist/index.js";
+
+  const tick = ve.d("system/tick");
+  tick.set(0);
+  tick.onChanged(event => demo.show(event.value));
+  demo.show(tick.get());
+
+  ve.cmd.reg("system.advance", () => {
+    tick.set(tick.get() + 1);
+    return {tick: tick.get()};
+  });
+  demo.ready(() => ve.cmd.run("system.advance"), "Local Data · No server required");
+</script>
+</html>

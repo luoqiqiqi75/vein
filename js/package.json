@@ -1,0 +1,61 @@
+{
+  "name": "@vein/core",
+  "version": "3.1.0",
+  "description": "Vein TypeScript runtime, service client, Node.js server and optional React hooks",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./veservice": {
+      "types": "./dist/veservice.d.ts",
+      "import": "./dist/veservice.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    }
+  },
+  "scripts": {
+    "build:service": "node scripts/service.mjs && tsc -p tsconfig.service.json",
+    "build": "npm run build:service && tsc",
+    "typecheck": "npm run build:service && tsc --noEmit",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0",
+    "ws": "^8.21.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "ws": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/react": "^19.0.0",
+    "@types/ws": "^8.18.2",
+    "typescript": "^5.7.0",
+    "ws": "^8.21.0"
+  },
+  "license": "MIT",
+  "files": [
+    "dist",
+    "veservice.js"
+  ]
+}

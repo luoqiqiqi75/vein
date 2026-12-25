@@ -1,0 +1,73 @@
+cmake_minimum_required(VERSION 3.15)
+
+set(VE_NAME Vein)
+set(VE_NAMESPACE ve)
+
+project(${VE_NAME} VERSION 3.1.0 LANGUAGES CXX)
+
+message(STATUS "")
+message(STATUS "${VE_NAME} CMake Begin  ========================")
+message(STATUS "${VE_NAME} Version: ${PROJECT_VERSION}")
+message(STATUS "Compiler: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+
+# --- CMake module path ---
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+
+# --- Local overrides (gitignored, per-developer) — before ve_compile so e.g. VE_FORCE_DEBUG_INFO applies ---
+file(GLOB VE_LOCAL_CMAKE_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/cmake/_*.cmake")
+foreach(VE_LOCAL_CMAKE_FILE ${VE_LOCAL_CMAKE_FILES})
+    include(${VE_LOCAL_CMAKE_FILE})
+    get_filename_component(_fname ${VE_LOCAL_CMAKE_FILE} NAME)
+    message(STATUS "Loaded local config: cmake/${_fname}")
+endforeach()
+
+include(${VE_NAMESPACE}_compile)
+include(${VE_NAMESPACE}_common)
+
+# --- Bundled dependencies (header-only, always available) ---
+include(${VE_NAMESPACE}_deps)
+
+message(STATUS "")
+message(STATUS "BUILD_SHARED_LIBS = ${BUILD_SHARED_LIBS}")
+
+# ==========================================================================
+# Install option (must be set before subdirs that use it)
+# ==========================================================================
+option(VE_INSTALL "Install VE library, headers and CMake config" OFF)
+
+# ==========================================================================
+# cpp/ - pure C++ base library -> libve
+# ==========================================================================
+add_subdirectory(cpp)
+
+# ==========================================================================
+# Test option - build core unit tests (pure C++, no dependencies beyond libve)
+# ==========================================================================
+option(VE_BUILD_TEST     "Build core unit tests (ve_test)"              ON)
+option(VE_BUILD_MCP "Build the standalone C++ MCP bridge" OFF)
+
+if(VE_BUILD_TEST)
+    enable_testing()
+    add_subdirectory(cpp/test)
+endif()
+
+add_subdirectory(cpp/program)
+
+option(VE_BUILD_EXAMPLES "Build the local and server examples" OFF)
+if(VE_BUILD_EXAMPLES)
+    add_subdirectory(examples)
+endif()
+
+option(VE_BUILD_QT "Build the Qt adapter" OFF)
+option(VE_BUILD_ROS "Build the ROS 2 adapter" OFF)
+if(VE_BUILD_QT)
+    add_subdirectory(adapters/qt)
+endif()
+if(VE_BUILD_ROS)
+    add_subdirectory(adapters/ros)
+endif()
+
+if(VE_INSTALL)
+    include(cmake/ve_install.cmake)
+endif()

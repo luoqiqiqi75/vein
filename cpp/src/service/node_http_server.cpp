@@ -1,0 +1,281 @@
+// node_http_server.cpp - ve::service::NodeHttpServer
+//
+// Short routes (GET only, read-only, never auto-create): /d, /a, /cmd
+// Long routes  (GET + POST / PUT / DELETE):              /data, /asset, /command
+// Envelope & health:                                     POST /ve, GET /health
+#include "ve/service/node_service.h"
+
+#include "ve/core/asset.h"
+#include "ve/core/command.h"
+#include "ve/core/pipeline.h"
+#include "ve/core/schema.h"
+
+#include "node_commands.h"
+#include "node_server_util.h"
+#include "src/transport/http_server.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+
+namespace ve {
+namespace service {
+
+static constexpr char HTTP_KEY_SEP = ':';
+
+static bool matchPrefix(std::string_view path, std::string_view prefix)
+{
+    if (path.size() < prefix.size()) return false;
+    if (path.substr(0, prefix.size()) != prefix) return false;
+    return path.size() == prefix.size() || path[prefix.size()] == '/';
+}
+
+static std::string_view subPath(std::string_view full, std::size_t prefixLen)
+{
+    full.remove_prefix((std::min)(prefixLen, full.size()));
+    if (!full.empty() && full.front() == '/') full.remove_prefix(1);
+    return full;
+}
+
+static std::string_view queryParam(std::string_view query, std::string_view key)
+{
+    while (!query.empty()) {
+        auto amp = query.find('&');
+        auto part = query.substr(0, amp);
+        query = (amp == std::string_view::npos) ? std::string_view{} : query.substr(amp + 1);
+        auto eq = part.find('=');
+        if (eq != std::string_view::npos && part.substr(0, eq) == key) return part.substr(eq + 1);
+    }
+    return {};
+}
+
+static bool queryFlag(std::string_view query, std::string_view key)
+{
+    auto v = queryParam(query, key);
+    return v == "1" || v == "true";
+}
+
+struct NodeHttpServer::Private
+{
+    Data*       root = nullptr;
+    std::string host;
+    uint16_t    port = 12000;
+
+    transport::HttpServer server{serverRuntime().nextLoop()};
+    std::chrono::steady_clock::time_point startTime;
+    ConnectionLoops<NodeConnection> connections{"node.http"};
+
+    static void replyResult(const Result& r, Data* payload, transport::HttpResponse& rep)
+    {
+        Data proto_d;
+        convert::parse(r, proto_d);
+        proto_d.at("data")->copy(payload);
+        int status = r.isAccepted() ? HTTP_STATUS_ACCEPTED : HTTP_STATUS_OK;
+        rep.fillJson(schema::fromData<schema::JsonS>(&proto_d, schema::JsonS::compact()), status);
+    }
+
+    static void execute(Pipeline pipe, const std::shared_ptr<Session>& session,
+                        transport::HttpResponse& rep, bool notFoundAs404 = false)
+    {
+        const bool background = pipe.contextData()->get("async").toBool(false);
+        Result result = executeNodeRequest(pipe, session, [&rep, notFoundAs404](const Data& data) {
+            int st = data.get("accepted").toBool(false) ? HTTP_STATUS_ACCEPTED
+                : (notFoundAs404 && data.get("code").toInt() == ERR_NOT_FOUND) ? HTTP_STATUS_NOT_FOUND
+                : HTTP_STATUS_OK;
+            rep.fillJson(schema::fromData<schema::JsonS>(&data, schema::JsonS::compact()), st);
+        }, false);
+        if (!background && result.isAccepted()) {
+            rep.fillJson("{\"code\":" + std::to_string(result.code()) + "}", HTTP_STATUS_ACCEPTED);
+        }
+    }
+
+    void handleRequest(const transport::HttpRequest& req, transport::HttpResponse& rep,
+                       const std::shared_ptr<NodeConnection>& state)
+    {
+        const auto path = req.path();
+        const auto method = req.method;
+
+        // 1. Health
+        if (method == HTTP_GET && path == "/health") {
+            auto elapsed = std::chrono::steady_clock::now() - startTime;
+            auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+            rep.fillJson("{\"status\":\"ok\",\"uptime_s\":" + std::to_string(seconds) + "}");
+            return;
+        }
+
+        // 2. Data: /d (GET read-only) & /data (GET / PUT / POST / DELETE)
+        if (method == HTTP_GET && (matchPrefix(path, "/d") || matchPrefix(path, "/data"))) {
+            const std::size_t pfx = matchPrefix(path, "/data") ? 5 : 2;
+            auto sv = subPath(path, pfx);
+            const Data* tar = sv.empty() ? root : root->find(sv, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            if (!tar) {
+                rep.fillJson("{\"error\":\"data not found\"}", HTTP_STATUS_NOT_FOUND);
+                return;
+            }
+            rep.fillJson(schema::fromData<schema::JsonS>(tar, schema::JsonS::compact()));
+            return;
+        }
+        if ((method == HTTP_PUT || method == HTTP_POST) && matchPrefix(path, "/data")) {
+            Data tmp;
+            if (!schema::toData<schema::JsonS>(&tmp, req.body)) {
+                rep.fillJson("{\"error\":\"invalid json\"}", HTTP_STATUS_BAD_REQUEST);
+                return;
+            }
+            auto sv = subPath(path, 5);
+            Data* tar = sv.empty() ? root : root->atPath(sv, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            tar->copy(&tmp, method == HTTP_PUT ? Data::COPY_DEFAULT : Data::COPY_STRICT);
+            rep.fillJson("");
+            return;
+        }
+        if (method == HTTP_DELETE && matchPrefix(path, "/data")) {
+            auto sv = subPath(path, 5);
+            if (sv.empty()) {
+                rep.fillJson("{\"error\":\"cannot delete root\"}", HTTP_STATUS_FORBIDDEN);
+                return;
+            }
+            Data* tar = root->find(sv, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            if (!tar || !tar->parent() || !tar->parent()->remove(tar)) {
+                rep.fillJson("{\"error\":\"data not found\"}", HTTP_STATUS_NOT_FOUND);
+                return;
+            }
+            rep.fillJson("");
+            return;
+        }
+
+        // 3. Asset: /a (GET read-only, default JSON) & /asset (GET default .bin / PUT / POST / DELETE)
+        if (method == HTTP_GET && (matchPrefix(path, "/a") || matchPrefix(path, "/asset"))) {
+            const bool isLong = matchPrefix(path, "/asset");
+            auto sv = subPath(path, isLong ? 6 : 2);
+            if (sv.empty()) {
+                Data list;
+                for (const auto& m : asset::mounts()) list.append()->set(m);
+                rep.fillJson(schema::fromData<schema::JsonS>(&list, schema::JsonS::compact()));
+                return;
+            }
+            auto fmt = queryParam(req.query(), "format");
+            const bool asBin = fmt.empty() ? isLong : (fmt == "bin");
+            const bool gz = queryFlag(req.query(), "compress");
+            bool found = asset::with(sv, [&](Asset* a) {
+                Data tmp;
+                tmp.fromAsset(a);
+                if (asBin) {
+                    auto raw = Asset::fromData(&tmp, false, false).toBytes(gz);
+                    rep.fillText(std::string(reinterpret_cast<const char*>(raw.data()), raw.size()),
+                                 HTTP_STATUS_OK, "application/octet-stream");
+                } else {
+                    rep.fillJson(schema::fromData<schema::JsonS>(&tmp, schema::JsonS::compact()));
+                }
+            }, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            if (!found) rep.fillJson("{\"error\":\"asset not found\"}", HTTP_STATUS_NOT_FOUND);
+            return;
+        }
+        if ((method == HTTP_PUT || method == HTTP_POST) && matchPrefix(path, "/asset") && path.size() > 6) {
+            auto sv = subPath(path, 6);
+            const auto& body = req.body;
+            const bool isBin = (body.size() >= 4 && std::memcmp(body.data(), "VEBN", 4) == 0)
+                            || (body.size() >= 2 && static_cast<uint8_t>(body[0]) == 0x1F && static_cast<uint8_t>(body[1]) == 0x8B);
+            Asset::Pack pack;
+            Data tmp;
+            if (isBin) pack = Asset::fromBytes(body.data(), body.size());
+            else if (schema::toData<schema::JsonS>(&tmp, body)) pack = Asset::fromData(&tmp, false, false);
+            if (!sv.empty() && pack && asset::mount(sv, std::move(pack)))
+                rep.fillJson("");
+            else
+                rep.fillJson("{\"error\":\"invalid asset\"}", HTTP_STATUS_BAD_REQUEST);
+            return;
+        }
+        if (method == HTTP_DELETE && matchPrefix(path, "/asset") && path.size() > 6) {
+            auto sv = subPath(path, 6);
+            if (!sv.empty() && asset::unmount(sv)) rep.fillJson("");
+            else rep.fillJson("{\"error\":\"asset not found\"}", HTTP_STATUS_NOT_FOUND);
+            return;
+        }
+
+        // 4. Command: /cmd (GET read-only) & /command (GET + POST execute)
+        if (method == HTTP_GET && (matchPrefix(path, "/cmd") || matchPrefix(path, "/command"))) {
+            const std::size_t pfx = matchPrefix(path, "/command") ? 8 : 4;
+            auto name = subPath(path, pfx);
+            Pipeline pipe;
+            pipe.contextData()->set("op", name.empty() ? "commands" : "describe");
+            if (!name.empty()) pipe.contextData()->at("params")->set("name", std::string(name));
+            execute(std::move(pipe), state->session, rep, !name.empty());
+            return;
+        }
+        if (method == HTTP_POST && matchPrefix(path, "/command") && path.size() > 8) {
+            Pipeline pipe;
+            pipe.contextData()->set("cmd", std::string(subPath(path, 8)));
+            std::string body = req.body.empty() ? "{}" : req.body;
+            if (!schema::toData<schema::JsonS>(pipe.contextData()->at("params"), body)) {
+                replyResult(Result::fail(ERR_INVALID, "bad request"), nullptr, rep);
+                return;
+            }
+            pipe.contextData()->set("async", queryFlag(req.query(), "async"));
+            execute(std::move(pipe), state->session, rep);
+            return;
+        }
+
+        // 5. Envelope: POST /ve
+        if (method == HTTP_POST && path == "/ve") {
+            Pipeline pipe;
+            if (!schema::toData<schema::JsonS>(pipe.contextData(), req.body)) {
+                replyResult(Result::fail(ERR_INVALID, "invalid JSON"), nullptr, rep);
+                return;
+            }
+            execute(std::move(pipe), state->session, rep);
+            return;
+        }
+
+        rep.fillJson("{\"error\":\"not found\"}", HTTP_STATUS_NOT_FOUND);
+    }
+};
+
+NodeHttpServer::NodeHttpServer(const Data* config_d) : _p(std::make_unique<Private>())
+{
+    _p->root = ve::d(config_d->get("root").toString("/"));
+    _p->host = config_d->get("host").toString("0.0.0.0");
+    _p->port = config_d->get("port").toInt(0);
+}
+
+NodeHttpServer::~NodeHttpServer()
+{
+    stop();
+}
+
+bool NodeHttpServer::start()
+{
+    _p->startTime = std::chrono::steady_clock::now();
+
+    _p->server.onConnect = [this](const hv::SocketChannelPtr& ch) {
+        auto state = std::make_shared<NodeConnection>();
+        state->session = std::make_shared<Session>(_p->root, _p->root);
+        if (!_p->connections.add(connectionKey(ch), std::move(state))) {
+            ch->close(false);
+        }
+    };
+    _p->server.onClose = [this](const hv::SocketChannelPtr& ch) {
+        _p->connections.remove(connectionKey(ch));
+    };
+    _p->server.onRequest = [this](const hv::SocketChannelPtr& ch, transport::HttpRequest&& req) {
+        postHttpRequest(_p->server, _p->connections.get(connectionKey(ch)), ch, std::move(req),
+            [this](const transport::HttpRequest& r, transport::HttpResponse& rep,
+                   const std::shared_ptr<NodeConnection>& state) {
+                _p->handleRequest(r, rep, state);
+            });
+    };
+
+    return _p->server.start(_p->host, _p->port);
+}
+
+void NodeHttpServer::stop(bool wait)
+{
+    _p->server.stop();
+    _p->connections.stop(wait);
+}
+
+bool NodeHttpServer::isRunning() const
+{
+    return _p->server.isRunning();
+}
+
+} // namespace service
+} // namespace ve

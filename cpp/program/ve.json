@@ -1,0 +1,8 @@
+{
+  "app": "ve",
+  "log": {
+    "level": "info"
+  },
+  "version": 2,
+  "plugins": []
+}

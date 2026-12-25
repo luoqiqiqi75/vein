@@ -1,0 +1,51 @@
+{
+  "app": "veqtbrowser",
+  "log": { "level": "info" },
+  "version": 2,
+
+  "plugins": [
+    { "path": "libveqt.dll" },
+    { "path": "veqtbrowser.dll" }
+  ],
+
+  "modules": {
+    "ve": {
+      "server": {
+        "terminal": { "repl": { "enable": false }, "ai": { "enable": false } },
+        "bin": { "tcp": { "enable": false } },
+        "node": {
+          "http": { "enable": false },
+          "tcp": { "enable": false },
+          "udp": { "enable": false },
+          "ws": { "enable": true }
+        },
+        "static": {
+          "enable": true,
+          "config": {
+            "mounts": [
+              {
+                "prefix": "/",
+                "root": "./webapp",
+                "spa_fallback": true
+              }
+            ]
+          }
+        }
+      },
+      "qt": {
+        "config": {
+          "app_type": "gui",
+          "attr": {
+            "ShareOpenGLContexts": true
+          }
+        },
+        "launch": {
+          "config": {
+            "type": "qml",
+            "main_qml": "qrc:/qml/Main.qml"
+          }
+        }
+      }
+    }
+  }
+}

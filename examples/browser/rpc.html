@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ve.rpc · Vein examples</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./demo.css">
+<header><strong>ve</strong> Vein examples</header>
+<h1>A synchronized counter</h1>
+<p>RPC discovers the command and keeps a local Data node in sync. The view reads the same node after every update.</p>
+<nav aria-label="Choose an example">
+  <a href="index.html">Local</a>
+  <a href="veservice.html">veservice</a>
+  <a href="rpc.html" aria-current="page">ve.rpc</a>
+</nav>
+<main>
+  <code>system/tick</code>
+  <section aria-label="Counter">
+    <output aria-label="Current tick">–</output>
+    <button disabled>Advance +1</button>
+  </section>
+  <small aria-live="polite">Connecting to the example server…</small>
+</main>
+<footer>
+  <span>Server</span>
+  <a id="shared" href="?">Node.js or Python · 12199</a>
+  <a id="cpp" href="?cpp">C++ · 12198</a>
+</footer>
+<script src="./demo.js"></script>
+<script type="module">
+  import ve from "../../js/dist/index.js";
+
+  try {
+    const link = await ve.rpc.connect(demo.url, {reconnect: false});
+    link.onStateChange(connected => {
+      if (!connected) demo.fail(new Error("Disconnected"));
+    });
+    await link.subscribe("system/tick", {depth: 0});
+    const tick = ve.d("system/tick");
+    tick.onChanged(event => demo.show(event.value));
+    demo.show(tick.get());
+    demo.ready(async () => {
+      const result = await ve.cmd.run("system.advance");
+      if (!result.isSuccess()) throw new Error(result.message);
+    });
+  } catch (error) {
+    demo.fail(error);
+  }
+</script>
+</html>

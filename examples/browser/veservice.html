@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>veservice · Vein examples</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="./demo.css">
+<header><strong>ve</strong> Vein examples</header>
+<h1>A plain WebSocket client</h1>
+<p>The page receives a number in a callback. Open the RPC example in a second tab and advance the same counter from either side.</p>
+<nav aria-label="Choose an example">
+  <a href="index.html">Local</a>
+  <a href="veservice.html" aria-current="page">veservice</a>
+  <a href="rpc.html">ve.rpc</a>
+</nav>
+<main>
+  <code>system/tick</code>
+  <section aria-label="Counter">
+    <output aria-label="Current tick">–</output>
+    <button disabled>Advance +1</button>
+  </section>
+  <small aria-live="polite">Connecting to the example server…</small>
+</main>
+<footer>
+  <span>Server</span>
+  <a id="shared" href="?">Node.js or Python · 12199</a>
+  <a id="cpp" href="?cpp">C++ · 12198</a>
+</footer>
+<script src="./demo.js"></script>
+<script>
+  // Define the callback before loading the standalone script. No npm build needed.
+  window._ve_ws_url = demo.url;
+  window.veServiceCallback = async client => {
+    try {
+      await client.subscribe("system/tick", (path, value) => demo.show(value), {
+        depth: 0, immediate: true,
+      });
+      demo.ready(() => client.command("system.advance"));
+    } catch (error) {
+      demo.fail(error);
+    }
+  };
+</script>
+<script src="../../js/veservice.js"></script>
+<script>
+  window.veService.onDisconnect = demo.fail;
+</script>
+</html>

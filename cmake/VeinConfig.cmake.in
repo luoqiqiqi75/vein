@@ -1,0 +1,34 @@
+# VeinConfig.cmake — created by ve_install.cmake for find_package(Vein)
+# Creates imported target Vein::ve. Requires simdjson.
+
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+find_dependency(simdjson REQUIRED)
+
+# CMake helpers (ve_collect_resources / ve_embed_files) for downstream targets.
+include("${CMAKE_CURRENT_LIST_DIR}/ve_common.cmake" OPTIONAL)
+
+if(NOT TARGET Vein::ve)
+  add_library(Vein::ve SHARED IMPORTED GLOBAL)
+  set_target_properties(Vein::ve PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
+    INTERFACE_LINK_LIBRARIES "simdjson::simdjson"
+  )
+  if(WIN32)
+    set_target_properties(Vein::ve PROPERTIES
+      IMPORTED_IMPLIB "${PACKAGE_PREFIX_DIR}/lib/@CMAKE_IMPORT_LIBRARY_PREFIX@@VE_CORE_LIBRARY@@CMAKE_IMPORT_LIBRARY_SUFFIX@"
+      IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/bin/@VE_CORE_LIBRARY@@CMAKE_SHARED_LIBRARY_SUFFIX@"
+    )
+  else()
+    set_target_properties(Vein::ve PROPERTIES
+      IMPORTED_LOCATION "${PACKAGE_PREFIX_DIR}/lib/@CMAKE_SHARED_LIBRARY_PREFIX@@VE_CORE_LIBRARY@@CMAKE_SHARED_LIBRARY_SUFFIX@"
+    )
+  endif()
+  if(UNIX AND NOT APPLE)
+    find_dependency(Threads REQUIRED)
+    set_target_properties(Vein::ve PROPERTIES
+      INTERFACE_LINK_LIBRARIES "simdjson::simdjson;Threads::Threads"
+    )
+  endif()
+endif()

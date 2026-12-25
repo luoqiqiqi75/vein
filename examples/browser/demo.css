@@ -1,0 +1,41 @@
+* { box-sizing: border-box }
+:root {
+  color-scheme: light;
+  font: 16px/1.55 system-ui, sans-serif;
+  color: #182f34;
+  background: #f2f5f3;
+}
+body { width: min(92%, 610px); margin: clamp(2rem, 10vh, 7rem) auto }
+header, nav, section, footer { display: flex; align-items: center; gap: 12px }
+header { font-size: 15px; font-weight: 600; color: #556767 }
+header strong {
+  font: bold italic 21px Georgia, serif;
+  padding: 6px 10px;
+  color: white;
+  background: #066854;
+  border-radius: 10px 10px 10px 2px;
+}
+h1 { font-size: clamp(28px, 6vw, 40px); line-height: 1.18; letter-spacing: -.04em; margin: 36px 0 12px }
+p { color: #4d6064; margin: 0 0 28px }
+nav { gap: 4px; border-bottom: 1px solid #ccd9d4 }
+a { color: #096752; text-underline-offset: .22em }
+nav a { padding: 10px 14px; color: #516765; text-decoration: none; border-bottom: 3px solid transparent }
+nav a:hover, nav [aria-current] { border-color: #08775d; color: #075541 }
+nav [aria-current] { font-weight: 650 }
+main { margin: 26px 0 16px; padding: clamp(20px, 6vw, 36px); background: white; border-radius: 16px; border: 1px solid #d7e3dc }
+code, output { font-family: ui-monospace, Consolas, monospace }
+code { color: #136352 }
+section, footer { justify-content: space-between; flex-wrap: wrap }
+output { font-size: clamp(48px, 15vw, 86px); line-height: 1.2; letter-spacing: -.06em; overflow-wrap: anywhere }
+button { padding: 13px 19px; border: 0; border-radius: 9px; color: white; background: #086652; font: 600 16px system-ui; cursor: pointer }
+button:hover { background: #004f40 }
+button:disabled { opacity: .5; cursor: default }
+small { display: block; margin-top: 24px; border-top: 1px solid #e4ede8; padding-top: 16px; color: #49655e; overflow-wrap: anywhere }
+small[role=alert] { color: #aa3422 }
+footer { font-size: 14px; color: #506561 }
+footer [aria-current] { font-weight: 650; text-decoration: none }
+@media (max-width: 380px) { nav a { padding: 9px } }
+@media (max-width: 460px) {
+  footer { gap: 4px 10px }
+  footer span { flex-basis: 100% }
+}

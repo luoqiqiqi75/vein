@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "veservice"
+version = "3.1.0"
+description = "Vein native Python runtime and service clients"
+requires-python = ">=3.10"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "Thilo and contributors"}]
+
+[project.optional-dependencies]
+ws = ["websockets>=10"]
+server = ["fastapi>=0.110", "uvicorn>=0.25", "websockets>=10"]
+test = ["pytest>=7", "httpx>=0.27", "fastapi>=0.110", "uvicorn>=0.25", "websockets>=10"]
+
+[tool.setuptools.packages.find]
+include = ["ve", "ve.*", "veservice", "veservice.*"]
+namespaces = false
