@@ -1,5 +1,6 @@
 // node_ws_server.cpp - per-connection JSON WebSocket execution
 #include "ve/service/node_service.h"
+#include "ve/core/impl/json.h"
 #include "node_server_util.h"
 #include "src/transport/ws_server.h"
 
@@ -8,6 +9,7 @@ namespace service {
 
 struct NodeWsServer::Private
 {
+    Data* node = nullptr;
     Data* root = nullptr;
     std::string host;
     uint16_t port = 12100;
@@ -15,11 +17,13 @@ struct NodeWsServer::Private
     ConnectionLoops<NodeConnection> connections{"node.ws"};
 };
 
-NodeWsServer::NodeWsServer(const Data* config_d) : _p(std::make_unique<Private>())
+NodeWsServer::NodeWsServer(Data* node) : _p(std::make_unique<Private>())
 {
-    _p->root = ve::d(config_d->get("root").toString("/"));
-    _p->host = config_d->get("host").toString("0.0.0.0");
-    _p->port = config_d->get("port").toInt(0);
+    _p->node = node;
+    _p->root = ve::d(node->get("config/root").toString("/"));
+    _p->host = node->get("config/host").toString("0.0.0.0");
+    if (_p->host.empty()) _p->host = "0.0.0.0";
+    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
 }
 
 NodeWsServer::~NodeWsServer() { stop(); }
@@ -31,14 +35,16 @@ bool NodeWsServer::start()
         std::weak_ptr<NodeConnection> weak_state = state;
         std::weak_ptr<hv::SocketChannel> weak_ch = ch;
         state->session = std::make_shared<Session>(_p->root, _p->root,
-            [this, weak_state, weak_ch](std::string message) {
+            [this, weak_state, weak_ch](const Var& event) {
                 sendIfConnected(weak_state, [&] {
-                    _p->server.sendText(weak_ch, message);
+                    _p->server.sendText(weak_ch, impl::json::stringify(event));
                 });
             });
         if (!_p->connections.add(connectionKey(ch), std::move(state))) {
             ch->close(false);
+            return;
         }
+        _p->node->set("runtime/connections", _p->connections.count());
     };
     _p->server.onMessage = [this](const hv::SocketChannelPtr& ch, std::string_view data) {
         auto state = _p->connections.get(connectionKey(ch));
@@ -55,18 +61,31 @@ bool NodeWsServer::start()
     };
     _p->server.onClose = [this](const hv::SocketChannelPtr& ch) {
         _p->connections.remove(connectionKey(ch));
+        _p->node->set("runtime/connections", _p->connections.count());
     };
-    return _p->server.start(_p->host, _p->port);
+    if (!_p->server.start(_p->host, _p->port)) {
+        _p->node->set("runtime/listening", false);
+        _p->node->set("runtime/connections", 0);
+        return false;
+    }
+    const uint16_t bound = _p->server.localPort();
+    _p->node->set("runtime/host", _p->host);
+    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
+    _p->node->set("runtime/listening", true);
+    _p->node->set("runtime/connections", 0);
+    return true;
 }
 
 void NodeWsServer::stop(bool wait)
 {
+    const bool was_running = _p->server.isRunning();
     _p->server.stop();
     _p->connections.stop(wait);
+    if (was_running) {
+        _p->node->set("runtime/listening", false);
+        _p->node->set("runtime/connections", 0);
+    }
 }
-
-bool NodeWsServer::isRunning() const { return _p->server.isRunning(); }
-int NodeWsServer::connectionCount() const { return _p->connections.count(); }
 
 } // namespace service
 } // namespace ve

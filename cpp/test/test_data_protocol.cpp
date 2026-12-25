@@ -5,6 +5,7 @@
 #include <ve/core/data.h>
 #include <ve/core/command.h>
 #include <ve/core/factory.h>
+#include <ve/core/loop.h>
 #include <ve/core/schema.h>
 #include <ve/core/pipeline.h>
 #include <ve/core/res.h>
@@ -493,8 +494,8 @@ VE_TEST(data_dispatch_watch_with_session_pushes) {
     root.set("watch/me", 1);
 
     std::string lastPush;
-    service::Session session(&root, &root, [&](std::string msg) {
-        lastPush = std::move(msg);
+    service::Session session(&root, &root, [&](const Var& msg) {
+        lastPush = impl::json::stringify(msg);
     });
 
     // subscribe
@@ -546,8 +547,8 @@ VE_TEST(data_subscribe_uses_signal_value_for_shallow_or_leaf) {
                 });
 
                 std::vector<std::string> pushes;
-                service::Session session(&root, &root, [&](std::string msg) {
-                    pushes.push_back(std::move(msg));
+                service::Session session(&root, &root, [&](const Var& msg) {
+                    pushes.push_back(impl::json::stringify(msg));
                 });
                 Pipeline pipe;
                 pipe.contextData()->set("op", "subscribe");
@@ -592,8 +593,8 @@ VE_TEST(data_subscribe_preserves_signal_value_types) {
             target->silent(false);
         });
         std::string push;
-        service::Session session(&root, &root, [&](std::string msg) {
-            push = std::move(msg);
+        service::Session session(&root, &root, [&](const Var& msg) {
+            push = impl::json::stringify(msg);
         });
         Pipeline pipe;
         pipe.contextData()->set("op", "subscribe");
@@ -617,8 +618,8 @@ VE_TEST(data_subscribe_manual_trigger_keeps_current_value) {
         old_v = ov;
     });
     std::string push;
-    service::Session session(&root, &root, [&](std::string msg) {
-        push = std::move(msg);
+    service::Session session(&root, &root, [&](const Var& msg) {
+        push = impl::json::stringify(msg);
     });
     Pipeline subscribe;
     subscribe.contextData()->set("op", "subscribe");
@@ -642,8 +643,8 @@ VE_TEST(data_session_disconnect_isolated_from_subscriber) {
     root.set("watch/me", 1);
 
     std::string subscriberPush;
-    service::Session subscriber(&root, &root, [&](std::string msg) {
-        subscriberPush = std::move(msg);
+    service::Session subscriber(&root, &root, [&](const Var& msg) {
+        subscriberPush = impl::json::stringify(msg);
     });
 
     {
@@ -656,8 +657,8 @@ VE_TEST(data_session_disconnect_isolated_from_subscriber) {
 
     std::string disconnectedPush;
     {
-        service::Session disconnectedClient(&root, &root, [&](std::string msg) {
-            disconnectedPush = std::move(msg);
+        service::Session disconnectedClient(&root, &root, [&](const Var& msg) {
+            disconnectedPush = impl::json::stringify(msg);
         });
         Pipeline pipe;
         pipe.contextData()->set("op", "subscribe");
@@ -791,4 +792,90 @@ VE_TEST(data_protocol_empty_children_array_and_error_payload_preserved) {
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), -1);
         VE_ASSERT(pipe.contextData()->find("data") == nullptr);
     }
+}
+
+VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
+    Data root("root");
+    root.set("sensor/temp", 20);
+    root.set("sensor/deep/x", 1);
+
+    EventLoop connLoop("test.sub.conn");
+    VE_ASSERT(connLoop.start());
+
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::vector<Var> events;
+    std::atomic<bool> wrongThread{false};
+    const auto publisherTid = std::this_thread::get_id();
+
+    {
+        service::Session session(&root, &root, [&](const Var& ev) {
+            if (loop::current() != &connLoop || std::this_thread::get_id() == publisherTid) {
+                wrongThread.store(true, std::memory_order_relaxed);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                events.push_back(ev);
+            }
+            cv.notify_all();
+        });
+        session.event_loop = &connLoop;
+
+        // Subscribe to leaf value
+        {
+            Pipeline pipe;
+            pipe.contextData()->set("op", "subscribe");
+            pipe.contextData()->at("params")->set("path", "sensor/temp");
+            runEnvelope(&session, pipe);
+            VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
+        }
+        // Subscribe to subtree with depth=1
+        {
+            Pipeline pipe;
+            pipe.contextData()->set("op", "subscribe");
+            pipe.contextData()->at("params")->set("path", "sensor");
+            pipe.contextData()->at("params")->set("depth", 1);
+            runEnvelope(&session, pipe);
+            VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
+        }
+
+        // Publish on main thread (not connLoop)
+        root.set("sensor/temp", 42);
+        root.find("sensor")->trigger<Data::DATA_CHANGED>(Var(), Var());
+
+        std::unique_lock<std::mutex> lk(mtx);
+        VE_ASSERT(cv.wait_for(lk, std::chrono::seconds(2), [&] { return events.size() >= 2; }));
+        VE_ASSERT(!wrongThread.load());
+
+        const auto& ev0 = events[0].toDict();
+        VE_ASSERT_EQ(ev0.value("event").toString(), std::string("data.changed"));
+        VE_ASSERT_EQ(ev0.value("path").toString(), std::string("sensor/temp"));
+        VE_ASSERT_EQ(ev0.value("data").toInt(), 42);
+
+        const auto& ev1 = events[1].toDict();
+        VE_ASSERT_EQ(ev1.value("event").toString(), std::string("data.changed"));
+        VE_ASSERT_EQ(ev1.value("path").toString(), std::string("sensor"));
+        const Var treeVar = ev1.value("data");
+        VE_ASSERT(treeVar.isDict());
+        const auto& tree = treeVar.toDict();
+        VE_ASSERT_EQ(tree.value("temp").toInt(), 42);
+        // depth=1 includes immediate child `deep` but does not recurse into `deep/x`
+        VE_ASSERT(tree.has("deep"));
+        const Var deepVar = tree.value("deep");
+        VE_ASSERT(!deepVar.isDict() || !deepVar.toDict().has("x"));
+    }
+
+    // After Session destruction, further writes must not trigger callbacks
+    const size_t before = events.size();
+    root.set("sensor/temp", 99);
+    std::promise<void> flush;
+    auto fut = flush.get_future();
+    connLoop.post([&] { flush.set_value(); });
+    VE_ASSERT(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        VE_ASSERT_EQ(events.size(), before);
+    }
+
+    connLoop.stop();
 }

@@ -8,20 +8,12 @@
 // shared EventLoopThreadPool plus every server wrapper constructed on it.
 #pragma once
 
+#include "ve/core/data.h"
 #include "ve/core/loop.h"
 #include "../transport/runtime.h"
 #include "../transport/http_server.h"
 
-#include <atomic>
-#include <functional>
-#include <future>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
-#include <string>
-#include <unordered_map>
-#include <utility>
-#include <vector>
 
 namespace ve {
 namespace service {
@@ -30,8 +22,8 @@ class ServerRuntime
 {
     struct Resource
     {
-        std::shared_ptr<void> keepAlive;
-        std::function<void()> requestStop;
+        std::shared_ptr<void> keep_alive;
+        std::function<void()> request_stop;
     };
 
 public:
@@ -80,7 +72,7 @@ public:
         }
 
         for (auto& resource : resources) {
-            if (resource.requestStop) resource.requestStop();
+            if (resource.request_stop) resource.request_stop();
         }
         _pool.stop(true);
     }
@@ -146,6 +138,7 @@ struct ExecutionConnection
     std::unique_ptr<EventLoop> loop;
     std::atomic<bool> connected{true};
 
+    void bindLoop() {}
     void waitAsync() {}
 };
 
@@ -169,6 +162,7 @@ public:
     {
         state->loop = std::make_unique<EventLoop>(_name + "." + std::to_string(key));
         if (!state->loop->start()) return false;
+        state->bindLoop();
         std::lock_guard<std::mutex> lock(_mutex);
         _states.emplace(key, std::move(state));
         return true;
@@ -191,6 +185,7 @@ public:
         auto state = factory();
         state->loop = std::make_unique<EventLoop>(_name + "." + std::to_string(key));
         if (!state->loop->start()) return nullptr;
+        state->bindLoop();
         std::lock_guard<std::mutex> lock(_mutex);
         auto [it, inserted] = _states.emplace(key, state);
         if (!inserted) {

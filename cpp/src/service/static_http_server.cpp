@@ -108,6 +108,8 @@ static std::string readFileBytes(const std::filesystem::path& filepath)
 
 struct StaticServer::Private
 {
+    Data* node = nullptr;
+    std::string host = "0.0.0.0";
     uint16_t port = 12400;
     transport::HttpProxyServer server{serverRuntime().nextLoop()};
     uint64_t maxRequestBodyBytes = 64ull * 1024 * 1024;
@@ -243,13 +245,16 @@ bool StaticServer::Private::tryServeFile(const Mount& mount, const std::string& 
 // StaticServer
 // ============================================================================
 
-StaticServer::StaticServer(const Data* config_d)
+StaticServer::StaticServer(Data* node)
     : _p(std::make_unique<Private>())
 {
-    _p->port = static_cast<uint16_t>(config_d->get("port").toInt(12400));
-    const auto maxBody = config_d->get("max_request_body_bytes").toInt64(64ll * 1024 * 1024);
-    _p->maxRequestBodyBytes = static_cast<uint64_t>((std::max)(int64_t{0}, maxBody));
-    if (const Data* mounts = config_d->find("mounts")) {
+    _p->node = node;
+    _p->host = node->get("config/host").toString("0.0.0.0");
+    if (_p->host.empty()) _p->host = "0.0.0.0";
+    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(12400));
+    const auto max_body = node->get("config/max_request_body_bytes").toInt64(64ll * 1024 * 1024);
+    _p->maxRequestBodyBytes = static_cast<uint64_t>((std::max)(int64_t{0}, max_body));
+    if (const Data* mounts = node->find("config/mounts")) {
         for (const Data* mount : mounts->children()) {
             const auto prefix = mount->get("prefix").toString("/");
             addMount(prefix, mount->get("root").toString(),
@@ -395,18 +400,23 @@ bool StaticServer::start()
             });
     };
 
-    return _p->server.start("0.0.0.0", _p->port);
+    if (!_p->server.start(_p->host, _p->port)) {
+        _p->node->set("runtime/listening", false);
+        return false;
+    }
+    const uint16_t bound = _p->server.localPort();
+    _p->node->set("runtime/host", _p->host);
+    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
+    _p->node->set("runtime/listening", true);
+    return true;
 }
 
 void StaticServer::stop(bool wait)
 {
+    const bool was_running = _p->server.isRunning();
     _p->server.stop();
     _p->connections.stop(wait);
-}
-
-bool StaticServer::isRunning() const
-{
-    return _p->server.isRunning();
+    if (was_running) _p->node->set("runtime/listening", false);
 }
 
 } // namespace service

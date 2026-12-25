@@ -33,6 +33,10 @@
 #undef ERROR
 #endif
 
+#ifndef _WIN32
+#include <fcntl.h>
+#endif
+
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -52,6 +56,32 @@ inline void silenceLog()
 {
     static std::once_flag once;
     std::call_once(once, [] { hlog_disable(); });
+}
+
+inline void setCloseOnExec(int fd) noexcept
+{
+    if (fd < 0) return;
+#ifdef _WIN32
+    SetHandleInformation(reinterpret_cast<HANDLE>(static_cast<intptr_t>(fd)), HANDLE_FLAG_INHERIT, 0);
+#else
+    int flags = ::fcntl(fd, F_GETFD);
+    if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+#endif
+}
+
+inline uint16_t socketLocalPort(int fd) noexcept
+{
+    if (fd < 0) return 0;
+    sockaddr_storage ss{};
+    socklen_t len = sizeof(ss);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&ss), &len) != 0) return 0;
+    if (ss.ss_family == AF_INET) {
+        return ntohs(reinterpret_cast<const sockaddr_in*>(&ss)->sin_port);
+    }
+    if (ss.ss_family == AF_INET6) {
+        return ntohs(reinterpret_cast<const sockaddr_in6*>(&ss)->sin6_port);
+    }
+    return 0;
 }
 
 inline bool iequals(std::string_view a, std::string_view b)
@@ -120,6 +150,7 @@ public:
         _server.onConnection = [this](const ChannelPtr& ch) {
             if (!ch) return;
             if (ch->isConnected()) {
+                setCloseOnExec(ch->fd());
                 if (onConnect) onConnect(ch);
             } else {
                 if (onClose) onClose(ch);
@@ -132,15 +163,20 @@ public:
             }
         };
 
-        bool ok = runSync(_loop, [this, &host, port]() -> bool {
+        uint16_t bound = 0;
+        bool ok = runSync(_loop, [this, &host, port, &bound]() -> bool {
             int fd = _server.createsocket(static_cast<int>(port), host.c_str());
             if (fd < 0) return false;
+            setCloseOnExec(fd);
+            bound = socketLocalPort(fd);
             if (_server.startAccept() != 0) {
                 _server.closesocket();
+                bound = 0;
                 return false;
             }
             return true;
         });
+        _bound_port.store(ok ? (bound ? bound : port) : 0, std::memory_order_release);
         _running.store(ok, std::memory_order_release);
         return ok;
     }
@@ -148,6 +184,7 @@ public:
     void stop()
     {
         if (!_running.exchange(false, std::memory_order_acq_rel)) return;
+        _bound_port.store(0, std::memory_order_release);
         runSync(_loop, [this]() {
             _server.closesocket();
             std::vector<ChannelPtr> active;
@@ -163,6 +200,11 @@ public:
     bool isRunning() const noexcept
     {
         return _running.load(std::memory_order_acquire);
+    }
+
+    uint16_t localPort() const noexcept
+    {
+        return _bound_port.load(std::memory_order_acquire);
     }
 
     void send(const std::weak_ptr<hv::SocketChannel>& weakCh, std::string data, bool closeAfter = false)
@@ -194,6 +236,7 @@ private:
     hv::EventLoopPtr                       _loop;
     hv::TcpServerEventLoopTmpl<hv::SocketChannel> _server;
     std::atomic<bool>                      _running{false};
+    std::atomic<uint16_t>                  _bound_port{0};
 };
 
 // ============================================================================
@@ -231,15 +274,20 @@ public:
             onDatagram(peer, std::string_view(static_cast<const char*>(buf->data()), buf->size()));
         };
 
-        bool ok = runSync(_loop, [this, &host, port]() -> bool {
+        uint16_t bound = 0;
+        bool ok = runSync(_loop, [this, &host, port, &bound]() -> bool {
             int fd = _server.createsocket(static_cast<int>(port), host.c_str());
             if (fd < 0) return false;
+            setCloseOnExec(fd);
+            bound = socketLocalPort(fd);
             if (_server.startRecv() != 0) {
                 _server.closesocket();
+                bound = 0;
                 return false;
             }
             return true;
         });
+        _bound_port.store(ok ? (bound ? bound : port) : 0, std::memory_order_release);
         _running.store(ok, std::memory_order_release);
         return ok;
     }
@@ -247,6 +295,7 @@ public:
     void stop()
     {
         if (!_running.exchange(false, std::memory_order_acq_rel)) return;
+        _bound_port.store(0, std::memory_order_release);
         runSync(_loop, [this]() {
             if (_server.channel && _server.channel->isOpened()) {
                 _server.channel->close(false);
@@ -257,6 +306,11 @@ public:
     bool isRunning() const noexcept
     {
         return _running.load(std::memory_order_acquire);
+    }
+
+    uint16_t localPort() const noexcept
+    {
+        return _bound_port.load(std::memory_order_acquire);
     }
 
     void sendTo(sockaddr_u peer, std::string data)
@@ -274,6 +328,7 @@ private:
     hv::EventLoopPtr                              _loop;
     hv::UdpServerEventLoopTmpl<hv::SocketChannel> _server;
     std::atomic<bool>                             _running{false};
+    std::atomic<uint16_t>                         _bound_port{0};
 };
 
 // ============================================================================
@@ -337,6 +392,7 @@ public:
         int initErr = runSync(loop, [client, &host, port]() -> int {
             int fd = client->createsocket(static_cast<int>(port), host.c_str());
             if (fd < 0) return fd;
+            setCloseOnExec(fd);
             int ret = client->startConnect();
             return ret;
         });
@@ -417,6 +473,36 @@ public:
             }
         });
         return true;
+    }
+
+    hv::TimerID setTimeout(int timeoutMs, std::function<void()> cb)
+    {
+        std::shared_ptr<hv::EventLoopThread> thread;
+        {
+            std::lock_guard<std::mutex> lk(_mtx);
+            thread = _thread;
+        }
+        if (!thread || !_connected.load(std::memory_order_acquire)) return INVALID_TIMER_ID;
+        auto loop = thread->loop();
+        if (!loop || !loop->isRunning()) return INVALID_TIMER_ID;
+        const int ms = timeoutMs > 0 ? timeoutMs : 1;
+        return loop->setTimeout(ms, [fn = std::move(cb)](hv::TimerID) {
+            if (fn) fn();
+        });
+    }
+
+    void cancelTimer(hv::TimerID id)
+    {
+        if (id == INVALID_TIMER_ID) return;
+        std::shared_ptr<hv::EventLoopThread> thread;
+        {
+            std::lock_guard<std::mutex> lk(_mtx);
+            thread = _thread;
+        }
+        if (!thread) return;
+        auto loop = thread->loop();
+        if (!loop || !loop->isRunning()) return;
+        loop->killTimer(id);
     }
 
 private:

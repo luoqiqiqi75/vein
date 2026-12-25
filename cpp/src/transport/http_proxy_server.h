@@ -150,6 +150,7 @@ public:
 
     void stop() { _tcp.stop(); }
     bool isRunning() const noexcept { return _tcp.isRunning(); }
+    uint16_t localPort() const noexcept { return _tcp.localPort(); }
 
     void sendResponse(const std::weak_ptr<hv::SocketChannel>& weakCh,
                       const HttpResponse& rep, bool keepAlive, bool headOnly = false)

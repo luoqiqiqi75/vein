@@ -63,6 +63,7 @@ public:
 
     void stop() { _tcp.stop(); }
     bool isRunning() const noexcept { return _tcp.isRunning(); }
+    uint16_t localPort() const noexcept { return _tcp.localPort(); }
 
     static std::string buildServerFrame(std::string_view payload, enum ws_opcode opcode = WS_OPCODE_TEXT)
     {

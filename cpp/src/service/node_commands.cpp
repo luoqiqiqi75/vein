@@ -15,11 +15,6 @@
 namespace ve {
 namespace service {
 
-static std::string toJson(const Data& n)
-{
-    return schema::fromData<schema::JsonS>(&n, schema::JsonS::compact());
-}
-
 static std::string normalizePath(std::string path)
 {
     while (!path.empty() && path.front() == VE_NODE_PATH_SEP) path.erase(path.begin());
@@ -233,17 +228,34 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
     std::string path = normalizePath(params->get("path").toString());
     Data* target = path.empty() ? r : r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
-    int depth = params->get("depth").toInt(-1);
+    const int depth = params->get("depth").toInt(-1);
+    const std::string target_path = target->path(r);
+    auto alive = s->aliveToken();
+    Loop* notify_loop = s->event_loop;
+    auto send_fn = s->send;
 
-    auto emit = [s, r, target, depth](const Var& new_v, const Var&) {
-        Data event;
-        event.set("event", "data.changed");
-        event.set("path", target->path(r));
-        if (depth == 0 || target->empty())
-            event.at("data")->set(new_v);
-        else
-            event.at("data")->copy(target, Data::COPY_DEFAULT, depth);
-        s->send(toJson(event));
+    auto deliver = [r, target_path, depth, alive, send_fn = std::move(send_fn)](const Var& new_v) {
+        if (!alive->load(std::memory_order_acquire)) return;
+        Data* cur = target_path.empty() ? r : r->find(target_path);
+        Var::DictV ev;
+        ev["event"] = Var("data.changed");
+        ev["path"]  = Var(target_path);
+        if (depth == 0 || !cur || cur->empty()) {
+            ev["data"] = new_v;
+        } else {
+            ev["data"] = schema::fromNode<schema::VarS>(cur, schema::VarS::ExportOptions{true, depth});
+        }
+        send_fn(Var(std::move(ev)));
+    };
+
+    auto emit = [notify_loop, alive, deliver](const Var& new_v, const Var&) {
+        if (!alive->load(std::memory_order_acquire)) return;
+        if (notify_loop && loop::current() != notify_loop) {
+            // Keep RT/publisher threads free of tree copies, serialization, and socket I/O.
+            notify_loop->post([deliver, v = new_v]() { deliver(v); });
+            return;
+        }
+        deliver(new_v);
     };
 
     if (params->get("once").toBool(false)) {

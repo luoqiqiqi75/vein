@@ -20,15 +20,22 @@ enum : int {
 
 struct Session : Object
 {
-    using SendFn = std::function<void(std::string)>;
+    using SendFn = std::function<void(const Var&)>;
 
-    Data* root = nullptr;
-    Data* current = nullptr;
-
+    Data*  root = nullptr;
+    Data*  current = nullptr;
+    Loop*  event_loop = nullptr;
     SendFn send;
 
     explicit Session(Data* r_d, Data* c_d, SendFn s = {})
         : Object("_session"), root(r_d), current(c_d), send(std::move(s)) {}
+
+    ~Session() override
+    {
+        _alive->store(false, std::memory_order_release);
+    }
+
+    std::shared_ptr<std::atomic<bool>> aliveToken() const { return _alive; }
 
     // Keep the token through the execution chain and its completion callbacks.
     std::shared_ptr<void> beginAsync()
@@ -59,6 +66,7 @@ private:
         std::size_t pending = 0;
     };
     std::shared_ptr<AsyncState> _async = std::make_shared<AsyncState>();
+    std::shared_ptr<std::atomic<bool>> _alive = std::make_shared<std::atomic<bool>>(true);
 };
 
 VE_API void registerNodeCommands(Factory& f);

@@ -5,6 +5,9 @@
 #include <ve/core/pipeline.h>
 #include <ve/core/schema.h>
 #include <ve/service/bin_service.h>
+#include <ve/service/node_service.h>
+#include <ve/service/static_service.h>
+#include <ve/service/terminal_service.h>
 
 #include "../../src/service/node_server_util.h"
 #include "../../src/service/terminal_session.h"
@@ -47,12 +50,12 @@ void require(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
 }
 
-uint16_t unusedPort()
+uint16_t unusedPort(int sockType = SOCK_STREAM)
 {
 #ifdef _WIN32
     WSAInit();
 #endif
-    int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, 0));
+    int fd = static_cast<int>(::socket(AF_INET, sockType, 0));
     require(fd >= 0, "failed to create probe socket");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
@@ -649,6 +652,268 @@ void checkHttpRoutes(uint16_t port, Gate& gate)
     std::cout << "PASS HTTP routes" << std::endl;
 }
 
+void checkBinTcpClient(uint16_t port, Gate& gate)
+{
+    std::cout << "CHECK BinTcpClient multi-in-flight, callAsync, notify, unpackReply" << std::endl;
+
+    command::reg("_test.bin.fail_data", [](Data*, Data*, Data* out) -> Result {
+        out->set("detail", "boom");
+        return Result::fail(-7, "expected failure");
+    });
+    command::reg("_test.bin.echo_seq", [](Data*, Data* params, Data* out) -> Result {
+        out->set("seq", params->get("seq"));
+        return Result::ok();
+    });
+
+    // 0. Deterministic out-of-order id demux test on a minimal raw binary server
+    {
+        hv::EventLoopThread rawLoop;
+        rawLoop.start(true);
+        transport::TcpServer rawSrv(rawLoop.loop());
+        std::mutex rawMtx;
+        std::vector<std::pair<hv::SocketChannelPtr, Var>> held;
+        Bytes rxBuf;
+        rawSrv.onMessage = [&](const hv::SocketChannelPtr& ch, std::string_view data) {
+            std::lock_guard<std::mutex> lk(rawMtx);
+            rxBuf.insert(rxBuf.end(), data.begin(), data.end());
+            uint8_t flag = 0;
+            Var msg;
+            while (service::bin::tryPopFrame(rxBuf, flag, msg)) {
+                held.emplace_back(ch, std::move(msg));
+                if (held.size() == 2) {
+                    // Reply to #2 FIRST, then #1 (strictly out-of-order!)
+                    for (int idx : {1, 0}) {
+                        const auto& reqDict = held[idx].second.toDict();
+                        Var::DictV rep;
+                        rep["id"] = reqDict.value("id");
+                        rep["code"] = Var(int64_t(0));
+                        Var::DictV d;
+                        d["tag"] = reqDict.value("tag");
+                        rep["data"] = Var(std::move(d));
+                        auto frame = service::bin::encodeFrame(service::bin::FLAG_RESPONSE, Var(std::move(rep)));
+                        rawSrv.send(held[idx].first, std::string(frame.begin(), frame.end()));
+                    }
+                    held.clear();
+                }
+            }
+        };
+        require(rawSrv.start("127.0.0.1", 0), "raw binary server failed to start");
+
+        service::BinTcpClient oooClient;
+        require(oooClient.connect("127.0.0.1", rawSrv.localPort()), "ooo BinTcpClient connect failed");
+
+        Var r1, r2;
+        {
+            Var::DictV d1; d1["tag"] = Var("first");  r1 = Var(std::move(d1));
+            Var::DictV d2; d2["tag"] = Var("second"); r2 = Var(std::move(d2));
+        }
+        std::promise<std::string> p1, p2;
+        auto f1 = p1.get_future();
+        auto f2 = p2.get_future();
+        require(oooClient.callAsync(r1, [&](const Var& resp) {
+            Var data;
+            bool good = resp.isDict() && service::BinTcpClient::unpackReply(resp, &data).isSuccess();
+            p1.set_value(good ? data.toDict().value("tag").toString() : "ERR");
+        }, 2000), "ooo callAsync 1 failed");
+        require(oooClient.callAsync(r2, [&](const Var& resp) {
+            Var data;
+            bool good = resp.isDict() && service::BinTcpClient::unpackReply(resp, &data).isSuccess();
+            p2.set_value(good ? data.toDict().value("tag").toString() : "ERR");
+        }, 2000), "ooo callAsync 2 failed");
+
+        require(f2.wait_for(2s) == std::future_status::ready && f2.get() == "second",
+                "out-of-order id routing mismatched request 2");
+        require(f1.wait_for(2s) == std::future_status::ready && f1.get() == "first",
+                "out-of-order id routing mismatched request 1");
+        oooClient.disconnect();
+        rawSrv.stop();
+        rawLoop.stop(true);
+    }
+
+    service::BinTcpClient client;
+    require(client.connect("127.0.0.1", port), "BinTcpClient failed to connect");
+
+    // 1. Multi-threaded concurrent call() on one BinTcpClient connection
+    {
+        constexpr int kWorkers = 4;
+        constexpr int kPerWorker = 10;
+        std::vector<std::future<bool>> workers;
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.push_back(std::async(std::launch::async, [&, w]() -> bool {
+                for (int i = 0; i < kPerWorker; ++i) {
+                    const int64_t seq = w * 100 + i;
+                    Var::DictV req;
+                    req["cmd"] = Var("_test.bin.echo_seq");
+                    Var::DictV params;
+                    params["seq"] = Var(seq);
+                    req["params"] = Var(std::move(params));
+                    Var resp;
+                    if (!client.call(Var(std::move(req)), resp, 3000)) return false;
+                    Var data;
+                    if (!service::BinTcpClient::unpackReply(resp, &data).isSuccess()) return false;
+                    if (!data.isDict() || data.toDict().value("seq").toInt64(-1) != seq) return false;
+                }
+                return true;
+            }));
+        }
+        for (auto& wf : workers) {
+            require(wf.get(), "concurrent multi-thread BinTcpClient::call mismatch or failure");
+        }
+    }
+
+    // 2. callAsync + cbLoop thread affinity + unpackReply on error with data
+    EventLoop cbLoop("test.bin.client.cb");
+    require(cbLoop.start(), "cbLoop failed to start");
+
+    {
+        Var::DictV d;
+        d["cmd"] = Var("_test.bin.fail_data");
+        Var failReq(std::move(d));
+
+        std::promise<bool> p;
+        auto fut = p.get_future();
+        require(client.callAsync(failReq, [&](const Var& resp) {
+            bool good = resp.isDict() && loop::current() == &cbLoop;
+            Var errData;
+            Result r = service::BinTcpClient::unpackReply(resp, &errData);
+            good = good && r.code() == -7
+                   && r.message() == "expected failure"
+                   && errData.isDict() && errData.toDict().value("detail").toString() == "boom";
+            p.set_value(good);
+        }, 2000, &cbLoop), "BinTcpClient::callAsync submit failed");
+        require(fut.wait_for(3s) == std::future_status::ready && fut.get(),
+                "BinTcpClient::callAsync error/affinity check failed");
+    }
+
+    // 3. callAsync per-request timeout fires cleanly without hanging or leaking pending id
+    {
+        Var::DictV d;
+        d["cmd"] = Var("_test.service.slow");
+        Var slowReq(std::move(d));
+
+        gate.reset();
+        ReleaseGate timeoutRelease{gate};
+        std::promise<bool> p;
+        auto fut = p.get_future();
+        require(client.callAsync(slowReq, [&](const Var& resp) {
+            p.set_value(resp.isNull() && loop::current() == &cbLoop);
+        }, 150, &cbLoop), "BinTcpClient::callAsync slow submit failed");
+        gate.waitStarted(1);
+        require(fut.wait_for(2s) == std::future_status::ready && fut.get(),
+                "BinTcpClient::callAsync timeout did not fire on cbLoop");
+        gate.release();
+        gate.waitFinished(1);
+    }
+
+    // 4. onNotify + subscribe direct Var push (zero JSON)
+    {
+        d("bin_sub_probe")->set(100);
+        std::promise<int64_t> notifyProm;
+        auto notifyFut = notifyProm.get_future();
+        std::atomic<bool> notified{false};
+        client.onNotify([&](const Var& ev) {
+            if (notified.exchange(true)) return;
+            if (loop::current() != &cbLoop || !ev.isDict()) {
+                notifyProm.set_value(-1);
+                return;
+            }
+            const auto& m = ev.toDict();
+            if (m.value("event").toString() == "data.changed"
+                && m.value("path").toString() == "bin_sub_probe") {
+                notifyProm.set_value(m.value("data").toInt64(-2));
+            } else {
+                notifyProm.set_value(-3);
+            }
+        }, &cbLoop);
+
+        Var::DictV sd;
+        sd["op"] = Var("subscribe");
+        Var::DictV sp;
+        sp["path"] = Var("bin_sub_probe");
+        sd["params"] = Var(std::move(sp));
+        Var subResp;
+        require(client.call(Var(std::move(sd)), subResp, 2000), "bin subscribe call failed");
+        require(service::BinTcpClient::unpackReply(subResp).isSuccess(), "bin subscribe failed");
+
+        d("bin_sub_probe")->set(777);
+        require(notifyFut.wait_for(2s) == std::future_status::ready && notifyFut.get() == 777,
+                "BinTcpClient notify callback did not receive direct Var push on cbLoop");
+    }
+
+    client.disconnect();
+    cbLoop.stop();
+    std::cout << "PASS BinTcpClient" << std::endl;
+}
+
+void checkHostAndEphemeralPorts()
+{
+    std::cout << "CHECK config/host, runtime node state, and ephemeral port: 0 across all servers" << std::endl;
+
+    auto initNode = [](Data& node) {
+        node.set("config/host", "127.0.0.1");
+        node.set("config/port", 0);
+    };
+
+    auto checkTcpReachable = [](uint16_t p, const char* label) {
+        require(p > 0, label);
+        transport::TcpClient cli;
+        cli.setConnectTimeoutMs(1000);
+        require(cli.connect("127.0.0.1", p), label);
+        cli.stop();
+    };
+
+    auto checkTcpServer = [&](auto factory, const char* name) {
+        Data node;
+        initNode(node);
+        int listeningEvents = 0;
+        node.at("runtime/listening")->onChanged(nullptr, [&](const Var&, const Var&) {
+            ++listeningEvents;
+        });
+        auto s = factory(&node);
+        require(s->start(), name);
+        require(node.get("runtime/listening").toBool(false), name);
+        require(node.get("runtime/host").toString() == "127.0.0.1", name);
+        const int bound = node.get("runtime/port").toInt(0);
+        checkTcpReachable(static_cast<uint16_t>(bound), name);
+        s->stop();
+        require(!node.get("runtime/listening").toBool(true), name);
+        require(listeningEvents >= 2, name);
+    };
+
+    checkTcpServer([](Data* n) { return std::make_unique<service::NodeHttpServer>(n); }, "NodeHttpServer port:0");
+    checkTcpServer([](Data* n) { return std::make_unique<service::NodeWsServer>(n); }, "NodeWsServer port:0");
+    checkTcpServer([](Data* n) { return std::make_unique<service::NodeTcpServer>(n); }, "NodeTcpServer port:0");
+    checkTcpServer([](Data* n) { return std::make_unique<service::BinTcpServer>(n); }, "BinTcpServer port:0");
+    checkTcpServer([](Data* n) { return std::make_unique<service::StaticServer>(n); }, "StaticServer port:0");
+    checkTcpServer([](Data* n) { return std::make_unique<service::TerminalReplServer>(n); }, "TerminalReplServer port:0");
+
+    {
+        Data node;
+        initNode(node);
+        service::NodeUdpServer s(&node);
+        require(s.start(), "NodeUdpServer port:0 start failed");
+        require(node.get("runtime/listening").toBool(false), "NodeUdpServer runtime/listening");
+        const int bound = node.get("runtime/port").toInt(0);
+        require(bound > 0, "NodeUdpServer port:0 runtime/port is 0");
+        Peer<UdpClientTag> udp(static_cast<uint16_t>(bound));
+        udp.send(get);
+        udp.expect("424242");
+        s.stop();
+        require(!node.get("runtime/listening").toBool(true), "NodeUdpServer stop runtime/listening");
+    }
+
+    // Also verify ServerModule openServer with port: 0 and host: 127.0.0.1 (set in main)
+    require(d("ve/server/terminal/repl/runtime/listening")->getBool(false),
+            "ServerModule ephemeral terminal/repl did not listen");
+    const int replPort = d("ve/server/terminal/repl/runtime/port")->getInt(0);
+    require(replPort > 0, "ServerModule ephemeral runtime/port was not populated");
+    require(d("ve/server/terminal/repl/config/port")->getInt(-1) == 0,
+            "ServerModule overwrote config/port:0");
+    checkTcpReachable(static_cast<uint16_t>(replPort), "ServerModule ephemeral port unreachable");
+
+    std::cout << "PASS config/host and ephemeral port: 0" << std::endl;
+}
+
 void checkEntryShutdown()
 {
     Gate execution;
@@ -778,11 +1043,14 @@ int main(int argc, char** argv)
     options.set("modules/ve/core/config/rescue/enabled", false);
     options.set("modules/ve/client/terminal/stdio/enabled", false);
     options.set("modules/ve/client/terminal/tcp/enabled", false);
-    options.set("modules/ve/server/terminal/repl/enable", false);
+    options.set("modules/ve/server/terminal/repl/enable", true);
+    options.set("modules/ve/server/terminal/repl/config/host", "127.0.0.1");
+    options.set("modules/ve/server/terminal/repl/config/port", 0);
     const char* paths[] = {"node/http", "node/ws", "node/tcp", "node/udp", "bin/tcp", "terminal/ai"};
     std::vector<uint16_t> ports;
     for (const char* path : paths) {
-        ports.push_back(unusedPort());
+        const bool isUdp = std::string_view(path) == "node/udp";
+        ports.push_back(unusedPort(isUdp ? SOCK_DGRAM : SOCK_STREAM));
         auto server = options.at("modules/ve/server/" + std::string(path));
         server->set("enable", true);
         server->set("config/port", ports.back());
@@ -840,6 +1108,8 @@ int main(int argc, char** argv)
         checkTransport<TcpClientTag, Wire::Repl>("REPL", ports[5], gate);
         checkHttpRoutes(ports[0], gate);
         checkStatic(static_port, gate);
+        checkBinTcpClient(ports[4], gate);
+        checkHostAndEphemeralPorts();
         require(!wrong_loop.load(), "unbound command executed outside a VE loop");
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << std::endl;

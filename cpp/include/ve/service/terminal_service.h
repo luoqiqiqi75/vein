@@ -27,14 +27,11 @@ public:
         Options() : banner(true), title(true), prompt_color(true), use_current(true) {}
     };
 
-    explicit TerminalReplServer(const Data* config_d);
+    explicit TerminalReplServer(Data* node);
     ~TerminalReplServer();
 
-    bool     start();
-    void     stop(bool wait = true);
-    bool     isRunning() const;
-    int      connectionCount() const;
-    uint16_t port() const;
+    bool start();
+    void stop(bool wait = true);
 
     static std::string dataToJson(const Data* data, int indent = 2);
 

@@ -9,7 +9,6 @@
 #pragma once
 
 #include "ve/global.h"
-#include <string>
 
 namespace ve {
 
@@ -20,7 +19,7 @@ namespace service {
 class VE_API StaticServer
 {
 public:
-    explicit StaticServer(const Data* config_d);
+    explicit StaticServer(Data* node);
     ~StaticServer();
 
     void addMount(const std::string& prefix, const std::string& root,
@@ -37,7 +36,6 @@ public:
 
     bool start();
     void stop(bool wait = true);
-    bool isRunning() const;
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE

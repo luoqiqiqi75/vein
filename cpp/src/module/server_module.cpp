@@ -31,29 +31,35 @@ ServerRuntime& serverRuntime()
 }
 } // namespace service
 
-template<typename T> void openServer(std::shared_ptr<T>& server, Data* n, int default_port,
-                                     const std::string& name)
+template<typename T> void openServerImpl(std::shared_ptr<T>& server, Data* n, int default_port,
+                                         const std::string& name, int fallback_mod)
 {
     int port = n->get("config/port").toInt(default_port);
-    int maxRetry = n->get("config/max_retry").toInt(-1);
+    if (port < 0 || port > 65535) {
+        n->set("runtime/listening", false);
+        veLogEs(name, "invalid port", port);
+        return;
+    }
+    int max_retry = n->get("config/max_retry").toInt(-1);
 
-    int endPort = port;
-    if (maxRetry >= 0) {
-        endPort = port + maxRetry;
-    } else if ((port % 100) == 0) {
-        endPort = port + 99;
+    int end_port = port;
+    if (port > 0) {
+        if (max_retry >= 0) {
+            end_port = (std::min)(65535, port + max_retry);
+        } else if ((port % fallback_mod) == 0) {
+            end_port = (std::min)(65535, port + fallback_mod - 1);
+        }
     }
 
-    for (int p = port; p <= endPort; ++p) {
+    for (int p = port; p <= end_port; ++p) {
         n->set("config/port", p);
-        server = service::serverRuntime().make<T>(n->at("config"));
+        server = service::serverRuntime().make<T>(n);
         if (server->start()) {
-            n->set("runtime/port", p);
-            n->set("runtime/listening", true);
-            if (p != port) {
-                veLogIs(name, "started on fallback port", p, "(default", port, "failed)");
+            const int actual_port = n->get("runtime/port").toInt(p);
+            if (port > 0 && actual_port != port) {
+                veLogIs(name, "started on fallback port", actual_port, "(default", port, "failed)");
             } else if (entry::verbose()) {
-                veLogIs(name, "started on port", p);
+                veLogIs(name, "started on port", actual_port);
             }
             return;
         }
@@ -62,11 +68,17 @@ template<typename T> void openServer(std::shared_ptr<T>& server, Data* n, int de
         server.reset();
     }
     n->set("runtime/listening", false);
-    if (port == endPort) {
+    if (port == end_port) {
         veLogEs(name, "failed to start on port", port);
     } else {
-        veLogEs(name, "failed to start on any port between", port, "and", endPort);
+        veLogEs(name, "failed to start on any port between", port, "and", end_port);
     }
+}
+
+template<typename T> void openServer(std::shared_ptr<T>& server, Data* n, int default_port,
+                                     const std::string& name)
+{
+    openServerImpl(server, n, default_port, name, 100);
 }
 
 ServerModule::ServerModule()
@@ -102,39 +114,7 @@ ServerModule::~ServerModule()
 template<> void openServer(std::shared_ptr<ve::service::StaticServer>& server,
                            Data* n, int default_port, const std::string& name)
 {
-    int port = n->get("config/port").toInt(default_port);
-    int maxRetry = n->get("config/max_retry").toInt(-1);
-
-    int endPort = port;
-    if (maxRetry >= 0) {
-        endPort = port + maxRetry;
-    } else if ((port % 10) == 0) {
-        endPort = port + 9;
-    }
-
-    for (int p = port; p <= endPort; ++p) {
-        n->set("config/port", p);
-        server = service::serverRuntime().make<service::StaticServer>(n->at("config"));
-        if (server->start()) {
-            n->set("runtime/port", p);
-            n->set("runtime/listening", true);
-            if (p != port) {
-                veLogIs(name, "started on fallback port", p, "(default", port, "failed)");
-            } else if (entry::verbose()) {
-                veLogIs(name, "started on port", p);
-            }
-            return;
-        }
-        // Runtime keeps the discarded wrapper alive until pool shutdown.
-        server->stop(false);
-        server.reset();
-    }
-    n->set("runtime/listening", false);
-    if (port == endPort) {
-        veLogEs(name, "failed to start on port", port);
-    } else {
-        veLogEs(name, "failed to start on any port between", port, "and", endPort);
-    }
+    openServerImpl(server, n, default_port, name, 10);
 }
 
 void ServerModule::init() {

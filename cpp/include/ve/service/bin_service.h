@@ -9,13 +9,13 @@
 #pragma once
 
 #include "ve/global.h"
+#include "ve/core/command.h"
 #include "ve/core/var.h"
-
-#include <cstdint>
 
 namespace ve {
 
 class Data;
+class Loop;
 
 namespace service {
 
@@ -38,14 +38,11 @@ VE_API bool  tryPopFrame(Bytes& buf, uint8_t& flag, Var& outVar);
 class VE_API BinTcpServer
 {
 public:
-    explicit BinTcpServer(const Data* config_d);
+    explicit BinTcpServer(Data* node);
     ~BinTcpServer();
 
     bool start();
     void stop(bool wait = true);
-    bool isRunning() const;
-    int  connectionCount() const;
-    uint16_t port() const;
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE
@@ -54,6 +51,8 @@ private:
 class VE_API BinTcpClient
 {
 public:
+    using Callback = std::function<void(const Var&)>;
+
     BinTcpClient();
     ~BinTcpClient();
 
@@ -64,7 +63,18 @@ public:
     void disconnect();
     bool isConnected() const;
 
+    // Handler for incoming FLAG_NOTIFY push frames (dispatched on loop if set).
+    void onNotify(Callback cb, Loop* loop = nullptr);
+
+    // Synchronous RPC (thread-safe; supports concurrent in-flight requests routed by `id`).
     bool call(Var request, Var& outResponse, int timeoutMs = 30000);
+
+    // Non-blocking async RPC: routes reply by `id` and dispatches cb on loop (or IO thread if null).
+    // On timeout or disconnect, invokes cb(Var{}). Returns false if not connected or invalid request.
+    bool callAsync(Var request, Callback cb, int timeoutMs = 30000, Loop* loop = nullptr);
+
+    // Unpack standard Vein reply dict ({code, message?, data?}) into Result and optional data Var.
+    static Result unpackReply(const Var& response, Var* outData = nullptr);
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE

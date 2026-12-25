@@ -329,8 +329,10 @@ struct TerminalTcpClient::Private
 
 struct TerminalReplServer::Private
 {
-    Data*    root = nullptr;
-    uint16_t port = 10000;
+    Data*       node = nullptr;
+    Data*       root = nullptr;
+    std::string host = "0.0.0.0";
+    uint16_t    port = 10000;
     Options opts;
 
     bool     ownsRoot = false;
@@ -376,12 +378,15 @@ struct TerminalReplServer::Private
 // TerminalServer
 // ============================================================================
 
-TerminalReplServer::TerminalReplServer(const Data* config_d) : _p(std::make_unique<Private>())
+TerminalReplServer::TerminalReplServer(Data* node) : _p(std::make_unique<Private>())
 {
-    _p->root = ve::d(config_d->get("root").toString("/"));
-    _p->port = config_d->get("port").toInt(0); // default stop
+    _p->node = node;
+    _p->root = ve::d(node->get("config/root").toString("/"));
+    _p->host = node->get("config/host").toString("0.0.0.0");
+    if (_p->host.empty()) _p->host = "0.0.0.0";
+    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0)); // default stop
 
-    ve::convert::parse(config_d, _p->opts);
+    if (const Data* cfg = node->find("config")) ve::convert::parse(cfg, _p->opts);
 }
 
 TerminalReplServer::~TerminalReplServer()
@@ -438,11 +443,13 @@ bool TerminalReplServer::start()
             });
         });
 
+        int count = 0;
         {
             std::lock_guard<std::mutex> lock(_p->mtx);
             _p->connections[key] = std::move(cs);
-            _p->connCount.fetch_add(1, std::memory_order_relaxed);
+            count = _p->connCount.fetch_add(1, std::memory_order_relaxed) + 1;
         }
+        _p->node->set("runtime/connections", count);
 
         if (!welcome.empty()) {
             ch->write(welcome.data(), static_cast<int>(welcome.size()));
@@ -607,32 +614,33 @@ bool TerminalReplServer::start()
         }
         if (state) {
             _p->retire(std::move(state));
-            _p->connCount.fetch_sub(1, std::memory_order_relaxed);
+            const int count = _p->connCount.fetch_sub(1, std::memory_order_relaxed) - 1;
+            _p->node->set("runtime/connections", count);
         }
     };
 
-    return _p->server.start("0.0.0.0", _p->port);
+    if (!_p->server.start(_p->host, _p->port)) {
+        _p->node->set("runtime/listening", false);
+        _p->node->set("runtime/connections", 0);
+        return false;
+    }
+    const uint16_t bound = _p->server.localPort();
+    _p->node->set("runtime/host", _p->host);
+    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
+    _p->node->set("runtime/listening", true);
+    _p->node->set("runtime/connections", 0);
+    return true;
 }
 
 void TerminalReplServer::stop(bool wait)
 {
+    const bool was_running = _p->server.isRunning();
     _p->server.stop();
     _p->stopConnections(wait);
-}
-
-bool TerminalReplServer::isRunning() const
-{
-    return _p->server.isRunning();
-}
-
-int TerminalReplServer::connectionCount() const
-{
-    return _p->connCount.load(std::memory_order_relaxed);
-}
-
-uint16_t TerminalReplServer::port() const
-{
-    return _p->port;
+    if (was_running) {
+        _p->node->set("runtime/listening", false);
+        _p->node->set("runtime/connections", 0);
+    }
 }
 
 std::string TerminalReplServer::dataToJson(const Data* data, int indent)

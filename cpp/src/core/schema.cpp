@@ -206,9 +206,12 @@ Asset::Pack XmlS::toAsset(const std::string& data, bool with_checksum, bool auto
 // ============================================================================
 
 template<typename NodeT>
-static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options)
+static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int current_depth = 0)
 {
     if (!d) return Var();
+    if (options.depth >= 0 && current_depth >= options.depth) {
+        return d->get();
+    }
 
     Vector<const NodeT*> visible_children;
     visible_children.reserve(static_cast<std::size_t>(d->count()));
@@ -229,7 +232,7 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options)
         Var::ListV list;
         list.reserve(nch);
         for (auto* c : visible_children) {
-            list.push_back(nodeToVarImpl(c, options));
+            list.push_back(nodeToVarImpl(c, options, current_depth + 1));
         }
         return Var(std::move(list));
     }
@@ -258,14 +261,14 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options)
     }
 
     for (auto& nm : names) {
-        dict[nm] = nodeToVarImpl(first_by_name[nm], options);
+        dict[nm] = nodeToVarImpl(first_by_name[nm], options, current_depth + 1);
     }
 
     if (!anonymous_children.empty()) {
         Var::ListV list;
         list.reserve(anonymous_children.size());
         for (auto* c : anonymous_children) {
-            list.push_back(nodeToVarImpl(c, options));
+            list.push_back(nodeToVarImpl(c, options, current_depth + 1));
         }
         dict[""] = Var(std::move(list));
     }

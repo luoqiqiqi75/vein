@@ -168,9 +168,11 @@ public:
     // type query
     Type type() const { return _type; }
     static const char* typeName(Type t);
+
+    bool is(const Type t) const { return _type == t; }
+
     bool isNull() const { return _type == NONE; }
     bool isEmpty() const;
-    bool is(const Type t) const { return _type == t; }
 
     bool isBool() const { return _type == BOOL; }
     bool isInt() const { return _type == INT; }

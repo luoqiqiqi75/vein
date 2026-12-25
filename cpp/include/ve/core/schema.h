@@ -108,7 +108,10 @@ struct XmlS
 
 struct VarS
 {
-    struct ExportOptions { bool auto_ignore = true; };
+    struct ExportOptions {
+        bool auto_ignore = true;
+        int  depth       = -1;  // -1 = unlimited, 0 = own value only, 1 = direct children
+    };
 
     VE_API static Var         fromNode(const Data* d);
     VE_API static Var         fromNode(const Data* d, const ExportOptions& options);

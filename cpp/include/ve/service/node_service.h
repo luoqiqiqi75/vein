@@ -9,7 +9,6 @@
 #pragma once
 
 #include "ve/global.h"
-#include <cstdint>
 
 namespace ve {
 
@@ -20,12 +19,11 @@ namespace service {
 class VE_API NodeHttpServer
 {
 public:
-    explicit NodeHttpServer(const Data* config_d);
+    explicit NodeHttpServer(Data* node);
     ~NodeHttpServer();
 
     bool start();
     void stop(bool wait = true);
-    bool isRunning() const;
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE
@@ -34,13 +32,11 @@ private:
 class VE_API NodeWsServer
 {
 public:
-    explicit NodeWsServer(const Data* config_d);
+    explicit NodeWsServer(Data* node);
     ~NodeWsServer();
 
     bool start();
     void stop(bool wait = true);
-    bool isRunning() const;
-    int  connectionCount() const;
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE
@@ -49,13 +45,11 @@ private:
 class VE_API NodeTcpServer
 {
 public:
-    explicit NodeTcpServer(const Data* config_d);
+    explicit NodeTcpServer(Data* node);
     ~NodeTcpServer();
 
     bool start();
     void stop(bool wait = true);
-    bool isRunning() const;
-    int  connectionCount() const;
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE
@@ -64,12 +58,11 @@ private:
 class VE_API NodeUdpServer
 {
 public:
-    explicit NodeUdpServer(const Data* config_d);
+    explicit NodeUdpServer(Data* node);
     ~NodeUdpServer();
 
     bool start();
     void stop(bool wait = true);
-    bool isRunning() const;
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE
