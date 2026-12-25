@@ -296,7 +296,10 @@ public:
 
     void swap(Var& other) noexcept;
 
-    friend std::ostream& operator<<(std::ostream& os, const Var& v);
+    template<typename V, std::enable_if_t<std::is_same_v<std::decay_t<V>, Var>, int> = 0>
+    friend std::ostream& operator<<(std::ostream& os, const V& v) {
+        return os << v.toString();
+    }
 
 private:
     friend class Data;

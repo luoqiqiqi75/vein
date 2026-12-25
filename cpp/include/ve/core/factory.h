@@ -1,5 +1,5 @@
 // ----------------------------------------------------------------------------
-// factory.h - Pool, Pooled, PoolPtr, SharedPoolPtr, Factory
+// factory.h — Factory and version registry
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
@@ -18,188 +18,16 @@
 namespace ve {
 
 // ============================================================================
-// Pool<T> - fixed-size object pool, singleton per T
-// ============================================================================
-//
-// Bump-allocates from large blocks, recycles via free list.
-// instance() uses intentional leak (never-destroyed singleton) to avoid
-// static destruction order issues with global/static objects.
-//
-template<typename T, size_t BlockCap = 512>
-class Pool
-{
-    union Slot {
-        alignas(T) char buf[sizeof(T)];
-        Slot* next;
-    };
-    struct Block {
-        Slot   cells[BlockCap];
-        Block* next = nullptr;
-    };
-
-    Slot*   _free = nullptr;
-    Block*  _head = nullptr;
-    size_t  _used = BlockCap;   // force first Block allocation
-
-public:
-    static Pool& instance() { static auto* s = new Pool(); return *s; }
-
-    void* alloc()
-    {
-        if (_free) {
-            auto* p = _free;
-            _free = _free->next;
-            return p;
-        }
-        if (_used >= BlockCap) {
-            auto* b = new Block();
-            b->next = _head;
-            _head = b;
-            _used = 0;
-        }
-        return &_head->cells[_used++];
-    }
-
-    void dealloc(void* p)
-    {
-        auto* s = static_cast<Slot*>(p);
-        s->next = _free;
-        _free = s;
-    }
-
-    Pool(const Pool&) = delete;
-    Pool& operator=(const Pool&) = delete;
-
-private:
-    Pool() = default;
-};
-
-// ============================================================================
-// Pooled<T> - CRTP mixin: routes new/delete through Pool<T>
-// ============================================================================
-//
-// Usage (in .cpp only):
-//   struct Children : Pooled<Children> { ... };
-//   auto* c = new Children();   // -> Pool<Children>
-//   delete c;                   // -> Pool<Children>
-//
-template<typename T>
-struct Pooled
-{
-    static void* operator new(size_t)      { return Pool<T>::instance().alloc(); }
-    static void  operator delete(void* p)  { Pool<T>::instance().dealloc(p); }
-};
-
-// ============================================================================
-// PoolPtr<T> - scoped pool pointer (like QScopedPointer)
-// ============================================================================
-//
-// Auto-creates T() from Pool<T> on construction.
-// Auto-destroys and returns to Pool<T> on destruction.
-// Non-copyable, non-movable (scoped ownership).
-//
-// Designed for PIMPL:
-//   class Foo { VE_DECLARE_POOL_PRIVATE };   // header
-//   struct Foo::Private { ... };              // .cpp
-//   Foo::Foo() {}    // _p auto-created
-//   Foo::~Foo() {}   // _p auto-destroyed
-//
-template<typename T>
-class PoolPtr
-{
-    T* _ptr;
-
-public:
-    PoolPtr() : _ptr(new (Pool<T>::instance().alloc()) T()) {}
-
-    ~PoolPtr() {
-        if (_ptr) {
-            _ptr->~T();
-            Pool<T>::instance().dealloc(_ptr);
-        }
-    }
-
-    T* operator->() const { return _ptr; }
-    T& operator*()  const { return *_ptr; }
-    T* get()         const { return _ptr; }
-
-    PoolPtr(const PoolPtr&) = delete;
-    PoolPtr& operator=(const PoolPtr&) = delete;
-    PoolPtr(PoolPtr&&) = delete;
-    PoolPtr& operator=(PoolPtr&&) = delete;
-};
-
-// ============================================================================
-// SharedPoolPtr<T> - ref-counted pool pointer (like std::shared_ptr)
-// ============================================================================
-//
-// Co-allocates ref count + T in a single Pool block.
-// Copyable (ref count), movable.
-//
-template<typename T>
-class SharedPoolPtr
-{
-    struct Control {
-        std::atomic<int> ref{1};
-        alignas(T) char  buf[sizeof(T)];
-        T* ptr() { return reinterpret_cast<T*>(buf); }
-    };
-
-    Control* _cb = nullptr;
-
-    static Pool<Control>& pool() { static auto* s = new Pool<Control>(); return *s; }
-
-    void addRef()  { if (_cb) _cb->ref.fetch_add(1, std::memory_order_relaxed); }
-    void release() {
-        if (_cb && _cb->ref.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            _cb->ptr()->~T();
-            pool().dealloc(_cb);
-        }
-        _cb = nullptr;
-    }
-
-public:
-    SharedPoolPtr() {
-        _cb = static_cast<Control*>(pool().alloc());
-        _cb->ref.store(1, std::memory_order_relaxed);
-        new (_cb->buf) T();
-    }
-
-    ~SharedPoolPtr() { release(); }
-
-    SharedPoolPtr(const SharedPoolPtr& o) : _cb(o._cb) { addRef(); }
-    SharedPoolPtr& operator=(const SharedPoolPtr& o) {
-        if (this != &o) { release(); _cb = o._cb; addRef(); }
-        return *this;
-    }
-
-    SharedPoolPtr(SharedPoolPtr&& o) noexcept : _cb(o._cb) { o._cb = nullptr; }
-    SharedPoolPtr& operator=(SharedPoolPtr&& o) noexcept {
-        if (this != &o) { release(); _cb = o._cb; o._cb = nullptr; }
-        return *this;
-    }
-
-    T* operator->() const { return _cb->ptr(); }
-    T& operator*()  const { return *_cb->ptr(); }
-    T* get()         const { return _cb ? _cb->ptr() : nullptr; }
-};
-
-// --- PIMPL macros ---
-#define VE_DECLARE_POOL_PRIVATE        struct Private; ve::PoolPtr<Private> _p;
-#define VE_DECLARE_SHARED_POOL_PRIVATE struct Private; ve::SharedPoolPtr<Private> _p;
-
-// ============================================================================
 // Factory - Data-based named callable registry
 // ============================================================================
 //
-// Each Factory instance owns a subtree under /ve/factory/{name}/.
-// Registered items are child nodes whose value is Var::CALLABLE.
-// Optional metadata (e.g. instruction/, loop) hangs as child nodes —
-// managed by the registering layer, not by Factory itself.
+// Each Factory instance owns a mutable callable subtree under /ve/factory/{name}/
+// and pairs with a matching read-only Asset namespace at asset:/ve/factory/{name}
+// for immutable command metadata (e.g. instruction/, definitions/).
 //
-// Key format: caller-chosen separator (default '.', e.g. "ros.topic.list").
+// Key format: caller-chosen separator (default '.', e.g. "net.http.get").
 // Override the global default with -DVE_FACTORY_KEY_SEP="'/'" or pass sep at the
-// call site (e.g. Factory::reg("ros/info", ..., '/')).
+// call site (e.g. Factory::reg("net/info", ..., '/')).
 //
 class VE_API Factory : public DataRef
 {
@@ -207,9 +35,22 @@ public:
     explicit Factory(const std::string& name);
     ~Factory();
 
+    const std::string& name() const;
+
     Data* data() const { return node(); }
     Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) const { return node(key, path_sep, key_sep); }
     Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) { return node(key, path_sep, key_sep); }
+
+    // Immutable Asset metadata namespace matching this factory ("ve/factory/{name}").
+    const std::string& assetPath() const;
+    std::string        assetPath(std::string_view key, char sep = VE_FACTORY_KEY_SEP) const;
+
+    // Mount / unmount immutable metadata shards (e.g. command instructions JSON)
+    // at asset:/ve/factory/{name} or at a sub-namespace asset:/ve/factory/{name}/{key}.
+    bool mount(Asset::Pack&& pack);
+    bool mount(std::string_view key, Asset::Pack&& pack, char sep = VE_FACTORY_KEY_SEP);
+    bool unmount();
+    bool unmount(std::string_view key, char sep = VE_FACTORY_KEY_SEP);
 
     // All registered keys in this factory.
     Strings keys() const;

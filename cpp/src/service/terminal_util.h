@@ -27,4 +27,12 @@ inline std::string nodeSummary(const Data* n)
     return n->name().empty() ? "(anon)" : n->name();
 }
 
+template<typename NodeT>
+inline std::string anyNodeSummary(const NodeT* n)
+{
+    if (!n) return "(null)";
+    auto nm = n->name();
+    return nm.empty() ? std::string("(anon)") : std::string(nm);
+}
+
 } // namespace ve::detail

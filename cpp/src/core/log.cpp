@@ -63,7 +63,7 @@ static constexpr spdlog::level::level_enum _level(ve::LogLevel l)
     switch (l) {
         case ve::LogLevel::Debug: return spdlog::level::debug;
         case ve::LogLevel::Info: return spdlog::level::info;
-        case ve::LogLevel::Waring: return spdlog::level::warn;
+        case ve::LogLevel::Warning: return spdlog::level::warn;
         case ve::LogLevel::Error: return spdlog::level::err;
         case ve::LogLevel::Sudo: return spdlog::level::critical;
         default: return spdlog::level::off;
@@ -126,7 +126,7 @@ static bool _log_level(const ve::Var& v, spdlog::level::level_enum& l)
     std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
     if (s == "d" || s == "debug" || s == "trace") l = spdlog::level::debug;
     else if (s == "i" || s == "info" || s.empty()) l = spdlog::level::info;
-    else if (s == "w" || s == "warn" || s == "warning" || s == "waring") l = spdlog::level::warn;
+    else if (s == "w" || s == "warn" || s == "warning") l = spdlog::level::warn;
     else if (s == "e" || s == "err" || s == "error") l = spdlog::level::err;
     else if (s == "s" || s == "sudo" || s == "critical") l = spdlog::level::critical;
     else if (s == "off" || s == "ignore") l = spdlog::level::off;
@@ -170,9 +170,9 @@ template VE_API void ve::internal::logWrite<ve::LogLevel::Debug, false, true>(co
 template VE_API void ve::internal::logWrite<ve::LogLevel::Info, true, true>(const std::string_view&);
 template VE_API void ve::internal::logWrite<ve::LogLevel::Info, true, false>(const std::string_view&);
 template VE_API void ve::internal::logWrite<ve::LogLevel::Info, false, true>(const std::string_view&);
-template VE_API void ve::internal::logWrite<ve::LogLevel::Waring, true, true>(const std::string_view&);
-template VE_API void ve::internal::logWrite<ve::LogLevel::Waring, true, false>(const std::string_view&);
-template VE_API void ve::internal::logWrite<ve::LogLevel::Waring, false, true>(const std::string_view&);
+template VE_API void ve::internal::logWrite<ve::LogLevel::Warning, true, true>(const std::string_view&);
+template VE_API void ve::internal::logWrite<ve::LogLevel::Warning, true, false>(const std::string_view&);
+template VE_API void ve::internal::logWrite<ve::LogLevel::Warning, false, true>(const std::string_view&);
 template VE_API void ve::internal::logWrite<ve::LogLevel::Error, true, true>(const std::string_view&);
 template VE_API void ve::internal::logWrite<ve::LogLevel::Error, true, false>(const std::string_view&);
 template VE_API void ve::internal::logWrite<ve::LogLevel::Error, false, true>(const std::string_view&);

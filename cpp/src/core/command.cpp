@@ -100,34 +100,82 @@ static Var::Type schemaVarType(const std::string& t)
     return Var::NONE;
 }
 
+static const Asset* shardRoot(const Asset* node)
+{
+    if (!node) return nullptr;
+    while (const Asset* p = node->parent()) node = p;
+    return node;
+}
+
+static std::string instructionAssetPath(const Factory& f, const std::string& key)
+{
+    std::string base = f.assetPath(key);
+    if (base == f.assetPath()) return {};
+    return base + "/instruction";
+}
+
+bool mountDescription(Factory& f, const std::string& key, const std::string& desc)
+{
+    std::string path = instructionAssetPath(f, key);
+    if (path.empty()) return false;
+    Data tmp;
+    tmp.set("description", desc);
+    auto pack = Asset::fromData(&tmp);
+    return pack && asset::mount(path, std::move(pack));
+}
+
+bool hasInstruction(const Factory& f, const std::string& key)
+{
+    std::string path = instructionAssetPath(f, key);
+    if (path.empty()) return false;
+    return asset::with(path, [](Asset*) {});
+}
+
+bool withInstruction(const Factory& f, const std::string& key,
+                     const std::function<void(const Asset* instr, const Asset* root)>& fn)
+{
+    std::string path = instructionAssetPath(f, key);
+    if (path.empty()) return false;
+    return asset::with(path, [&](Asset* instr) {
+        if (fn) fn(instr, shardRoot(instr));
+    });
+}
+
 std::string description(const Factory& f, const std::string& key)
 {
-    auto i_d = instruction(f, key);
-    return i_d ? i_d->get("description").toString() : std::string{};
+    std::string desc;
+    withInstruction(f, key, [&](const Asset* instr, const Asset*) {
+        desc = instr->get("description").toString();
+    });
+    return desc;
 }
 
 std::string usage(const Factory& f, const std::string& key)
 {
-    Data* d = instruction(f, key);
-    if (!d) return key;
-
-    std::string u = d->get("usage").toString();
-    if (!u.empty()) return u;
-
-    // Follow local $ref so usage matches terminal bind.
-    Data* schema = inputSchema(f, key);
-    Data* props  = schema ? schema->find("properties") : nullptr;
-    if (!props) return key;
-
-    std::unordered_set<std::string> required;
-    if (Data* req = schema->find("required"))
-        for (Data* c : req->children()) required.insert(c->get().toString());
-
     std::string out = key;
-    for (Data* p : props->children()) {
-        const std::string& name = p->name();
-        out += required.count(name) ? " <" + name + ">" : " [" + name + "]";
-    }
+    withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
+        std::string u = instr->get("usage").toString();
+        if (!u.empty()) {
+            out = std::move(u);
+            return;
+        }
+
+        // Follow local $ref so usage matches terminal bind.
+        const Asset* schema = inputSchema(instr, root);
+        const Asset* props  = schema ? schema->find("properties") : nullptr;
+        if (!props) return;
+
+        std::unordered_set<std::string> required;
+        if (const Asset* req = schema->find("required"))
+            for (const Asset* c : *req) required.insert(c->get().toString());
+
+        std::string built = key;
+        for (const Asset* p : *props) {
+            std::string name(p->name());
+            built += required.count(name) ? " <" + name + ">" : " [" + name + "]";
+        }
+        out = std::move(built);
+    });
     return out;
 }
 
@@ -135,43 +183,47 @@ bool bind(const Factory& f, const std::string& key, const Strings& tokens, Data*
 {
     if (!in) { if (err) *err = "no input node"; return false; }
 
-    // inputSchema() resolves #/definitions/... against the factory root so
-    // instruction authors can keep JSON Schema $ref without breaking REPL bind.
-    Data* schema = inputSchema(f, key);
-    Data* props  = schema ? schema->find("properties") : nullptr;
-    if (!props) return true;
+    bool ok = true;
+    withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
+        // inputSchema() resolves #/definitions/... against the shard root so
+        // instruction authors can keep JSON Schema $ref without breaking REPL bind.
+        const Asset* schema = inputSchema(instr, root);
+        const Asset* props  = schema ? schema->find("properties") : nullptr;
+        if (!props) return;
 
-    parse::Flags fl = parse::parseFlags(tokens, 0);
+        parse::Flags fl = parse::parseFlags(tokens, 0);
 
-    std::unordered_set<std::string> required;
-    if (Data* req = schema->find("required"))
-        for (Data* c : req->children()) required.insert(c->get().toString());
+        std::unordered_set<std::string> required;
+        if (const Asset* req = schema->find("required"))
+            for (const Asset* c : *req) required.insert(c->get().toString());
 
-    int posCursor = 0;
-    for (Data* p : props->children()) {
-        const std::string& name = p->name();
-        Var::Type vt = schemaVarType(p->get("type").toString());
+        int posCursor = 0;
+        for (const Asset* p : *props) {
+            std::string name(p->name());
+            Var::Type vt = schemaVarType(p->get("type").toString());
 
-        std::string raw;
-        bool have = false;
-        if (fl.has(name)) {
-            have = true;
-            raw = fl.get(name);
-            if (vt == Var::BOOL && raw.empty()) raw = "true";
-        } else if (posCursor < fl.posCount()) {
-            have = true;
-            raw = fl.pos(posCursor++);
+            std::string raw;
+            bool have = false;
+            if (fl.has(name)) {
+                have = true;
+                raw = fl.get(name);
+                if (vt == Var::BOOL && raw.empty()) raw = "true";
+            } else if (posCursor < fl.posCount()) {
+                have = true;
+                raw = fl.pos(posCursor++);
+            }
+            if (have) in->set(name, parse::parseValueAs(raw, vt));
         }
-        if (have) in->set(name, parse::parseValueAs(raw, vt));
-    }
 
-    for (const auto& r : required) {
-        if (!in->find(r)) {
-            if (err) *err = "missing required argument: " + r;
-            return false;
+        for (const auto& r : required) {
+            if (!in->find(r)) {
+                if (err) *err = "missing required argument: " + r;
+                ok = false;
+                return;
+            }
         }
-    }
-    return true;
+    });
+    return ok;
 }
 
 bool bindJson(const std::string& json, Data* in, std::string* err)
@@ -184,12 +236,12 @@ bool bindJson(const std::string& json, Data* in, std::string* err)
     return true;
 }
 
-Data* resolveSchema(Data* schema, Data* root, int depth)
+const Asset* resolveSchema(const Asset* schema, const Asset* root, int depth)
 {
     if (!schema) return nullptr;
     if (depth <= 0) return schema;
 
-    // Prefer concrete schema when both exist (hot-patch / partial merge)
+    // Prefer concrete schema when both exist.
     if (schema->find("properties")) return schema;
 
     const std::string ref = schema->get("$ref").toString();
@@ -200,32 +252,29 @@ Data* resolveSchema(Data* schema, Data* root, int depth)
     if (!root) return schema;
 
     const std::string path = ref.substr(2); // definitions/foo
-    Data* target = root->find(path);
+    const Asset* target = root->find(path);
     if (!target) return schema;
 
-    // One level of indirection only, or recurse with depth limit
     return resolveSchema(target, root, depth - 1);
 }
 
-Data* inputSchema(const Factory& f, const std::string& key)
+const Asset* inputSchema(const Asset* instr, const Asset* root, int depth)
 {
-    Data* d = instruction(f, key);
-    if (!d) return nullptr;
-    Data* schema = d->find("input_schema");
+    if (!instr) return nullptr;
+    const Asset* schema = instr->find("input_schema");
     if (!schema) return nullptr;
-    return resolveSchema(schema, f.data(), 8);
+    return resolveSchema(schema, root ? root : shardRoot(instr), depth);
 }
 
-Data* outputSchema(const Factory& f, const std::string& key)
+const Asset* outputSchema(const Asset* instr, const Asset* root, int depth)
 {
-    Data* d = instruction(f, key);
-    if (!d) return nullptr;
-    Data* schema = d->find("output_schema");
+    if (!instr) return nullptr;
+    const Asset* schema = instr->find("output_schema");
     if (!schema) return nullptr;
-    return resolveSchema(schema, f.data(), 8);
+    return resolveSchema(schema, root ? root : shardRoot(instr), depth);
 }
 
-void resolveSchemas(Data* d, Data* root, int depth)
+void resolveSchemas(Data* d, const Asset* root, int depth)
 {
     if (!d || !root || depth <= 0) return;
 
@@ -233,11 +282,14 @@ void resolveSchemas(Data* d, Data* root, int depth)
     // into property trees (those may contain nested $ref for documentation).
     auto expand = [&](const char* slot) {
         Data* slot_d = d->find(slot);
-        if (!slot_d) return;
-        Data* resolved = resolveSchema(slot_d, root, depth);
-        if (!resolved || resolved == slot_d) return;
+        if (!slot_d || slot_d->find("properties")) return;
+        const std::string ref = slot_d->get("$ref").toString();
+        if (ref.size() < 2 || ref[0] != '#' || ref[1] != '/') return;
+        const Asset* target = root->find(ref.substr(2));
+        const Asset* resolved = resolveSchema(target, root, depth - 1);
+        if (!resolved) return;
         d->erase(slot);
-        d->at(slot)->copy(resolved);
+        d->at(slot)->fromAsset(resolved);
     };
     expand("input_schema");
     expand("output_schema");

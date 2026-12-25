@@ -17,7 +17,7 @@ using namespace ve;
 
 VE_SETUP(terminal_repl) {
     auto& f = factory::at("service/repl");
-    schema::JsonS::toData(f.data(), std::string(res::read("ve/service/repl.json")));
+    f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/repl.json"))));
     service::registerReplCommands(f);
 }
 
@@ -65,7 +65,8 @@ VE_TEST(terminal_custom_command_accepts_full_complex_json_body)
             return Result::ok();
         });
 
-    schema::JsonS::toData(commandNode->at("instruction"), R"({
+    VE_ASSERT(command::factory().mount("_test.terminal.complex.instruction",
+        schema::toAsset<schema::JsonS>(R"({
       "description":"Exercise full JSON command input.",
       "input_schema":{
         "type":"object",
@@ -80,7 +81,7 @@ VE_TEST(terminal_custom_command_accepts_full_complex_json_body)
         },
         "required":["request","steps"]
       }
-    })");
+    })")));
 
     Data root("root");
     service::TerminalSession::Options options;
@@ -210,9 +211,10 @@ VE_TEST(terminal_async_prefix_keeps_named_command_params)
         return Result::ok();
     });
     command_d->set("loop", Var::ptr(static_cast<Loop*>(&worker)));
-    schema::JsonS::toData(command_d->at("instruction"), R"({"input_schema":{
+    VE_ASSERT(command::factory().mount("_test.terminal.named.instruction",
+        schema::toAsset<schema::JsonS>(R"({"input_schema":{
         "type":"object","properties":{"name":{"type":"string"},"value":{"type":"integer"}}
-    }})");
+    }})")));
     Data root;
     service::TerminalSession session(&root);
     VE_ASSERT_EQ(session.execute("async _test.terminal.named --name abc --value 123"), std::string("accepted\n"));
@@ -254,4 +256,87 @@ VE_TEST(terminal_reorder_builtin_single_signal)
     VE_ASSERT(list->ls() == Strings({"a#0", "b", "c", "a#1"}));
     VE_ASSERT_EQ(list->get("a#1").toInt(), 2);
     VE_ASSERT_EQ(reordered, 2);
+}
+
+VE_TEST(terminal_asset_mode_switch_navigate_and_schema)
+{
+    Data root("root");
+    root.at("live/x")->set(42);
+
+    auto cfg_pack = schema::toAsset<schema::JsonS>(R"({"host":"localhost","port":8080})");
+    auto doc_pack = schema::toAsset<schema::MdS>("# Title\nBody\n");
+    VE_ASSERT(cfg_pack.valid() && doc_pack.valid());
+    VE_ASSERT(asset::mount("cfg", std::move(cfg_pack)));
+    VE_ASSERT(asset::mount("docs/en", std::move(doc_pack)));
+
+    service::TerminalSession::Options options;
+    options.prompt_color = false;
+    service::TerminalSession session(&root, options);
+
+    // Move Data cursor first so we can verify switching back restores it.
+    VE_ASSERT_EQ(session.execute("cd live"), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("/live> "));
+
+    // Switch to Asset mode.
+    VE_ASSERT(session.execute("asset").find("asset:/") != std::string::npos);
+    VE_ASSERT(session.isAssetMode());
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/> "));
+
+    // List mounts & tab-complete at asset:/
+    std::string mounts_out = session.execute("ls");
+    VE_ASSERT(mounts_out.find("cfg") != std::string::npos);
+    VE_ASSERT(mounts_out.find("docs/en") != std::string::npos);
+    auto comp_root = session.complete("cd c");
+    VE_ASSERT_EQ(comp_root.size(), size_t(1));
+    VE_ASSERT_EQ(comp_root[0], std::string("cfg"));
+
+    // Navigate inside mounted shard.
+    VE_ASSERT_EQ(session.execute("cd cfg"), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/cfg> "));
+    VE_ASSERT_EQ(session.execute("pwd"), std::string("asset:/cfg\n"));
+    VE_ASSERT(session.execute("get port").find("8080") != std::string::npos);
+    VE_ASSERT(session.execute("first").find("host") != std::string::npos);
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/cfg/host> "));
+    VE_ASSERT(session.execute("next").find("port") != std::string::npos);
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/cfg/port> "));
+    VE_ASSERT_EQ(session.execute("up"), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/cfg> "));
+
+    // Tab completion inside mounted shard.
+    auto comp_child = session.complete("get p");
+    VE_ASSERT_EQ(comp_child.size(), size_t(1));
+    VE_ASSERT_EQ(comp_child[0], std::string("port"));
+
+    // Multi-segment mount root: cd .. returns to asset:/
+    VE_ASSERT_EQ(session.execute("cd /docs/en"), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/docs/en> "));
+    VE_ASSERT(session.execute("schema md").find("# Title") != std::string::npos);
+    VE_ASSERT_EQ(session.execute("cd .."), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("asset:/> "));
+
+    // Direct schema export & schema -i mount in Asset mode.
+    VE_ASSERT(session.execute("schema json cfg").find("8080") != std::string::npos);
+    VE_ASSERT(session.execute(R"(schema json inline_cfg -i '{"k":99}')").find("mounted asset:/inline_cfg") != std::string::npos);
+    VE_ASSERT(session.execute("get inline_cfg/k").find("99") != std::string::npos);
+
+    // Mutations are rejected in Asset mode.
+    VE_ASSERT(session.execute("set cfg/port 1").find("read-only") != std::string::npos);
+    VE_ASSERT(session.execute("mk cfg/new").find("read-only") != std::string::npos);
+    VE_ASSERT(session.execute("rm cfg/port").find("read-only") != std::string::npos);
+
+    // Bridge helpers: asset from Data & asset to Data.
+    VE_ASSERT(session.execute("asset from /live frozen").find("mounted asset:/frozen") != std::string::npos);
+    VE_ASSERT(session.execute("get frozen/x").find("42") != std::string::npos);
+    VE_ASSERT(session.execute("asset to cfg /copied").find("/copied") != std::string::npos);
+    VE_ASSERT_EQ(root.get("copied/port").toInt(), 8080);
+
+    // Unmount and switch back to Data mode (restoring /live cursor).
+    VE_ASSERT(session.execute("asset unmount inline_cfg").find("unmounted") != std::string::npos);
+    VE_ASSERT(session.execute("data").find("/live") != std::string::npos);
+    VE_ASSERT(!session.isAssetMode());
+    VE_ASSERT_EQ(session.prompt(), std::string("/live> "));
+
+    asset::unmount("cfg");
+    asset::unmount("docs/en");
+    asset::unmount("frozen");
 }

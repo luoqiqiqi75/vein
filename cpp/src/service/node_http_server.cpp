@@ -153,17 +153,18 @@ struct NodeHttpServer::Private
                 return;
             }
             auto fmt = queryParam(req.query(), "format");
+            const std::string fmtStr(fmt);
             const bool asBin = fmt.empty() ? isLong : (fmt == "bin");
             const bool gz = queryFlag(req.query(), "compress");
             bool found = asset::with(sv, [&](Asset* a) {
-                Data tmp;
-                tmp.fromAsset(a);
                 if (asBin) {
-                    auto raw = Asset::fromData(&tmp, false, false).toBytes(gz);
+                    auto raw = schema::fromAsset<schema::BinS>(a, schema::BinS::ExportOptions{false, gz, false});
                     rep.fillText(std::string(reinterpret_cast<const char*>(raw.data()), raw.size()),
                                  HTTP_STATUS_OK, "application/octet-stream");
+                } else if (!fmtStr.empty() && fmtStr != "json" && schema::hasSchemaFormat(fmtStr)) {
+                    rep.fillText(schema::schemaFromAsset(fmtStr, a), HTTP_STATUS_OK, "text/plain; charset=utf-8");
                 } else {
-                    rep.fillJson(schema::fromData<schema::JsonS>(&tmp, schema::JsonS::compact()));
+                    rep.fillJson(schema::fromAsset<schema::JsonS>(a, schema::JsonS::compact()));
                 }
             }, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
             if (!found) rep.fillJson("{\"error\":\"asset not found\"}", HTTP_STATUS_NOT_FOUND);
@@ -174,10 +175,15 @@ struct NodeHttpServer::Private
             const auto& body = req.body;
             const bool isBin = (body.size() >= 4 && std::memcmp(body.data(), "VEBN", 4) == 0)
                             || (body.size() >= 2 && static_cast<uint8_t>(body[0]) == 0x1F && static_cast<uint8_t>(body[1]) == 0x8B);
+            auto fmt = queryParam(req.query(), "format");
+            const std::string fmtStr(fmt);
             Asset::Pack pack;
-            Data tmp;
-            if (isBin) pack = Asset::fromBytes(body.data(), body.size());
-            else if (schema::toData<schema::JsonS>(&tmp, body)) pack = Asset::fromData(&tmp, false, false);
+            if (isBin || fmtStr == "bin")
+                pack = schema::toAsset<schema::BinS>(reinterpret_cast<const uint8_t*>(body.data()), body.size());
+            else if (!fmtStr.empty() && schema::hasSchemaFormat(fmtStr))
+                pack = schema::schemaToAsset(fmtStr, body);
+            else
+                pack = schema::toAsset<schema::JsonS>(body);
             if (!sv.empty() && pack && asset::mount(sv, std::move(pack)))
                 rep.fillJson("");
             else

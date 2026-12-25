@@ -14,34 +14,16 @@
 #include "var.h"
 #include "loop.h"
 
-constexpr const char* VE_UNDEFINED_OBJECT_NAME = "@undefined";
-
 namespace ve {
 
-/**
-* @brief Object — minimal controllable entity with signal/slot
-*
-* Thread-safe signal connection and dispatch.
-* Callbacks are invoked outside the lock (no deadlock in trigger).
-*
-* Dispatch priority for trigger():
-*   1. per-connection Loop  (if set in connect())
-*   2. direct call             (zero-overhead, default for pure C++)
-*
-* Signal data passing (Godot-like):
-*   trigger<S>()                       → Var()        (null, no data)
-*   trigger<S>(arg)                    → Var(arg)     (single value)
-*   trigger<S>(arg1, arg2, ...)        → Var(ListV)   (packed as list)
-*
-*   connect<S>(obs, [](const Var& v) { ... })          → raw Var callback
-*   connect<S>(obs, [](int a, string b) { ... })       → auto-unpack from Var
-*   connect<S>(obs, []() { ... })                      → ignore data
-*/
+// Thread-safe signal/slot entity with per-connection Loop dispatch (nullptr = direct).
+// Trigger args pack into Var (0 -> NONE, 1 -> Var, 2+ -> ListV); slots support
+// partial-arg matching. Timers allocate ids >= TIMER_BASE and stop on ~Object().
 struct VE_API Object : Entity
 {
     // --- internal: Var → typed args dispatch (uses basic::FnTraits) ---
     //
-    // Qt-like partial-arg matching:
+    // Partial-arg matching:
     //   Slot may accept fewer parameters than trigger sends.
     //   - 0 args  → ignore data
     //   - 1 arg   → if data is a List (multi-arg trigger), unpack data[0];
@@ -169,29 +151,7 @@ public:
     void disconnectAll(SignalT signal);   // drop every observer of one signal
     void disconnectAll();
 
-    // --- timers ---
-    //
-    // A timer cannot outlive a scheduler, so it is not an entity of its own:
-    // startTimer() allocates a signal on this object and returns its id. The
-    // object emits that signal every interval, carrying a 1-based tick count.
-    //
-    //     auto tick = startTimer(100);
-    //     connect(tick, this, [](int64_t n) { ... });
-    //     killTimer(tick);
-    //
-    // The timer runs on `loop` — by default the loop executing the call, else
-    // loop::main(). Ticks are delivered on that loop's thread unless the
-    // connection names a Loop of its own. Repeating timers are fixed-rate and
-    // skip missed ticks rather than bursting to catch up; a single-shot timer
-    // drops its connections after firing.
-    //
-    // Timers die with the object: ~Object kills them and waits for an in-flight
-    // tick, so a slot never runs against a dead object. killTimer() only stops
-    // future ticks — it is safe from any thread, including from the slot itself.
-    //
-    // Ids are process-unique, never reused, and always >= TIMER_BASE, so they
-    // cannot collide with framework signals (which all live below it).
-    // Returns 0 when the loop has no scheduler.
+    // --- timers (signal ids >= TIMER_BASE; 0 if loop has no scheduler) ---
     static constexpr SignalT TIMER_BASE = 0x1'0000'0000;
 
     SignalT startTimer(uint64_t ms, bool repeat = true, Loop* loop = nullptr);
@@ -208,27 +168,6 @@ protected:
 
 private:
     VE_DECLARE_UNIQUE_PRIVATE
-};
-
-/**
-* @brief Manager Class is a convenient object container
-*/
-class VE_API Manager : public Object, public Hash<Object*>
-{
-public:
-    explicit Manager(const std::string& name);
-    virtual ~Manager();
-
-    Object* add(Object* obj, bool delete_if_failed = false);
-    template<typename SubObj> std::enable_if_t<std::is_base_of_v<Object, SubObj>, SubObj*> add(SubObj* obj, bool delete_if_failed = false)
-    { return add(static_cast<Object *>(obj), delete_if_failed) ? obj : nullptr; }
-
-    bool remove(Object* obj, bool auto_delete = true);
-    bool remove(const std::string& name, bool auto_delete = true);
-
-    Object* get(const std::string& key) const;
-    template<class SubObj> std::enable_if_t<std::is_base_of_v<Object, SubObj>, SubObj*> get(const std::string& key) const
-    { return static_cast<SubObj*>(get(key)); }
 };
 
 } // namespace ve

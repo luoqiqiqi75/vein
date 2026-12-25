@@ -1,5 +1,5 @@
 // ----------------------------------------------------------------------------
-// log.h
+// log.h — Logging macros, stream helpers, and configuration
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
@@ -30,7 +30,7 @@ enum class LogLevel
     Ignore  = -1,
     Debug   = 0,
     Info,
-    Waring,
+    Warning,
     Error,
     Sudo
 };
@@ -46,8 +46,8 @@ template<LogLevel L> inline void logDispatch(const std::string_view& sv)
         internal::logWrite<L, VE_LOG_CONSOLE, VE_LOG_FILE>(sv);
 }
 
-// Any type with operator<<(std::ostream&, T) works here — STL types, Eigen
-// matrices, Qt types, user-defined types, etc. No special adaptation needed.
+// Any type with operator<<(std::ostream&, T) works here — standard types,
+// third-party types, user-defined types, etc. No special adaptation needed.
 template<typename T> inline std::ostream& streamPut(std::ostream& os, T&& t) { os << std::forward<T>(t); return os; }
 
 template<LogLevel L, bool Spacing> struct LogStream;
@@ -111,12 +111,12 @@ template<LogLevel L> struct LogStream<L, true>
 #endif
 
 #define veLogI ve::LogStream<ve::LogLevel::Info, false>()
-#define veLogW ve::LogStream<ve::LogLevel::Waring, false>()
+#define veLogW ve::LogStream<ve::LogLevel::Warning, false>()
 #define veLogE ve::LogStream<ve::LogLevel::Error, false>()
 #define veLogS ve::LogStream<ve::LogLevel::Sudo, false>()
 
 #define veLogIs ve::LogStream<ve::LogLevel::Info, true>()
-#define veLogWs ve::LogStream<ve::LogLevel::Waring, true>()
+#define veLogWs ve::LogStream<ve::LogLevel::Warning, true>()
 #define veLogEs ve::LogStream<ve::LogLevel::Error, true>()
 #define veLogSs ve::LogStream<ve::LogLevel::Sudo, true>()
 

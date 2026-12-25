@@ -1,9 +1,11 @@
-// bin_tcp_service.h — Binary TCP IPC (Var frames) for the Data tree: client + server
-//
-// Frame: [flag:1][len:4 LE][payload] with payload = bin::writeVar(Var).
-// Flag bits [7:6]: request, response, notify, error (see bin_tcp namespace).
-//
-// Typical payload Dict: { "op", "path", "args", "id" } / response { "id", "code", "data" }.
+// ----------------------------------------------------------------------------
+// bin_service.h — Binary TCP IPC server and client for the Data tree
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/global.h"
@@ -17,6 +19,7 @@ class Data;
 
 namespace service {
 
+// Wire frame: [flag:1][len:4 LE][bin::writeVar(payload)]; flag bits [7:6] = type.
 namespace bin {
 
 constexpr uint8_t FLAG_REQUEST   = 0x00;

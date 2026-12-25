@@ -166,6 +166,14 @@ Bytes exportTree(const Data* d, bool auto_ignore, bool compress, bool checksum)
     return pack.toBytes(compress);
 }
 
+Bytes exportTree(const Asset* a, bool auto_ignore, bool compress, bool checksum)
+{
+    if (!a) return {};
+    auto pack = Asset::fromAsset(a, checksum, auto_ignore);
+    if (!pack.valid()) return {};
+    return pack.toBytes(compress);
+}
+
 bool importTree(Data* d, const uint8_t* data, size_t len)
 {
     return importTree(d, data, len, Data::COPY_DEFAULT);

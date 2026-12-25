@@ -1,4 +1,11 @@
-// pipeline.h - transient command/proc execution graph
+// ----------------------------------------------------------------------------
+// pipeline.h — Transient command/proc execution graph
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "command.h"
@@ -67,11 +74,5 @@ protected:
 private:
     VE_DECLARE_SHARED_PRIVATE
 };
-
-namespace pipeline {
-
-
-
-} // namespace pipeline
 
 } // namespace ve

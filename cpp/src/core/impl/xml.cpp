@@ -6,6 +6,7 @@
 // Uses recursive Data::copy() for import (merge semantics).
 // ----------------------------------------------------------------------------
 #include "ve/core/impl/xml.h"
+#include "ve/core/asset.h"
 #include "ve/core/data.h"
 #include "ve/core/log.h"
 #include <pugixml.hpp>
@@ -15,29 +16,30 @@
 namespace ve {
 namespace impl::xml {
 
-// Helper: recursive ve::Data -> pugixml node (reverse of xmlNodeToData)
+// Helper: recursive Node (Data/Asset) -> pugixml node (reverse of xmlNodeToData)
 // depth: remaining element levels; attributes belong to the element and are always kept.
-static void dataToXmlNode(const Data* ve_d, pugi::xml_node& xml_node, bool auto_ignore, int depth)
+template<typename NodeT>
+static void nodeToXmlNode(const NodeT* ve_d, pugi::xml_node& xml_node, bool auto_ignore, int depth)
 {
     if (!ve_d) return;
 
     // value as text content
-    const Var& v = ve_d->get();
+    const Var v = ve_d->get();
     if (v.type() != Var::NONE && !v.isNull()) {
         xml_node.text().set(v.toString().c_str());
     }
 
     // children (including @attr children)
-    for (const auto* child : ve_d->children()) {
+    for (const auto* child : *ve_d) {
         if (!child) continue;
-        std::string child_name = child->name();
+        std::string child_name(child->name());
 
         if (auto_ignore && !child_name.empty() && child_name[0] == '_') continue;
 
         // Handle attributes
         if (!child_name.empty() && child_name[0] == '@') {
             std::string attr_name = child_name.substr(1);
-            const Var& attr_val = child->get();
+            const Var attr_val = child->get();
             if (attr_val.type() != Var::NONE && !attr_val.isNull()) {
                 xml_node.append_attribute(attr_name.c_str()) = attr_val.toString().c_str();
             }
@@ -53,19 +55,21 @@ static void dataToXmlNode(const Data* ve_d, pugi::xml_node& xml_node, bool auto_
             }
 
             auto xml_child = xml_node.append_child(child_name.c_str());
-            dataToXmlNode(child, xml_child, auto_ignore, depth - 1);
+            nodeToXmlNode(child, xml_child, auto_ignore, depth - 1);
         }
     }
 }
 
-std::string exportTree(const Data* d, const ExportOpts& opts)
+template<typename NodeT>
+static std::string exportTreeImpl(const NodeT* d, const ExportOpts& opts)
 {
     if (!d) return "";
 
     pugi::xml_document doc;
-    auto root = doc.append_child(d->name().empty() ? "root" : d->name().c_str());
+    std::string root_name(d->name());
+    auto root = doc.append_child(root_name.empty() ? "root" : root_name.c_str());
 
-    dataToXmlNode(d, root, opts.auto_ignore, opts.depth);
+    nodeToXmlNode(d, root, opts.auto_ignore, opts.depth);
 
     // pugixml only breaks lines in indent mode; format_raw emits a single line.
     const bool pretty = !opts.newline.empty();
@@ -90,6 +94,16 @@ std::string exportTree(const Data* d, const ExportOpts& opts)
     while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) out.pop_back();
     out += opts.tail;
     return out;
+}
+
+std::string exportTree(const Data* d, const ExportOpts& opts)
+{
+    return exportTreeImpl(d, opts);
+}
+
+std::string exportTree(const Asset* a, const ExportOpts& opts)
+{
+    return exportTreeImpl(a, opts);
 }
 
 // Helper: recursive pugixml node -> ve::Data (attrs as @key children)

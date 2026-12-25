@@ -1,38 +1,9 @@
 // ----------------------------------------------------------------------------
-// module.h - Module lifecycle
+// module.h — Module lifecycle and registration
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
 // See LICENSE file in the project root for full license information.
-// ----------------------------------------------------------------------------
-//
-// Lifecycle (driven by ve::entry):
-//   parents first:  all constructors → all init() → all prepare()
-//   children first: all ready() → ... → all deinit() → all destructors
-//
-// Module key
-//   "a.b.c" places the module at path /a/b/c on the global node tree
-//   ('.' -> '/'). "a" is the parent of "a.b", and so on.
-//
-// Load order
-//   Modules load in hierarchical pre-order: a parent always precedes its
-//   children, and each parent's whole subtree runs contiguously before the
-//   next sibling. Within a group of siblings sharing the same parent, order
-//   is by ascending priority (lower value = earlier); ties keep registration
-//   order. Priority is set at registration only (see VE_REGISTER_MODULE /
-//   VE_REGISTER_PRIORITY_MODULE) and is not inherited across the tree — it
-//   only orders direct siblings, so numbers on unrelated subtrees never
-//   interfere. Default priority is 100; use small distinct values (e.g.
-//   10 / 50 / 90) for readability, no need to spread them.
-//
-// Convention:
-//   constructor:  read data() config, create own resources (no cross-module deps)
-//   init():       data tree setup, register commands (parent before child)
-//   prepare():    resolve cross-module deps, connect peers (parent before child)
-//   ready():      start services, subscribe to data (child before parent)
-//   deinit():     stop services, disconnect (child before parent)
-//   destructor:   release own resources (child before parent)
-//
 // ----------------------------------------------------------------------------
 
 #pragma once
@@ -46,6 +17,10 @@ enum ModuleSignal : Object::SignalT {
     MODULE_STATE_CHANGED            = 0xFFFF'FFE1
 };
 
+// Lifecycle (driven by ve::entry):
+//   parents first:  ctor -> init() -> prepare()
+//   children first: ready() -> deinit() -> dtor
+// Module key "a.b" maps to /a/b; siblings load by ascending priority (default 100).
 class VE_API Module : public Object, public DataRef
 {
 public:
@@ -72,6 +47,12 @@ public:
     template<State s> void exeState();
 
 protected:
+    // Hook conventions:
+    //   ctor:    read data() config, allocate own resources (no cross-module deps)
+    //   init:    set up Data subtrees, register commands (parent before child)
+    //   prepare: resolve peer modules, connect signals (parent before child)
+    //   ready:   start services/timers, subscribe (child before parent)
+    //   deinit:  stop services/timers, disconnect (child before parent)
     virtual void init();
     virtual void prepare();
     virtual void ready();
@@ -80,8 +61,6 @@ protected:
 private:
     VE_DECLARE_PRIVATE
 };
-
-using ModuleFactory = Factory;
 
 namespace module {
 

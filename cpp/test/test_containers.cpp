@@ -68,20 +68,27 @@ VE_TEST(vector_from_std) {
     VE_ASSERT_EQ(v[0], 4);
 }
 
-// ==================== List ====================
+// ==================== List (std::deque) ====================
 
 VE_TEST(list_index_operator) {
     List<int> l;
     l.push_back(10);
     l.push_back(20);
-    VE_ASSERT_EQ(l[0], 10);
-    VE_ASSERT_EQ(l[1], 20);
+    l.prepend(5);
+    l.insertOne(2, 15);
+    VE_ASSERT_EQ(l.sizeAsInt(), 4);
+    VE_ASSERT_EQ(l[0], 5);
+    VE_ASSERT_EQ(l[1], 10);
+    VE_ASSERT_EQ(l[2], 15);
+    VE_ASSERT_EQ(l[3], 20);
 }
 
 VE_TEST(list_out_of_range) {
     List<int> l;
     l.push_back(1);
-    VE_ASSERT_THROWS(l[5]);
+    VE_ASSERT(!l.has(5));
+    VE_ASSERT_EQ(l.value(5, -1), -1);
+    VE_ASSERT_THROWS(l.at(5));
 }
 
 // ==================== Map ====================

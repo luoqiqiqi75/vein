@@ -459,16 +459,22 @@ Asset::Pack Asset::open(const std::string& filepath, bool use_mmap)
     return pack;
 }
 
-Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_ignore)
+struct BuiltBinImage {
+    std::unique_ptr<uint64_t[]> aligned_buf;
+    std::size_t size = 0;
+};
+
+template<typename NodeT>
+static BuiltBinImage buildImageFromNode(const NodeT* root, bool with_checksum, bool auto_ignore)
 {
-    Pack pack;
-    if (!root || !isHostLittleEndian()) return pack;
+    BuiltBinImage out;
+    if (!root || !isHostLittleEndian()) return out;
 
     // 1. BFS traversal: guarantees every parent's direct children are contiguous in nodes[]
     struct BfsItem {
-        const Data* data;
-        uint32_t    id;
-        uint32_t    parent_id;
+        const NodeT* node;
+        uint32_t     id;
+        uint32_t     parent_id;
     };
 
     std::vector<BinNodeRecord> records;
@@ -478,13 +484,14 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
 
     // Deduplicate node names in string_pool (huge savings on repeated field keys)
     std::unordered_map<std::string, uint32_t> name_dedup;
-    auto internName = [&](const std::string& nm, uint32_t& out_off, uint32_t& out_len) {
+    auto internName = [&](std::string_view nm, uint32_t& out_off, uint32_t& out_len) {
         if (nm.empty()) {
             out_off = 0;
             out_len = 0;
             return;
         }
-        auto it = name_dedup.find(nm);
+        std::string key(nm);
+        auto it = name_dedup.find(key);
         if (it != name_dedup.end()) {
             out_off = it->second;
             out_len = static_cast<uint32_t>(nm.size());
@@ -492,7 +499,7 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
         }
         const uint32_t off = static_cast<uint32_t>(string_pool.size());
         appendBytes(string_pool, nm.data(), nm.size());
-        name_dedup.emplace(nm, off);
+        name_dedup.emplace(std::move(key), off);
         out_off = off;
         out_len = static_cast<uint32_t>(nm.size());
     };
@@ -572,11 +579,9 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
         const BfsItem cur = q.front();
         q.pop();
 
-        // Snapshot children once per node (filtering underscore-prefixed children when auto_ignore is set)
-        const auto raw_ch = cur.data->children();
-        std::vector<const Data*> ch;
-        ch.reserve(raw_ch.size());
-        for (const Data* c : raw_ch) {
+        std::vector<const NodeT*> ch;
+        ch.reserve(static_cast<std::size_t>(cur.node->count()));
+        for (const NodeT* c : *cur.node) {
             if (auto_ignore && c && !c->name().empty() && c->name()[0] == '_') {
                 continue;
             }
@@ -592,13 +597,13 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
         rec.child_count = ch_count;
         rec.hash_off    = BIN_INVALID_IDX;
         rec.hash_pow2   = 0;
-        internName(cur.data->name(), rec.name_off, rec.name_len);
-        encodeNodeValue(cur.data->get(), rec.val_type, rec.val_payload);
+        internName(cur.node->name(), rec.name_off, rec.name_len);
+        encodeNodeValue(cur.node->get(), rec.val_type, rec.val_payload);
 
         // Build per-node open-addressing child hash table when child_count > BIN_HASH_THRESHOLD
         if (ch_count > BIN_HASH_THRESHOLD) {
             uint32_t named_count = 0;
-            for (const Data* c : ch) {
+            for (const NodeT* c : ch) {
                 if (c && !c->name().empty()) ++named_count;
             }
             if (named_count > 0) {
@@ -613,7 +618,7 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
 
                 // Insert in exact child order -> linear probing preserves strict insertion order
                 for (uint32_t i = 0; i < ch_count; ++i) {
-                    const Data* c = ch[i];
+                    const NodeT* c = ch[i];
                     if (!c || c->name().empty()) continue;
                     const uint32_t h = hashNameNonZero(c->name());
                     uint32_t slot = h & mask;
@@ -656,12 +661,11 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
     const uint64_t pay_size      = static_cast<uint64_t>(payload_pool.size());
     const uint64_t total_size    = alignUp8(pay_off + pay_size);
 
-    if (total_size > (std::numeric_limits<std::size_t>::max)()) return pack;
+    if (total_size > (std::numeric_limits<std::size_t>::max)()) return out;
     const std::size_t words = static_cast<std::size_t>((total_size + 7u) / 8u);
 
-    auto impl = std::make_unique<Pack::Impl>();
-    impl->aligned_fallback = std::make_unique<uint64_t[]>(words);
-    uint8_t* dst = reinterpret_cast<uint8_t*>(impl->aligned_fallback.get());
+    out.aligned_buf = std::make_unique<uint64_t[]>(words);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(out.aligned_buf.get());
     std::memset(dst, 0, static_cast<std::size_t>(total_size));
 
     BinHeader hdr{};
@@ -698,8 +702,43 @@ Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_igno
     }
     std::memcpy(dst, &hdr, sizeof(BinHeader));
 
-    impl->data = dst;
-    impl->size = static_cast<std::size_t>(total_size);
+    out.size = static_cast<std::size_t>(total_size);
+    return out;
+}
+
+Asset::Pack Asset::fromData(const Data* root, bool with_checksum, bool auto_ignore)
+{
+    auto img = buildImageFromNode(root, with_checksum, auto_ignore);
+    Asset::Pack pack;
+    if (!img.aligned_buf || img.size == 0) return pack;
+    auto impl = std::make_unique<Asset::Pack::Impl>();
+    impl->aligned_fallback = std::move(img.aligned_buf);
+    impl->data = reinterpret_cast<uint8_t*>(impl->aligned_fallback.get());
+    impl->size = img.size;
+    impl->is_mapped = false;
+    pack._impl = std::move(impl);
+    return pack;
+}
+
+Asset::Pack Asset::fromAsset(const Asset* root, bool with_checksum, bool auto_ignore)
+{
+    if (!root || !isHostLittleEndian()) return {};
+    // Fast path: root of an already-built shard with no filtering and matching checksum flag.
+    if (root->_parent_id == BIN_INVALID_IDX && !auto_ignore) {
+        const BinHeader* hdr = assetHeader(root, root->_self_id);
+        const bool has_checksum = (hdr->flags & BIN_FLAG_CHECKSUM) != 0;
+        if (has_checksum == with_checksum) {
+            return Asset::fromBytes(assetBase(root, root->_self_id),
+                                    static_cast<std::size_t>(hdr->file_size));
+        }
+    }
+    auto img = buildImageFromNode(root, with_checksum, auto_ignore);
+    Asset::Pack pack;
+    if (!img.aligned_buf || img.size == 0) return pack;
+    auto impl = std::make_unique<Asset::Pack::Impl>();
+    impl->aligned_fallback = std::move(img.aligned_buf);
+    impl->data = reinterpret_cast<uint8_t*>(impl->aligned_fallback.get());
+    impl->size = img.size;
     impl->is_mapped = false;
     pack._impl = std::move(impl);
     return pack;

@@ -2,6 +2,7 @@
 // json.cpp — JSON serialization for Var and Data (simdjson parse + C++ stringify)
 // ----------------------------------------------------------------------------
 #include "ve/core/impl/json.h"
+#include "ve/core/asset.h"
 #include "ve/core/data.h"
 
 #include <simdjson.h>
@@ -13,9 +14,7 @@ using JsonOpts = ExportOpts;
 // ============================================================================
 // Stringify helpers (pure C++)
 // ============================================================================
-static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& options, int depth, int currentDepth);
-
-static void escape(const std::string& s, std::string& out)
+static void escape(std::string_view s, std::string& out)
 {
     out.reserve(out.size() + s.size() + 2);
     for (char c : s) {
@@ -123,7 +122,8 @@ static void varToJson(const Var& v, std::string& out, const JsonOpts& options)
     }
 }
 
-static bool isIgnoredChild(const Data* child, const JsonOpts& options)
+template<typename NodeT>
+static bool isIgnoredChild(const NodeT* child, const JsonOpts& options)
 {
     return options.auto_ignore
         && child
@@ -133,7 +133,8 @@ static bool isIgnoredChild(const Data* child, const JsonOpts& options)
 
 // Emits `nl` between lines and indent-based padding only when `nl` is non-empty
 // (padding without line breaks would just bloat single-line output).
-static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& options, int depth, int currentDepth)
+template<typename NodeT>
+static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& options, int depth, int currentDepth)
 {
     const std::string& nl = options.newline;
     const int indent = options.indent;
@@ -144,8 +145,9 @@ static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& opti
     const std::string pad1 = padding(depth + 1);
 
     auto emitValue = [&]() {
-        if (!d->get().isNull()) {
-            varToJson(d->get(), out, options);
+        const Var v = d->get();
+        if (!v.isNull()) {
+            varToJson(v, out, options);
         } else {
             out += "null";
         }
@@ -157,10 +159,9 @@ static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& opti
         return;
     }
 
-    auto all_children = d->children();
-    Vector<const Data*> visible_children;
-    visible_children.reserve(all_children.sizeAsInt());
-    for (auto* child : all_children) {
+    Vector<const NodeT*> visible_children;
+    visible_children.reserve(static_cast<std::size_t>(d->count()));
+    for (auto* child : *d) {
         if (!isIgnoredChild(child, options))
             visible_children.push_back(child);
     }
@@ -178,7 +179,7 @@ static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& opti
         int i = 0;
         for (auto* c : visible_children) {
             out += pad1;
-            dataToJsonImpl(c, out, options, depth + 1, currentDepth + 1);
+            nodeToJsonImpl(c, out, options, depth + 1, currentDepth + 1);
             if (++i < nch) out += ",";
             out += nl;
         }
@@ -186,22 +187,23 @@ static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& opti
         return;
     }
 
-    const bool hasVal = !d->get().isNull();
+    const Var self_val = d->get();
+    const bool hasVal = !self_val.isNull();
     out += "{" + nl;
     Strings names;
-    Hash<Vector<const Data*>> named_groups;
-    Vector<const Data*> anonymous_children;
-    Hash<char> seen;
+    Hash<const NodeT*> first_by_name;
+    Vector<const NodeT*> anonymous_children;
     for (auto* child : visible_children) {
-        if (child->name().empty()) {
+        auto nm_sv = child->name();
+        if (nm_sv.empty()) {
             anonymous_children.push_back(child);
             continue;
         }
-        if (!seen.count(child->name())) {
-            seen[child->name()] = 0;
-            names.push_back(child->name());
+        std::string nm(nm_sv);
+        if (!first_by_name.count(nm)) {
+            first_by_name[nm] = child;
+            names.push_back(std::move(nm));
         }
-        named_groups[child->name()].push_back(child);
     }
 
     const int anonCnt = anonymous_children.sizeAsInt();
@@ -211,17 +213,16 @@ static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& opti
 
     if (hasVal) {
         out += pad1 + "\"_value\": ";
-        varToJson(d->get(), out, options);
+        varToJson(self_val, out, options);
         if (++fieldIdx < totalFields) out += ",";
         out += nl;
     }
 
     for (auto& nm : names) {
-        auto& group = named_groups[nm];
         out += pad1 + "\"";
         escape(nm, out);
         out += "\": ";
-        dataToJsonImpl(group[0], out, options, depth + 1, currentDepth + 1);
+        nodeToJsonImpl(first_by_name[nm], out, options, depth + 1, currentDepth + 1);
         if (++fieldIdx < totalFields) out += ",";
         out += nl;
     }
@@ -231,7 +232,7 @@ static void dataToJsonImpl(const Data* d, std::string& out, const JsonOpts& opti
         const std::string pad2 = padding(depth + 2);
         for (int i = 0; i < anonCnt; ++i) {
             out += pad2;
-            dataToJsonImpl(anonymous_children[i], out, options, depth + 2, currentDepth + 1);
+            nodeToJsonImpl(anonymous_children[i], out, options, depth + 2, currentDepth + 1);
             if (i + 1 < anonCnt) out += ",";
             out += nl;
         }
@@ -257,7 +258,17 @@ std::string exportTree(const Data* d, const ExportOpts& opts)
     if (!d) return "null";
     std::string out;
     out.reserve(256);
-    dataToJsonImpl(d, out, opts, 0, 0);
+    nodeToJsonImpl(d, out, opts, 0, 0);
+    out += opts.tail;
+    return out;
+}
+
+std::string exportTree(const Asset* a, const ExportOpts& opts)
+{
+    if (!a) return "null";
+    std::string out;
+    out.reserve(256);
+    nodeToJsonImpl(a, out, opts, 0, 0);
     out += opts.tail;
     return out;
 }

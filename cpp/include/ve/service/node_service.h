@@ -1,4 +1,11 @@
-// node_service.h — Node access servers (Data + Asset + Command): HTTP, WebSocket, TCP, UDP
+// ----------------------------------------------------------------------------
+// node_service.h — Node access servers (HTTP, WebSocket, TCP, UDP)
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/global.h"

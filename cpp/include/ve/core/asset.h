@@ -1,26 +1,11 @@
 // ----------------------------------------------------------------------------
-// asset.h — ve::Asset (immutable flat read-only tree shard, unified VE bin format)
+// asset.h — ve::Asset (immutable flat read-only tree shard)
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
 // See LICENSE file in the project root for full license information.
 // ----------------------------------------------------------------------------
-//
-// Design:
-//   - Asset inherits ve::Node<Asset> (zero-byte EBO) and shares all key/path
-//     structure semantics (VE_NODE_PATH_SEP / VE_NODE_KEY_SEP / RefT) with Data.
-//   - Every Asset is a fixed 40-byte standard-layout record living directly inside
-//     a contiguous VE bin slab (mmap or aligned RAM buffer). Zero pointers are
-//     stored on disk; any Asset* computes its header/root via `this - _self_id`.
-//   - Read-only by construction: all public methods are const; ctors, copy,
-//     assignment and destructor are private/deleted so callers cannot mutate
-//     or delete individual nodes.
-//   - Deterministic ownership: Asset::Pack is a move-only RAII owner (no
-//     shared_ptr). Destroying a Pack or calling ve::asset::unmount() unmaps
-//     and frees the shard deterministically.
-//   - Independent of data.h / object.h: Asset -> Data conversion lives on Data
-//     as Data::fromAsset(const Asset*, ...).
-// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "var.h"
@@ -29,6 +14,8 @@ namespace ve {
 
 class Data;
 
+// Immutable 40-byte zero-pointer tree node living inside a contiguous VE bin slab
+// (OS mmap or aligned RAM), deterministically owned by move-only Asset::Pack.
 class VE_API VE_EMPTY_BASES Asset : public Node<Asset>
 {
 public:
@@ -80,6 +67,7 @@ public:
     static Pack fromBytes(const void* bytes, std::size_t size);
     static Pack fromBytes(Bytes&& bytes);
     static Pack fromData(const Data* root, bool with_checksum = false, bool auto_ignore = false);
+    static Pack fromAsset(const Asset* root, bool with_checksum = false, bool auto_ignore = false);
 
     // --- identity & value (all const, zero mutators) ---
     std::string_view name() const;
@@ -182,7 +170,6 @@ public:
     Ints    toInts() const    { Ints is;    toList(is); return is; }
     Doubles toDoubles() const { Doubles ds; toList(ds); return ds; }
     Strings toStrings() const { Strings ss; toList(ss); return ss; }
-    Values  toValues() const  { Values vs;  toList(vs); return vs; }
 
     Var::DictV toDict() const
     {

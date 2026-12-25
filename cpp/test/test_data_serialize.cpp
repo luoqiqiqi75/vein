@@ -529,3 +529,43 @@ VE_TEST(data_serialize_registry_opts_depth) {
     VE_ASSERT_EQ(schema::schemaFromData("dump", &src, &opts), "= root body\n");
     VE_ASSERT(!schema::schemaToData("dump", &src, "ignored"));
 }
+
+namespace serialize_convert_ns {
+
+struct Abc {
+    int x = 0;
+    int y = 0;
+};
+
+inline bool parse(const Abc& v, std::string& out) {
+    out = std::to_string(v.x) + "," + std::to_string(v.y);
+    return true;
+}
+
+inline bool parse(const std::string& s, Abc& out) {
+    auto comma = s.find(',');
+    if (comma == std::string::npos) return false;
+    int x = 0, y = 0;
+    if (!Convert<int>::fromString(s.substr(0, comma), x)) return false;
+    if (!Convert<int>::fromString(s.substr(comma + 1), y)) return false;
+    out = {x, y};
+    return true;
+}
+
+} // namespace serialize_convert_ns
+
+VE_TEST(data_serialize_custom_convert_chain) {
+    using serialize_convert_ns::Abc;
+
+    Data src("root");
+    src.at("abc")->set(Abc{3, 4});
+
+    auto json = schema::fromData<schema::JsonS>(&src, schema::JsonS::compact());
+    VE_ASSERT_EQ(json, "{\"abc\": \"3,4\"}");
+
+    Data dst("dst");
+    VE_ASSERT(schema::toData<schema::JsonS>(&dst, json));
+    Abc restored = dst.at("abc")->getAs<Abc>();
+    VE_ASSERT_EQ(restored.x, 3);
+    VE_ASSERT_EQ(restored.y, 4);
+}

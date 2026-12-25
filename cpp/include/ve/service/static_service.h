@@ -1,4 +1,11 @@
-// static_service.h — StaticServer: static file hosting + HTTP proxy
+// ----------------------------------------------------------------------------
+// static_service.h — Static file hosting and HTTP reverse proxy
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/global.h"

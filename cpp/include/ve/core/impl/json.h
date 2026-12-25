@@ -1,24 +1,24 @@
 // ----------------------------------------------------------------------------
-// ve/core/impl/json.h — JSON serialization for Var and Data
+// json.h — JSON serialization for Var and Data
 // ----------------------------------------------------------------------------
-// Internal API. Used by service layer (terminal, http, ws).
-// Parse side uses simdjson on-demand; stringify is pure C++.
-//
-// Data export (exportTree): leaf nodes use Var JSON; non-leaf shape is decided by the first child:
-//   - no children: serialize node value (or null if Var is NONE / isNull()).
-//   - first child has a non-empty name: JSON object (named keys, optional "_value", "" for anonymous children).
-//     Repeated named siblings are not representable in JSON and only the first one is exported.
-//   - first child has an empty name: JSON array (children in order, names ignored).
-// Parse/import follows unique-key schema semantics. Repeated object keys overwrite earlier ones.
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
 // ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/core/var.h"
 
 namespace ve {
 
+class Asset;
 class Data;
 
+// Internal API (simdjson on-demand parse, pure C++ stringify).
+// exportTree shape: leaf -> Var JSON; non-leaf follows first child (named -> JSON object
+// with optional "_value" and first-only duplicate names; anonymous -> JSON array).
+// importTree(copy_flags) merges via Data::copy(); repeated JSON keys overwrite earlier ones.
 namespace impl::json {
 
 // Var <-> JSON string
@@ -39,6 +39,7 @@ struct ExportOpts
 };
 
 VE_API std::string exportTree(const Data* d, const ExportOpts& opts = {});
+VE_API std::string exportTree(const Asset* a, const ExportOpts& opts = {});
 VE_API bool        importTree(Data* d, const std::string& json);
 VE_API bool        importTree(Data* d, const std::string& json, int copy_flags);
 

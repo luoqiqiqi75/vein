@@ -1,12 +1,11 @@
-// res.h - embedded resource registry
-//
-// Files compiled into the library via the ve_embed_files() CMake helper register
-// themselves here at static-init time and are read back by logical path:
-//
-//   ve::res::read("ve/service/op.json")  -> string_view over the embedded bytes
-//
-// Content is baked into the binary (no external file to lose); the returned view
-// stays valid for the program lifetime.
+// ----------------------------------------------------------------------------
+// res.h — Embedded resource registry
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/global.h"
@@ -16,6 +15,7 @@
 #include <string_view>
 
 namespace ve {
+// Static embedded blobs registered by CMake ve_embed_files(); views live for program lifetime.
 namespace res {
 
 // Register an embedded blob under a logical path. Called by generated code.

@@ -139,9 +139,4 @@ void Pipeline::sync(Loop* cur_l) const
     }
 }
 
-namespace pipeline {
-
-
-} // namespace pipeline
-
 } // namespace ve

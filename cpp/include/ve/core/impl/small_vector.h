@@ -1,25 +1,9 @@
 // ----------------------------------------------------------------------------
-// ve/core/impl/small_vector.h — SmallVector with inline storage (SBO)
+// small_vector.h — SmallVector with inline storage (SBO)
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
 // See LICENSE file in the project root for full license information.
-// ----------------------------------------------------------------------------
-//
-// SmallVectorImpl<T, N>: a vector that stores up to N elements inline (no heap).
-// When size exceeds N, it falls back to heap allocation like std::vector.
-//
-// Design references:
-//   - LLVM SmallVector  (SBO + type-aware memcpy optimisation)
-//   - Godot LocalVector (simple contiguous vector with typed memory ops)
-//   - folly small_vector
-//
-// Key properties:
-//   - For trivially copyable T: memcpy/memmove for bulk operations
-//   - For non-trivial T: placement new + explicit destructor calls
-//   - Pointer-based iterators (T*) for zero-overhead random access
-//   - insert(pos, value) for positional insertion (needed by VE mixin)
-//   - Wrapped as ve::SmallVector in base.h with PrivateTContainerBase mixin
 // ----------------------------------------------------------------------------
 
 #pragma once

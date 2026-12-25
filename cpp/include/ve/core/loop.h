@@ -1,5 +1,5 @@
 // ----------------------------------------------------------------------------
-// loop.h - Event loop base class and core loop accessors
+// loop.h — Event loop base class and core loop accessors
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
@@ -34,8 +34,8 @@ public:
     virtual size_t processEvents();
 
     // Block as the process main loop until quit(). Default: poll processEvents()
-    // while isRunning(). Framework loops override exec() with the native one
-    // (QApplication::exec etc.); quit() must unblock exec() from any thread.
+    // while isRunning(). Host adapters override exec() with their native loop;
+    // quit() must unblock exec() from any thread.
     virtual int    exec();
     virtual void   quit(int exit_code = 0);
 
@@ -112,7 +112,7 @@ VE_API void  setPool(Loop* loop);
 // The loop whose task is currently executing on this thread (thread-local), or
 // nullptr when not inside any loop. Core loops set this while running tasks;
 // custom loops may call setCurrent() to participate. Used as the default driver
-// for Pipeline::sync()/pipeline::async().
+// for Pipeline::sync() / Pipeline::async().
 VE_API Loop* current();
 VE_API void  setCurrent(Loop* loop);
 

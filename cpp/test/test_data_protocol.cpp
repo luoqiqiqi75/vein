@@ -14,7 +14,7 @@ using namespace ve;
 
 VE_SETUP(node_protocol) {
     auto& f = factory::at("service/op");
-    schema::JsonS::toData(f.data(), std::string(res::read("ve/service/op.json")));
+    f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/op.json"))));
     service::registerNodeCommands(f);
 }
 

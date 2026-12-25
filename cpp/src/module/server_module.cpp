@@ -75,19 +75,19 @@ ServerModule::ServerModule()
 
     { // register op commands
         auto& f = factory::at("service/op");
-        schema::JsonS::toData(f.data(), std::string(res::read("ve/service/op.json")));
+        f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/op.json"))));
         service::registerNodeCommands(f);
     }
 
     { // register repl commands
         auto& f = factory::at("service/repl");
-        schema::JsonS::toData(f.data(), std::string(res::read("ve/service/repl.json")));
+        f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/repl.json"))));
         service::registerReplCommands(f);
     }
 
     { // register cmd commands (save/load)
         auto& f = factory::at("cmd");
-        schema::JsonS::toData(f.data(), std::string(res::read("ve/service/cmd.json")));
+        f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/cmd.json"))));
         service::registerCmdCommands(f);
     }
 }

@@ -1,14 +1,11 @@
 // ----------------------------------------------------------------------------
-// ve/core/impl/xml.h — XML serialization for Data (pugixml based)
+// xml.h — XML serialization for Data
 // ----------------------------------------------------------------------------
-// Per user requirement:
-// - Attributes become child nodes with "@" prefix (@id, @class).
-// - Text content becomes the node's value().
-// - Repeated children use name#N (b#0, b#1).
-// - Example: <a id="1" class="A"><b><c/></b><b/>123</a>
-//   → a node with value="123", children: @id, @class, b#0(with c), b#1
-// - Uses Data::copy() + CopyFlag bits for merge (insert/remove/update/replace).
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
 // ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/global.h"
@@ -16,8 +13,13 @@
 
 namespace ve {
 
+class Asset;
 class Data;
 
+// Internal API (pugixml based).
+// Mapping: attributes -> "@attr" children; text -> node value; repeated tags -> name#N.
+// Example: <a id="1"><b><c/></b><b/>123</a> -> a("123") { @id("1"), b#0{c}, b#1 }.
+// importTree(copy_flags) merges via Data::copy().
 namespace impl::xml {
 
 // Data tree <-> XML string
@@ -31,6 +33,7 @@ struct ExportOpts
 };
 
 VE_API std::string exportTree(const Data* d, const ExportOpts& opts = {});
+VE_API std::string exportTree(const Asset* a, const ExportOpts& opts = {});
 VE_API bool        importTree(Data* d, const std::string& xml);
 VE_API bool        importTree(Data* d, const std::string& xml, int copy_flags);
 

@@ -31,6 +31,37 @@ VE_TEST(result_code_segments)
     VE_ASSERT(accepted.isAccepted());
     VE_ASSERT_EQ(accepted.code(), 9);
     VE_ASSERT_EQ(accepted.message(), std::string("queued"));
+
+    // Combine with ok preserves the single non-zero code without shifting.
+    Result ok_plus_err = Result::ok() + Result::fail(-2, "bad");
+    VE_ASSERT_EQ(ok_plus_err.code(), -2);
+    VE_ASSERT_EQ(ok_plus_err.message(), std::string("bad"));
+    Result err_plus_ok = Result::fail(-3, "missing") + Result::ok();
+    VE_ASSERT_EQ(err_plus_ok.code(), -3);
+    VE_ASSERT_EQ(err_plus_ok.message(), std::string("missing"));
+
+    // Two non-zero results pack via left-shift: -1 + -2 == -((1 << 16) + 2).
+    Result combined = Result::fail(-1, "e1") + Result::fail(-2, "e2");
+    VE_ASSERT(combined.isError());
+    VE_ASSERT_EQ(combined.code(), -((1 << 16) + 2));
+    VE_ASSERT_EQ(combined.message(), std::string("e1,e2"));
+
+    // Mixed error + accepted remains negative (error).
+    Result mixed = Result::accept(1, "a1") + Result::fail(-2, "e2");
+    VE_ASSERT(mixed.isError());
+    VE_ASSERT_EQ(mixed.code(), -((1 << 16) + 2));
+
+    // Two accepted results pack positively.
+    Result both_acc = Result::accept(1, "a1") + Result::accept(2, "a2");
+    VE_ASSERT(both_acc.isAccepted());
+    VE_ASSERT_EQ(both_acc.code(), (1 << 16) + 2);
+
+    // Chained overflow saturates cleanly to INT_MIN without flipping sign.
+    Result sat = combined;
+    sat += Result::fail(-3, "e3");
+    VE_ASSERT(sat.isError());
+    VE_ASSERT_EQ(sat.code(), std::numeric_limits<int>::min());
+    VE_ASSERT_EQ(sat.message(), std::string("e1,e2,e3"));
 }
 
 VE_TEST(factory_reg_proc_and_command_run)
@@ -509,18 +540,21 @@ VE_TEST(pipeline_slow_command_async)
 VE_TEST(factory_bind_from_instruction)
 {
     // The instruction-driven arg binder: CLI tokens -> named input fields, coerced
-    // by the input_schema. This is the terminal analog of cmd.input<JsonS>(body).
+    // by the immutable Asset input_schema.
     auto& f = command::factory();
     Data* n = f.reg("_test_bind",
         Var::callable([](Data*, Data*, Data*) -> Result { return Result::ok(); }));
-    schema::JsonS::toData(n->at("instruction"),
+    VE_ASSERT(f.mount("_test_bind.instruction", schema::toAsset<schema::JsonS>(
         R"({"usage":"_test_bind <path> [count]",
             "input_schema":{"type":"object",
               "properties":{
                 "path":{"type":"string"},
                 "count":{"type":"integer"},
                 "flag":{"type":"boolean"}},
-              "required":["path"]}})");
+              "required":["path"]}})")));
+    // Instruction stays immutable in Asset and never pollutes mutable Data.
+    VE_ASSERT(n->find("instruction") == nullptr);
+    VE_ASSERT(command::hasInstruction(f, "_test_bind"));
 
     // positional path + integer + boolean flag
     {
@@ -548,53 +582,106 @@ VE_TEST(factory_bind_from_instruction)
     }
 
     VE_ASSERT_EQ(command::usage(f, "_test_bind"), std::string("_test_bind <path> [count]"));
+    VE_ASSERT(f.unmount("_test_bind.instruction"));
 }
 
-VE_TEST(factory_bind_resolves_local_ref)
+VE_TEST(factory_bind_resolves_local_ref_and_isolates_plugins)
 {
-    // instruction authors may keep JSON Schema $ref to #/definitions/*;
-    // terminal bind/usage must follow them against the factory root.
+    // Plugin namespaces mount independent Asset shards under asset:/ve/factory/cmd/<plugin>.
+    // Local #/definitions/* $ref resolves strictly against each shard's own root, so
+    // registering before/after mount never clobbers Var::callable and plugins never collide.
     auto& f = command::factory();
-    Data* n = f.reg("_test_bind_ref",
-        Var::callable([](Data*, Data*, Data*) -> Result { return Result::ok(); }));
-    schema::JsonS::toData(n->at("instruction"),
-        R"({"usage":"_test_bind_ref <name>",
-            "input_schema":{"$ref":"#/definitions/device_selector"}})");
-    schema::JsonS::toData(f.data()->at("definitions/device_selector"),
-        R"({"type":"object",
-            "properties":{"name":{"type":"string"}},
-            "required":["name"],
-            "additionalProperties":false})");
+
+    // Mount BEFORE registering callable for plugin A, and AFTER registering for plugin B.
+    VE_ASSERT(f.mount("_test_plug_a", schema::toAsset<schema::JsonS>(R"({
+        "definitions": {
+            "selector": {
+                "type": "object",
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        "bind_ref": {
+            "instruction": {
+                "usage": "_test_plug_a.bind_ref <name>",
+                "input_schema": { "$ref": "#/definitions/selector" }
+            }
+        }
+    })")));
+    Data* a_node = command::reg("_test_plug_a.bind_ref",
+        [](Data*, Data*, Data*) -> Result { return Result::ok(); });
+    VE_ASSERT(a_node && a_node->get().isCallable());
+
+    Data* b_node = command::reg("_test_plug_b.bind_ref",
+        [](Data*, Data*, Data*) -> Result { return Result::ok(); });
+    VE_ASSERT(f.mount("_test_plug_b", schema::toAsset<schema::JsonS>(R"({
+        "definitions": {
+            "selector": {
+                "type": "object",
+                "properties": { "id": { "type": "integer" } },
+                "required": ["id"]
+            }
+        },
+        "bind_ref": {
+            "instruction": {
+                "input_schema": { "$ref": "#/definitions/selector" }
+            }
+        }
+    })")));
+    // Mounting after reg must never overwrite the callable in Data.
+    VE_ASSERT(b_node && b_node->get().isCallable());
 
     {
         Data in;
         std::string err;
-        VE_ASSERT(command::bind(f, "_test_bind_ref", ve::Strings{"body"}, &in, &err));
+        VE_ASSERT(command::bind(f, "_test_plug_a.bind_ref", ve::Strings{"body"}, &in, &err));
         VE_ASSERT_EQ(in.get("name").toString(), std::string("body"));
     }
     {
         Data in;
-        VE_ASSERT(command::bind(f, "_test_bind_ref", ve::Strings{"--name", "body"}, &in, nullptr));
+        VE_ASSERT(command::bind(f, "_test_plug_a.bind_ref", ve::Strings{"--name", "body"}, &in, nullptr));
         VE_ASSERT_EQ(in.get("name").toString(), std::string("body"));
     }
     {
         Data in;
         std::string err;
-        VE_ASSERT(!command::bind(f, "_test_bind_ref", ve::Strings{}, &in, &err));
+        VE_ASSERT(!command::bind(f, "_test_plug_a.bind_ref", ve::Strings{}, &in, &err));
         VE_ASSERT(!err.empty());
     }
+    // Plugin B uses its own #/definitions/selector (id: integer), isolated from plugin A.
+    {
+        Data in;
+        VE_ASSERT(command::bind(f, "_test_plug_b.bind_ref", ve::Strings{"42"}, &in, nullptr));
+        VE_ASSERT_EQ(in.get("id").toInt(), 42);
+        VE_ASSERT_EQ(command::usage(f, "_test_plug_b.bind_ref"), std::string("_test_plug_b.bind_ref <id>"));
+    }
 
-    Data* schema = command::inputSchema(f, "_test_bind_ref");
-    VE_ASSERT(schema != nullptr);
-    VE_ASSERT(schema->find("properties/name") != nullptr);
+    // Scoped withInstruction + resolveSchemas expands a describe-style Data copy in place.
+    bool saw_schema = false;
+    VE_ASSERT(command::withInstruction(f, "_test_plug_a.bind_ref", [&](const Asset* instr, const Asset* root) {
+        const Asset* schema = command::inputSchema(instr, root);
+        VE_ASSERT(schema != nullptr);
+        VE_ASSERT(schema->find("properties/name") != nullptr);
 
-    // resolveSchemas expands a describe-style copy in place
-    Data copy;
-    copy.copy(n->find("instruction"));
-    VE_ASSERT(copy.find("input_schema/$ref") != nullptr);
-    command::resolveSchemas(&copy, f.data());
-    VE_ASSERT(copy.find("input_schema/properties/name") != nullptr);
-    VE_ASSERT(copy.find("input_schema/$ref") == nullptr);
+        Data copy;
+        copy.fromAsset(instr);
+        VE_ASSERT(copy.find("input_schema/$ref") != nullptr);
+        command::resolveSchemas(&copy, root);
+        VE_ASSERT(copy.find("input_schema/properties/name") != nullptr);
+        VE_ASSERT(copy.find("input_schema/$ref") == nullptr);
+        saw_schema = true;
+    }));
+    VE_ASSERT(saw_schema);
+
+    // Inline description passed to command::reg lives in immutable Asset, not Data.
+    Data* d_node = command::reg("_test_inline_desc", []() {}, "inline asset doc");
+    VE_ASSERT(d_node && d_node->find("instruction") == nullptr);
+    VE_ASSERT_EQ(command::description("_test_inline_desc"), std::string("inline asset doc"));
+
+    VE_ASSERT(f.unmount("_test_plug_a"));
+    VE_ASSERT(f.unmount("_test_plug_b"));
+    VE_ASSERT(f.unmount("_test_inline_desc.instruction"));
 }
 
 VE_TEST(result_convert_to_node)

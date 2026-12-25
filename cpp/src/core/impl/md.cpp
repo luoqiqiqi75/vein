@@ -2,6 +2,7 @@
 // md.cpp — Markdown export/import for Data
 // ----------------------------------------------------------------------------
 #include "ve/core/impl/md.h"
+#include "ve/core/asset.h"
 #include "ve/core/data.h"
 #include "ve/core/log.h"
 
@@ -58,7 +59,8 @@ static std::string stripNodeNameSuffix(const std::string& name)
 // ============================================================================
 
 // depth: remaining child levels below node.
-static void exportNodeRecursive(const Data* d, std::ostringstream& oss, int parentLevel,
+template<typename NodeT>
+static void exportNodeRecursive(const NodeT* d, std::ostringstream& oss, int parentLevel,
                                 bool auto_ignore, int depth)
 {
     if (!d) {
@@ -67,7 +69,7 @@ static void exportNodeRecursive(const Data* d, std::ostringstream& oss, int pare
 
     // Determine actual level
     int actualLevel = parentLevel + 1;
-    if (const Data* levelNode = d->find("_level")) {
+    if (const NodeT* levelNode = d->find("_level")) {
         actualLevel = levelNode->get().toInt(actualLevel);
     }
     actualLevel = std::min(actualLevel, 6);  // MD max 6 levels
@@ -78,10 +80,10 @@ static void exportNodeRecursive(const Data* d, std::ostringstream& oss, int pare
 
         // Get title: prefer _title, fallback to name
         std::string title;
-        if (const Data* titleNode = d->find("_title")) {
+        if (const NodeT* titleNode = d->find("_title")) {
             title = titleNode->get().toString();
         } else {
-            title = stripNodeNameSuffix(d->name());
+            title = stripNodeNameSuffix(std::string(d->name()));
         }
 
         if (!title.empty()) {
@@ -107,12 +109,12 @@ static void exportNodeRecursive(const Data* d, std::ostringstream& oss, int pare
 
     // Export children
     if (depth == 0) return;
-    for (const Data* child : d->children()) {
+    for (const NodeT* child : *d) {
         if (!child) {
             continue;
         }
         if (auto_ignore) {
-            std::string childName = child->name();
+            auto childName = child->name();
             if (!childName.empty() && childName[0] == '_') {
                 continue;
             }
@@ -122,7 +124,8 @@ static void exportNodeRecursive(const Data* d, std::ostringstream& oss, int pare
     }
 }
 
-std::string exportTree(const Data* d, bool auto_ignore, int depth)
+template<typename NodeT>
+static std::string exportTreeImpl(const NodeT* d, bool auto_ignore, int depth)
 {
     if (!d) {
         return "";
@@ -144,12 +147,12 @@ std::string exportTree(const Data* d, bool auto_ignore, int depth)
 
     // Export children as headings
     if (depth == 0) return oss.str();
-    for (const Data* child : d->children()) {
+    for (const NodeT* child : *d) {
         if (!child) {
             continue;
         }
         if (auto_ignore) {
-            std::string childName = child->name();
+            auto childName = child->name();
             if (!childName.empty() && childName[0] == '_') {
                 continue;
             }
@@ -159,6 +162,16 @@ std::string exportTree(const Data* d, bool auto_ignore, int depth)
     }
 
     return oss.str();
+}
+
+std::string exportTree(const Data* d, bool auto_ignore, int depth)
+{
+    return exportTreeImpl(d, auto_ignore, depth);
+}
+
+std::string exportTree(const Asset* a, bool auto_ignore, int depth)
+{
+    return exportTreeImpl(a, auto_ignore, depth);
 }
 
 // ============================================================================

@@ -3,7 +3,7 @@
 // Private (under src/), not exported.
 //
 // Service I/O is intentionally separate from ve::Loop. Loop is the abstract
-// scheduler for VE tasks and may be backed by Qt, EventLoop, or an application
+// scheduler for VE tasks and may be backed by EventLoop or an external host
 // event loop. ServerRuntime owns transport-layer libhv I/O resources: one
 // shared EventLoopThreadPool plus every server wrapper constructed on it.
 #pragma once

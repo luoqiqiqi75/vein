@@ -1,4 +1,11 @@
-// rescue.h - process crash reporting (ve::service)
+// ----------------------------------------------------------------------------
+// rescue.h — Process crash reporting
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "ve/global.h"

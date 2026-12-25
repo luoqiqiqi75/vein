@@ -14,7 +14,7 @@ using namespace ve;
 
 VE_SETUP(service_commands) {
     auto& f = factory::at("cmd");
-    schema::JsonS::toData(f.data(), std::string(res::read("ve/service/cmd.json")));
+    f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/cmd.json"))));
     service::registerCmdCommands(f);
 }
 

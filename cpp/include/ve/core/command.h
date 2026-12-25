@@ -1,4 +1,11 @@
-// command.h - Proc, Command instance and command factory helpers
+// ----------------------------------------------------------------------------
+// command.h — Result, Proc, Command, and command factory helpers
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "factory.h"
@@ -21,10 +28,10 @@ struct Result
 
     Result() = default;
     Result(const int c, std::string m = {}) : _code(c), _message(std::move(m)) {}
-    Result(const Result& o) : _code(o.code()), _message(o._message) {}
-    Result(Result&& o) noexcept : _code(o.code()), _message(std::move(o._message)) {}
-    Result& operator=(const Result& o) { _code = o.code(); _message = o._message; return *this; }
-    Result& operator=(Result&& o) noexcept { _code = o.code(); _message = std::move(o._message); return *this; }
+    Result(const Result&) = default;
+    Result(Result&&) noexcept = default;
+    Result& operator=(const Result&) = default;
+    Result& operator=(Result&&) noexcept = default;
 
     int code() const { return _code; }
     // rvalue overload returns by value: result().message() on a temporary
@@ -53,24 +60,42 @@ struct Result
     { return accept(static_cast<int>(ec), std::move(message)); }
 
 private:
-    std::atomic<int> _code{FAILED};
-    std::string      _message;
+    int         _code{FAILED};
+    std::string _message;
 };
 
 inline Result operator+(const Result& lhs, const Result& rhs)
 {
-    const bool err = lhs.isError() || rhs.isError();
-    const long long lhs_code = lhs.code();
-    const long long rhs_code = rhs.code();
-    const long long sum = (lhs_code < 0 ? -lhs_code : lhs_code)
-        + (rhs_code < 0 ? -rhs_code : rhs_code);
-    int code;
-    if (err) {
-        const long long max_error_code = static_cast<long long>(std::numeric_limits<int>::max()) + 1;
-        code = sum >= max_error_code ? std::numeric_limits<int>::min() : -static_cast<int>(sum);
+    const int lc = lhs.code();
+    const int rc = rhs.code();
+    int code = 0;
+    if (lc == 0) {
+        code = rc;
+    } else if (rc == 0) {
+        code = lc;
     } else {
-        code = sum > std::numeric_limits<int>::max()
-            ? std::numeric_limits<int>::max() : static_cast<int>(sum);
+        const bool err = lc < 0 || rc < 0;
+        const auto abs64 = [](int c) noexcept -> std::uint64_t {
+            return c < 0 ? (0ULL - static_cast<std::uint64_t>(static_cast<std::int64_t>(c)))
+                         : static_cast<std::uint64_t>(c);
+        };
+        const std::uint64_t a = abs64(lc);
+        const std::uint64_t b = abs64(rc);
+        constexpr std::uint64_t max_pos = static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+        constexpr std::uint64_t max_neg = max_pos + 1ULL;
+        const std::uint64_t limit = err ? max_neg : max_pos;
+        const std::uint64_t combined = (a > (limit >> 16))
+            ? limit
+            : ((a << 16) + b);
+        if (err) {
+            code = combined >= max_neg
+                ? std::numeric_limits<int>::min()
+                : -static_cast<int>(combined);
+        } else {
+            code = combined >= max_pos
+                ? std::numeric_limits<int>::max()
+                : static_cast<int>(combined);
+        }
     }
     std::string message = lhs.message();
     if (!rhs.message().empty()) {
@@ -91,7 +116,7 @@ inline std::ostream& operator<<(std::ostream& os, const Result& result)
     const int code = result.code();
     const char* status = code < 0 ? "failed" : (code > 0 ? "accepted" : "success");
     os << "Result{" << status << ", code=" << code;
-    if (!result.message().empty()) os << ", message=\n" << result.message();
+    if (!result.message().empty()) os << ", message=" << result.message();
     return os << '}';
 }
 
@@ -244,16 +269,20 @@ namespace command {
 
 VE_API Factory& factory();
 
+// Mount an immutable one-line description shard at asset:/ve/factory/{name}/{key}/instruction.
+VE_API bool mountDescription(Factory& f, const std::string& key, const std::string& description);
+
 // Register any callable: plain functions/lambdas are adapted to Proc via
 // convert::parse(F, Proc&) above (Proc-shaped callables pass straight through).
-// An optional description is stored at instruction/description on the registered node.
+// An optional description is mounted as immutable Asset metadata under
+// asset:/ve/factory/{name}/{key}/instruction.
 template<typename F>
 inline Data* reg(Factory& f, const std::string& key, F&& fn, const std::string& description = {}, Loop* lr = nullptr)
 {
     Proc p;
     convert::parse(std::forward<F>(fn), p);
     Data* n = f.reg(key, Var::callable(std::move(p)), lr);
-    if (n && !description.empty()) n->at("instruction/description")->set(description);
+    if (n && !description.empty()) mountDescription(f, key, description);
     return n;
 }
 template<typename F>
@@ -267,10 +296,18 @@ inline Command create(const Factory& factory, const std::string& key, Data* ctx 
 inline Command create(const std::string& key, Data* ctx = nullptr, Data* in = nullptr, Data* out = nullptr)
 { return create(factory(), key, ctx, in, out); }
 
-// instruction subtree (<key>/instruction) — description, usage, input_schema, output_schema
-inline Data* instruction(const Factory& f, const std::string& key)
-{ auto f_d = f.data(key, VE_FACTORY_KEY_SEP); return f_d ? f_d->find("instruction") : nullptr; }
-inline Data* instruction(const std::string& key) { return instruction(factory(), key); }
+// Immutable instruction subtree at asset:/ve/factory/{name}/{key}/instruction
+// (description, usage, input_schema, output_schema).
+// Scoped read holds asset::with shared_lock; passes both the instruction node
+// and the enclosing Asset shard root (for local #/definitions/... $ref lookup).
+VE_API bool hasInstruction(const Factory& f, const std::string& key);
+inline bool hasInstruction(const std::string& key) { return hasInstruction(factory(), key); }
+
+VE_API bool withInstruction(const Factory& f, const std::string& key,
+                            const std::function<void(const Asset* instr, const Asset* root)>& fn);
+inline bool withInstruction(const std::string& key,
+                            const std::function<void(const Asset* instr, const Asset* root)>& fn)
+{ return withInstruction(factory(), key, fn); }
 
 // One-line description from instruction/description
 VE_API std::string description(const Factory& f, const std::string& key);
@@ -286,19 +323,18 @@ VE_API bool bind(const Factory& f, const std::string& key, const Strings& tokens
 // Bind JSON body string to input node
 VE_API bool bindJson(const std::string& json, Data* in, std::string* err = nullptr);
 
-// Resolve local JSON Schema $ref (#/definitions/...).
+// Resolve local JSON Schema $ref (#/definitions/...) within an immutable Asset shard.
 // Returns the definition node when ref is local and found; otherwise returns schema.
 // Concrete schemas that already expose properties win over a sibling $ref.
-VE_API Data* resolveSchema(Data* schema, Data* root, int depth = 8);
+VE_API const Asset* resolveSchema(const Asset* schema, const Asset* root, int depth = 8);
 
-// Effective input/output schema for a command (follows $ref against factory root)
-VE_API Data* inputSchema(const Factory& f, const std::string& key);
-inline Data* inputSchema(const std::string& key) { return inputSchema(factory(), key); }
-VE_API Data* outputSchema(const Factory& f, const std::string& key);
-inline Data* outputSchema(const std::string& key) { return outputSchema(factory(), key); }
+// Effective input/output schema for an instruction node inside a withInstruction scope.
+VE_API const Asset* inputSchema(const Asset* instr, const Asset* root, int depth = 8);
+VE_API const Asset* outputSchema(const Asset* instr, const Asset* root, int depth = 8);
 
-// In-place expand input_schema/output_schema $ref under node (e.g. describe copy)
-VE_API void resolveSchemas(Data* d, Data* root, int depth = 8);
+// In-place expand input_schema/output_schema $ref under a describe-style Data copy
+// using the instruction's Asset shard root.
+VE_API void resolveSchemas(Data* d, const Asset* root, int depth = 8);
 
 } // namespace command
 

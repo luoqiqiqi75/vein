@@ -363,54 +363,6 @@ VE_TEST(data_erase_no_delete) {
     delete a;
 }
 
-// ============================================================================
-// Schema (builds only fields with sub-schemas)
-// ============================================================================
-
-VE_TEST(data_schema_nested) {
-    auto inner = Schema::create({SchemaField("a"), SchemaField("b")});
-    auto outer = Schema::create({
-        SchemaField("sub", inner),
-    });
-
-    Data root("root");
-    outer->build(&root);
-
-    VE_ASSERT_EQ(root.count(), 1);
-    Data* sub = root.child("sub");
-    VE_ASSERT(sub != nullptr);
-    // inner has no sub-schemas, so a and b are NOT created
-    VE_ASSERT_EQ(sub->count(), 0);
-}
-
-VE_TEST(data_schema_deep) {
-    auto leaf = Schema::create({SchemaField("leaf")});
-    auto mid  = Schema::create({SchemaField("inner", leaf)});
-    auto top  = Schema::create({SchemaField("outer", mid)});
-
-    Data root("root");
-    top->build(&root);
-
-    VE_ASSERT(root.child("outer") != nullptr);
-    VE_ASSERT(root.child("outer")->child("inner") != nullptr);
-    // "leaf" field has no sub → not created
-    VE_ASSERT(root.child("outer")->child("inner")->count() == 0);
-}
-
-VE_TEST(data_schema_shared) {
-    auto leaf = Schema::create({SchemaField("x")});
-    auto schema = Schema::create({SchemaField("sub", leaf)});
-
-    Data n1("n1");
-    schema->build(&n1);
-    Data n2("n2");
-    schema->build(&n2);
-
-    VE_ASSERT_EQ(n1.count(), 1);
-    VE_ASSERT_EQ(n2.count(), 1);
-    VE_ASSERT(n1.child("sub") != n2.child("sub"));
-}
-
 VE_TEST(data_schema_json_import_merge_preserves_identity) {
     Data root("root");
     Data* keep = root.append("keep");

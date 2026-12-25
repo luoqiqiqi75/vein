@@ -288,16 +288,20 @@ static Result describe(Data*, Data* params, Data* data)
 
     const Factory& sf = factory::at("service/op");
     const Factory& cf = command::factory();
-    Data* n = sf.data(name, VE_FACTORY_KEY_SEP);
-    if (!n || !n->get().isCallable()) n = cf.data(name, VE_FACTORY_KEY_SEP);
-    if (!n || !n->get().isCallable()) return Result::fail(ERR_NOT_FOUND, "not found: " + name);
+    const Factory* owner = nullptr;
+    if (Data* n = sf.data(name, VE_FACTORY_KEY_SEP); n && n->get().isCallable()) {
+        owner = &sf;
+    } else if (Data* n = cf.data(name, VE_FACTORY_KEY_SEP); n && n->get().isCallable()) {
+        owner = &cf;
+    }
+    if (!owner) return Result::fail(ERR_NOT_FOUND, "not found: " + name);
 
     data->set("name", name);
-    data->copy(n->find("instruction"));
-    // Expand local #/definitions $ref so clients see concrete schemas.
-    // Prefer the factory that actually owns the command node.
-    Data* root = (sf.data(name, VE_FACTORY_KEY_SEP) == n) ? sf.data() : cf.data();
-    command::resolveSchemas(data, root);
+    command::withInstruction(*owner, name, [&](const Asset* instr, const Asset* root) {
+        data->fromAsset(instr);
+        // Expand local #/definitions $ref against this shard's root so clients see concrete schemas.
+        command::resolveSchemas(data, root);
+    });
     return Result::ok();
 }
 
@@ -308,8 +312,7 @@ static Result describe(Data*, Data* params, Data* data)
 // ============================================================================
 
 // Command docs (description / usage / input_schema / output_schema) are embedded
-// via ve_embed_files and parsed once; each command's instruction subtree is attached
-// to its registered node at <key>/instruction.
+// via ve_embed_files and mounted as immutable Asset shards at asset:/ve/factory/{name}.
 VE_API void registerNodeCommands(Factory& op_f)
 {
     auto R = [&](const char* key, auto callable) { op_f.reg(key, std::move(Var::callable(callable))); };

@@ -1,5 +1,5 @@
 // ----------------------------------------------------------------------------
-// global.h
+// global.h — Common includes, export macros, and compiler hints
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
@@ -16,7 +16,7 @@
 #include <numeric>
 #include <vector>
 #include <array>
-#include <list>
+#include <deque>
 #include <set>
 #include <map>
 #include <unordered_map>
@@ -74,11 +74,6 @@
 #define VE_EMPTY_BASES
 #endif
 
-#define VE_DEF_STR(X) PRIVATE_VE_DEF_STR_IMPL(X)
-#define PRIVATE_VE_DEF_STR_IMPL(X) #X
-#define VE_DEF_COMBINE(X,Y) PRIVATE_VE_DEF_CONNECT_IMPL(X,Y)
-#define PRIVATE_VE_DEF_COMBINE_IMPL(X,Y) X##Y
-
 #define VE_DECLARE_PRIVATE struct Private; Private *_p;
 #define VE_DECLARE_SHARED_PRIVATE struct Private; std::shared_ptr<Private> _p;
 #define VE_DECLARE_UNIQUE_PRIVATE struct Private; std::unique_ptr<Private> _p;
@@ -93,8 +88,3 @@
 #ifndef NULL
 #define NULL 0
 #endif
-
-#define VE_MEMBER_0(ClassMember) [this] { ClassMember(); }
-#define VE_MEMBER_1(ClassMember) [this] (auto&& PH1) { ClassMember(std::forward<decltype(PH1)>(PH1)); }
-#define VE_MEMBER_2(ClassMember) [this] (auto&& PH1, auto&& PH2) { ClassMember(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2)); }
-#define VE_MEMBER_3(ClassMember) [this] (auto&& PH1, auto&& PH2, auto&& PH3) { ClassMember(std::forward<decltype(PH1)>(PH1), std::forward<decltype(PH2)>(PH2), std::forward<decltype(PH3)>(PH3)); }

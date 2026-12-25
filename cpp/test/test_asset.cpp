@@ -334,7 +334,7 @@ VE_TEST(asset_rejects_corrupted_images)
 
 VE_TEST(asset_mount_table_and_concurrent_unmount)
 {
-    asset::unmountAll();
+    const int base_mounts = asset::mounts().sizeAsInt();
 
     Data d_ab("ab");
     d_ab.at("c/d")->set("from_ab");
@@ -350,7 +350,7 @@ VE_TEST(asset_mount_table_and_concurrent_unmount)
     VE_ASSERT(asset::mount("a/b", Asset::fromData(&d_ab)));
     VE_ASSERT(asset::mount("a/e", Asset::fromData(&d_ae)));
     VE_ASSERT(asset::mounted("a/b"));
-    VE_ASSERT_EQ(asset::mounts().sizeAsInt(), 3);
+    VE_ASSERT_EQ(asset::mounts().sizeAsInt(), base_mounts + 3);
 
     // Longest-prefix match: "a/b/c/d" hits "a/b" (shadowing "a"), "a/fallback" hits "a"
     Asset* ptr_cd = ve::a("a/b/c/d");
@@ -409,8 +409,9 @@ VE_TEST(asset_mount_table_and_concurrent_unmount)
     VE_ASSERT(ok.load());
     VE_ASSERT(hits.load() >= 100);
 
-    asset::unmountAll();
-    VE_ASSERT(asset::mounts().empty());
+    VE_ASSERT(asset::unmount("a/b"));
+    VE_ASSERT(asset::unmount("a"));
+    VE_ASSERT_EQ(asset::mounts().sizeAsInt(), base_mounts);
 }
 
 // ============================================================================
@@ -536,4 +537,84 @@ VE_TEST(asset_subpath_and_cd_navigation)
     VE_ASSERT_EQ(c->cd(".."), r->at("a/b"));
     VE_ASSERT_EQ(c->cd("../../sib"), sib);
     VE_ASSERT_EQ(r->cd(".."), r);
+}
+
+VE_TEST(asset_schema_from_and_to_all_formats)
+{
+    // 1. JSON: toAsset -> fromAsset / fromNode (exact parity with Data)
+    const std::string json_in = R"({"host":"127.0.0.1","port":12000,"tags":["a","b"],"nested":{"ok":true}})";
+    auto json_pack = schema::toAsset<schema::JsonS>(json_in);
+    VE_ASSERT(json_pack.valid());
+    VE_ASSERT_EQ(json_pack->at("host")->getStringView(), std::string_view("127.0.0.1"));
+    VE_ASSERT_EQ(json_pack->at("port")->getInt(), 12000);
+    VE_ASSERT_EQ(json_pack->at("tags/#1")->getStringView(), std::string_view("b"));
+
+    Data json_data;
+    VE_ASSERT(schema::toData<schema::JsonS>(&json_data, json_in));
+    VE_ASSERT_EQ(schema::fromAsset<schema::JsonS>(json_pack.root(), schema::JsonS::compact()),
+                 schema::fromData<schema::JsonS>(&json_data, schema::JsonS::compact()));
+    VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(json_pack.root(), schema::JsonS::compact()),
+                 schema::fromNode<schema::JsonS>(&json_data, schema::JsonS::compact()));
+    // Subtree export directly from Asset
+    VE_ASSERT_EQ(schema::fromAsset<schema::JsonS>(json_pack->at("nested"), schema::JsonS::compact()),
+                 std::string("{\"ok\": true}"));
+    // Invalid JSON -> empty invalid Pack
+    VE_ASSERT(!schema::toAsset<schema::JsonS>("{not json").valid());
+
+    // 2. XML: toAsset -> fromAsset (preserves @attr & children)
+    const std::string xml_in = R"(<cfg id="7"><item>one</item><item>two</item></cfg>)";
+    auto xml_pack = schema::toAsset<schema::XmlS>(xml_in);
+    VE_ASSERT(xml_pack.valid());
+    VE_ASSERT_EQ(xml_pack->at("@id")->getStringView(), std::string_view("7"));
+    auto xml_out = schema::fromAsset<schema::XmlS>(xml_pack.root(), schema::XmlS::compact());
+    VE_ASSERT(xml_out.find("id=\"7\"") != std::string::npos);
+    VE_ASSERT(xml_out.find("<item>one</item>") != std::string::npos);
+    VE_ASSERT(xml_out.find("<item>two</item>") != std::string::npos);
+
+    // 3. Markdown: toAsset -> fromAsset (preserves _level & _title)
+    const std::string md_in = "# Intro\nHello\n\n### Deep\nWorld\n";
+    auto md_pack = schema::toAsset<schema::MdS>(md_in);
+    VE_ASSERT(md_pack.valid());
+    auto md_out = schema::fromAsset<schema::MdS>(md_pack.root());
+    VE_ASSERT(md_out.find("# Intro") != std::string::npos);
+    VE_ASSERT(md_out.find("### Deep") != std::string::npos);
+    VE_ASSERT(md_out.find("World") != std::string::npos);
+
+    // 4. VarS: toAsset -> fromAsset
+    Var::DictV dict;
+    dict["x"] = Var(10);
+    dict["y"] = Var("hi");
+    auto var_pack = schema::toAsset<schema::VarS>(Var(dict));
+    VE_ASSERT(var_pack.valid());
+    Var back = schema::fromAsset<schema::VarS>(var_pack.root());
+    VE_ASSERT(back.isDict());
+    VE_ASSERT_EQ(back.toDict().value("x").toInt(), 10);
+    VE_ASSERT_EQ(back.toDict().value("y").toString(), std::string("hi"));
+
+    // 5. BinS: fromAsset (root fast-path, subtree repack, gzip) -> toAsset
+    Bytes bin_root = schema::fromAsset<schema::BinS>(json_pack.root());
+    auto bin_pack = schema::toAsset<schema::BinS>(bin_root);
+    VE_ASSERT(bin_pack.valid());
+    VE_ASSERT_EQ(bin_pack->at("port")->getInt(), 12000);
+
+    Bytes bin_sub = schema::fromAsset<schema::BinS>(
+        json_pack->at("nested"), schema::BinS::ExportOptions{false, true, true});
+    auto sub_pack = schema::toAsset<schema::BinS>(bin_sub);
+    VE_ASSERT(sub_pack.valid());
+    VE_ASSERT_EQ(sub_pack->at("ok")->getBool(), true);
+
+    // 6. Runtime registry & unified fromNode overloads
+    auto reg_pack = schema::schemaToAsset("json", json_in);
+    VE_ASSERT(reg_pack.valid());
+    Data opts;
+    opts.set("newline", "");
+    opts.set("tail", "");
+    opts.set("indent", 0);
+    VE_ASSERT_EQ(schema::JsonS::fromNode(reg_pack.root(), schema::JsonS::compact()),
+                 schema::JsonS::fromNode(&json_data, schema::JsonS::compact()));
+    VE_ASSERT_EQ(schema::schemaFromNode("json", reg_pack.root(), &opts),
+                 schema::schemaFromNode("json", &json_data, &opts));
+    VE_ASSERT_EQ(schema::schemaFromAsset("json", reg_pack.root(), &opts),
+                 schema::fromData<schema::JsonS>(&json_data, schema::JsonS::compact()));
+    VE_ASSERT(!schema::schemaFromAsset("dump", reg_pack.root()).empty());
 }

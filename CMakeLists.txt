@@ -45,7 +45,6 @@ add_subdirectory(cpp)
 # Test option - build core unit tests (pure C++, no dependencies beyond libve)
 # ==========================================================================
 option(VE_BUILD_TEST     "Build core unit tests (ve_test)"              ON)
-option(VE_BUILD_MCP "Build the standalone C++ MCP bridge" OFF)
 
 if(VE_BUILD_TEST)
     enable_testing()

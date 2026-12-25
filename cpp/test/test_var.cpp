@@ -600,3 +600,128 @@ VE_TEST(var_as_var) {
     Var v2 = v.as<Var>();
     VE_ASSERT_EQ(v2.toInt(), 42);
 }
+
+// ========== Convert<T> & convert::to / tryTo 测试 ==========
+
+namespace convert_test_ns {
+
+struct AdlPoint {
+    int x = 0;
+    int y = 0;
+};
+
+inline bool parse(const AdlPoint& p, std::string& out) {
+    out = std::to_string(p.x) + "," + std::to_string(p.y);
+    return true;
+}
+
+inline bool parse(const std::string& s, AdlPoint& out) {
+    auto comma = s.find(',');
+    if (comma == std::string::npos) return false;
+    int x = 0, y = 0;
+    if (!Convert<int>::fromString(s.substr(0, comma), x)) return false;
+    if (!Convert<int>::fromString(s.substr(comma + 1), y)) return false;
+    out = {x, y};
+    return true;
+}
+
+struct StreamPair {
+    int a = 0;
+    int b = 0;
+    friend std::ostream& operator<<(std::ostream& os, const StreamPair& p) {
+        return os << p.a << ' ' << p.b;
+    }
+    friend std::istream& operator>>(std::istream& is, StreamPair& p) {
+        return is >> p.a >> p.b;
+    }
+};
+
+struct OpaqueBlob {
+    int raw = 0;
+};
+
+enum class Mode : int { Off = 0, Fast = 2 };
+
+} // namespace convert_test_ns
+
+VE_TEST(convert_numeric_strict_and_roundtrip) {
+    VE_ASSERT_EQ(Convert<int>::toString(-42), "-42");
+    VE_ASSERT_EQ(Convert<double>::toString(3.14), "3.14");
+    VE_ASSERT_EQ(Convert<bool>::toString(true), "true");
+
+    int iv = 0;
+    VE_ASSERT(Convert<int>::fromString(" +42 ", iv));
+    VE_ASSERT_EQ(iv, 42);
+    VE_ASSERT(!Convert<int>::fromString("42abc", iv));
+    VE_ASSERT(!Convert<int>::fromString("99999999999999999999", iv));
+
+    uint16_t uv = 0;
+    VE_ASSERT(!Convert<uint16_t>::fromString("-1", uv));
+    VE_ASSERT(!Convert<uint16_t>::fromString("70000", uv));
+    VE_ASSERT(Convert<uint16_t>::fromString("65535", uv));
+    VE_ASSERT_EQ(uv, uint16_t(65535));
+
+    double dv = 0.0;
+    VE_ASSERT(Convert<double>::fromString(" 1.25 ", dv));
+    VE_ASSERT_NEAR(dv, 1.25, 1e-12);
+    VE_ASSERT(!Convert<double>::fromString("1.25xyz", dv));
+
+    bool bv = false;
+    VE_ASSERT(Convert<bool>::fromString(" TRUE ", bv));
+    VE_ASSERT(bv);
+    VE_ASSERT(!Convert<bool>::fromString("maybe", bv));
+}
+
+VE_TEST(convert_string_view_and_null_cstr) {
+    std::string_view sv = "hello";
+    VE_ASSERT_EQ(Convert<std::string_view>::toString(sv), "hello");
+    VE_ASSERT_EQ(Convert<std::string_view>::toBin(sv).size(), size_t(5));
+
+    const char* null_s = nullptr;
+    VE_ASSERT_EQ(Convert<const char*>::toString(null_s), "");
+    VE_ASSERT_EQ(Convert<const char*>::toBin(null_s).size(), size_t(0));
+    VE_ASSERT_EQ(convert::to<int>(null_s, -7), -7);
+}
+
+VE_TEST(convert_enum_stream_adl_and_fallback) {
+    using namespace convert_test_ns;
+
+    // Enum
+    VE_ASSERT_EQ(convert::to<std::string>(Mode::Fast), "2");
+    VE_ASSERT(convert::to<Mode>("2") == Mode::Fast);
+    VE_ASSERT(convert::to<Mode>("bad", Mode::Off) == Mode::Off);
+
+    // Streamable (operator<< / operator>>)
+    StreamPair sp{3, 7};
+    VE_ASSERT_EQ(convert::to<std::string>(sp), "3 7");
+    VE_ASSERT_EQ(Var::custom(sp).toString(), "3 7");
+    StreamPair parsed{};
+    VE_ASSERT(convert::tryTo(std::string("10 20"), parsed));
+    VE_ASSERT_EQ(parsed.a, 10);
+    VE_ASSERT_EQ(parsed.b, 20);
+    VE_ASSERT(!convert::tryTo(std::string("10 20 extra"), parsed));
+
+    // ADL parse
+    AdlPoint pt{4, 9};
+    VE_ASSERT_EQ(convert::to<std::string>(pt), "4,9");
+    VE_ASSERT_EQ(Var::custom(pt).toString(), "4,9");
+    auto pt2 = convert::to<AdlPoint>("11,22");
+    VE_ASSERT_EQ(pt2.x, 11);
+    VE_ASSERT_EQ(pt2.y, 22);
+    auto pt3 = Var("5,6").to<AdlPoint>();
+    VE_ASSERT_EQ(pt3.x, 5);
+    VE_ASSERT_EQ(pt3.y, 6);
+
+    // Unprintable fallback: Convert::toString returns [TypeName], convert::to respects default
+    // Also verify Var's operator<< does not hijack is_outputable for arbitrary types.
+    OpaqueBlob ob{1};
+    VE_ASSERT(!basic::is_outputable_v<OpaqueBlob>);
+    VE_ASSERT(!Convert<OpaqueBlob>::toString(ob).empty());
+    VE_ASSERT_EQ(Convert<OpaqueBlob>::toString(ob).front(), '[');
+    VE_ASSERT_EQ(convert::to<std::string>(ob, "fallback"), "fallback");
+
+    // Var itself remains streamable across DLL boundaries.
+    std::ostringstream oss;
+    oss << Var(42);
+    VE_ASSERT_EQ(oss.str(), "42");
+}

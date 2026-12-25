@@ -1,4 +1,11 @@
-// data.h — ve::Data
+// ----------------------------------------------------------------------------
+// data.h — ve::Data (mutable reactive tree node)
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+
 #pragma once
 
 #include "object.h"
@@ -42,7 +49,7 @@ public:
     ~Data();
 
     // --- signals ---
-    // Slot parameter count can be ≤ trigger parameter count (Qt-like).
+    // Slot parameter count can be ≤ trigger parameter count.
     //   connect<S>(obs, [](string key, int count) { ... })  — full args
     //   connect<S>(obs, [](string key) { ... })             — partial args OK
     //   connect<S>(obs, []() { ... })                       — just notification
@@ -123,21 +130,9 @@ public:
         COPY_STRICT  = COPY_DEFAULT | COPY_REMOVE,  // dest becomes an exact copy of other
     };
 
-    // Sync this node from another node using key semantics (name#overlap | #index).
-    // Key resolution: named n#k → the k-th child named n; anonymous #i → the
-    // i-th child, whatever its name.
-    // Steps:
-    //   1. COPY_REMOVE: children here whose key does not exist in other are
-    //      removed (keys judged on the pre-remove layout).
-    //   2. one pass over other's children: each lands on the node here at its
-    //      key and is copied recursively; an unresolved key is appended first
-    //      (COPY_INSERT) or skipped. Lookups are live, so children appended
-    //      during the pass can resolve later #i keys.
-    //   3. own value: written only when COPY_REPLACE is set or the current
-    //      value is null; COPY_UPDATE ? update() : set() (set always emits
-    //      DATA_CHANGED).
-    // For Dict attributes in Var (XML/JSON attrs), CRUD only emits DATA_CHANGED
-    // (no DATA_ADDED/DATA_REMOVED to avoid polluting parent signals).
+    // Sync from another node by key (name#overlap | #index):
+    // 1. COPY_REMOVE missing keys; 2. recursively copy children (+ COPY_INSERT);
+    // 3. write value when COPY_REPLACE or null (COPY_UPDATE suppresses no-op signal).
     void  copy(const Data* other, int copy_flags = COPY_DEFAULT, int depth = -1);
 
     // Populate/sync this mutable Data node from a read-only Asset subtree.
@@ -291,7 +286,6 @@ public:
     Ints toInts() const { Ints is; toList(is); return is; }
     Doubles toDoubles() const { Doubles ds; toList(ds); return ds; }
     Strings toStrings() const { Strings ss; toList(ss); return ss; }
-    Values toValues() const { Values vs; toList(vs); return vs; }
 
     Var::DictV toDict() const
     {

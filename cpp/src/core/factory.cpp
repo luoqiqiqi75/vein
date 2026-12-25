@@ -5,18 +5,71 @@
 
 namespace ve {
 
+static std::string normalizeSubpath(std::string_view key, char sep)
+{
+    std::string out;
+    out.reserve(key.size());
+    bool prev_sep = true;
+    for (char ch : key) {
+        if (ch == sep || ch == VE_NODE_PATH_SEP) {
+            if (!prev_sep) {
+                out.push_back(VE_NODE_PATH_SEP);
+                prev_sep = true;
+            }
+        } else {
+            out.push_back(ch);
+            prev_sep = false;
+        }
+    }
+    if (!out.empty() && out.back() == VE_NODE_PATH_SEP) out.pop_back();
+    return out;
+}
+
 struct Factory::Private
 {
-    Strings keys;  // registered keys (caller-form, for fast enumeration)
+    std::string name;
+    std::string asset_path;
+    Strings     keys;  // registered keys (caller-form, for fast enumeration)
 };
 
 Factory::Factory(const std::string& name)
     : DataRef(data::root()->at("ve/factory/" + name))   // ensure-exists at /ve/factory/{name}
     , _p(std::make_unique<Private>())
 {
+    _p->name = normalizeSubpath(name, VE_NODE_PATH_SEP);
+    _p->asset_path = _p->name.empty() ? std::string("ve/factory") : ("ve/factory/" + _p->name);
 }
 
 Factory::~Factory() = default;
+
+const std::string& Factory::name() const { return _p->name; }
+const std::string& Factory::assetPath() const { return _p->asset_path; }
+
+std::string Factory::assetPath(std::string_view key, char sep) const
+{
+    std::string sub = normalizeSubpath(key, sep);
+    return sub.empty() ? _p->asset_path : (_p->asset_path + "/" + sub);
+}
+
+bool Factory::mount(Asset::Pack&& pack)
+{
+    return asset::mount(_p->asset_path, std::move(pack));
+}
+
+bool Factory::mount(std::string_view key, Asset::Pack&& pack, char sep)
+{
+    return asset::mount(assetPath(key, sep), std::move(pack));
+}
+
+bool Factory::unmount()
+{
+    return asset::unmount(_p->asset_path);
+}
+
+bool Factory::unmount(std::string_view key, char sep)
+{
+    return asset::unmount(assetPath(key, sep));
+}
 
 Strings Factory::keys() const { return _p->keys; }
 

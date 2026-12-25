@@ -41,6 +41,11 @@ public:
     void setAsyncOutput(AsyncOutputFn fn);
     bool useColor() const;
 
+    bool isAssetMode() const;
+    const std::string& assetPath() const;
+    void setAssetMode(bool on);
+    void setAssetPath(std::string path);
+
 private:
     struct Private;
     std::unique_ptr<Private> _p;

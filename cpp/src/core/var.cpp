@@ -494,13 +494,6 @@ bool Var::operator==(const Var& other) const {
     }
 }
 
-// debug output
-
-std::ostream& operator<<(std::ostream& os, const Var& v) {
-    os << v.toString();
-    return os;
-}
-
 // internal helpers
 
 void Var::copyFrom(const Var& other) {
