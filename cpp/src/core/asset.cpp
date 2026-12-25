@@ -1497,12 +1497,17 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
         }
     }
 
-    // 3. Own value
-    if (flags::get(copy_flags, COPY_REPLACE) || get().isNull()) {
+    // 3. Own value (mirror Data::copy semantics)
+    const Var src_val = src->get();
+    const bool replace = flags::get(copy_flags, COPY_REPLACE);
+    const bool strict  = replace && flags::get(copy_flags, COPY_REMOVE);
+    const bool should_write = get().isNull()
+        || (replace && (strict || get().isEmpty() || !src_val.isEmpty()));
+    if (should_write) {
         if (flags::get(copy_flags, COPY_UPDATE)) {
-            update(src->get());
+            update(src_val);
         } else {
-            set(src->get());
+            set(src_val);
         }
     }
     return this;

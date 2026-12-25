@@ -670,12 +670,18 @@ void Data::copy(const Data* other, int copy_flags, int depth)
         });
     }
 
-    // 3. own value — COPY_REPLACE overwrites anything, otherwise only fill null
-    if (flags::get(copy_flags, COPY_REPLACE) || get().isNull()) {
+    // 3. own value — empty/null targets always fill; COPY_STRICT overwrites verbatim;
+    //    non-strict COPY_REPLACE skips empty source values (NONE / empty container / empty string).
+    const Var src_val = other->get();
+    const bool replace = flags::get(copy_flags, COPY_REPLACE);
+    const bool strict  = replace && flags::get(copy_flags, COPY_REMOVE);
+    const bool should_write = get().isNull()
+        || (replace && (strict || get().isEmpty() || !src_val.isEmpty()));
+    if (should_write) {
         if (flags::get(copy_flags, COPY_UPDATE)) {
-            update(other->get());
+            update(src_val);
         } else {
-            set(other->get());
+            set(src_val);
         }
     }
 }

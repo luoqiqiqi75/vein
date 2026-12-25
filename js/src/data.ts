@@ -941,7 +941,10 @@ export class Data {
       }
     }
 
-    if (doReplace || this.#value === null) {
+    const srcEmpty = isEmptyValue(other.#value);
+    const dstEmpty = isEmptyValue(this.#value);
+    const strict = doReplace && doRemove;
+    if (this.#value === null || (doReplace && (strict || dstEmpty || !srcEmpty))) {
       if (doUpdate) this.update(other.#value);
       else this.set(other.#value);
     }
@@ -1288,6 +1291,15 @@ export class Data {
       this.activate(signal, this, ev);
     }
   }
+}
+
+function isEmptyValue(val: unknown): boolean {
+  if (val === null || val === undefined) return true;
+  if (typeof val === "string") return val.length === 0;
+  if (val instanceof Uint8Array) return val.byteLength === 0;
+  if (Array.isArray(val)) return val.length === 0;
+  if (typeof val === "object") return Object.keys(val as Record<string, unknown>).length === 0;
+  return false;
 }
 
 function nativeToData(name: string, obj: unknown): Data {

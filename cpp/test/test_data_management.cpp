@@ -718,6 +718,38 @@ VE_TEST(data_copy_without_replace_only_fills_null_values) {
     VE_ASSERT_EQ(dst.child("added")->getInt(), 3);  // inserted nodes start null, get filled
 }
 
+VE_TEST(data_copy_skips_empty_source_unless_strict) {
+    // Non-strict merge (COPY_DEFAULT) fills null/empty targets, overwrites with non-empty values
+    // (including 0/false), and skips empty source values (NONE / {} / [] / "") on non-empty targets.
+    Data dst("dst");
+    dst.set(Var::callable([]() -> int { return 7; }));
+    dst.at("keep_scalar")->set(42);
+    dst.at("to_zero")->set(5);
+    dst.at("empty_dict")->set(Var(Var::DictV{}));
+    dst.at("was_null");
+
+    Data src("src");
+    src.set(Var(Var::DictV{}));
+    src.at("keep_scalar")->set(Var());
+    src.at("to_zero")->set(0);
+    src.at("empty_dict")->set(Var(Var::ListV{}));
+    src.at("was_null")->set(Var(Var::DictV{}));
+    src.at("new_arr")->set(Var(Var::ListV{}));
+
+    dst.copy(&src, Data::COPY_DEFAULT);
+    VE_ASSERT(dst.get().isCallable());                  // empty DictV skipped on non-empty target
+    VE_ASSERT_EQ(dst.get("keep_scalar").toInt(), 42);   // NONE skipped on non-empty target
+    VE_ASSERT_EQ(dst.get("to_zero").toInt(), 0);        // 0 is non-empty, overwrites
+    VE_ASSERT(dst.get("empty_dict").isList());          // empty target replaced by []
+    VE_ASSERT(dst.get("was_null").isDict());            // null target filled with {}
+    VE_ASSERT(dst.get("new_arr").isList());             // newly inserted node filled with []
+
+    // COPY_STRICT overwrites verbatim, including empty values.
+    dst.copy(&src, Data::COPY_STRICT);
+    VE_ASSERT(dst.get().isDict() && dst.get().isEmpty());
+    VE_ASSERT(dst.get("keep_scalar").isNull());
+}
+
 // ============================================================================
 // Destructor
 // ============================================================================
