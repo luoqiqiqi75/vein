@@ -2,10 +2,10 @@
 #include "node_commands.h"
 #include "ve/core/command.h"
 #include "ve/core/schema.h"
+#include "platform/os.h"
 
 #include <fstream>
 #include <filesystem>
-#include <cstdlib>
 
 namespace ve {
 namespace service {
@@ -164,23 +164,10 @@ static void collect(Data* start, const SearchOpts& o, std::vector<std::string>& 
 
 namespace cmd {
 
-// "~/x" -> server user's home; other paths unchanged
-static std::string expandHomePath(const std::string& file)
-{
-    if (file.empty() || file[0] != '~') return file;
-    if (file.size() > 1 && file[1] != '/') return file;
-#ifdef _WIN32
-    const char* home = std::getenv("USERPROFILE");
-#else
-    const char* home = std::getenv("HOME");
-#endif
-    return home && *home ? std::string(home) + file.substr(1) : file;
-}
-
 // format: explicit > file extension > json; file: explicit or <name>.<format>
 static Result fileFormat(Data* in, const std::string& name, std::string& file, std::string& format)
 {
-    file = expandHomePath(in->get("file").toString());
+    file = platform::expandHome(in->get("file").toString());
     format = in->get("format").toString();
     if (format.empty() && !file.empty()) {
         auto ext = std::filesystem::path(file).extension().string();
@@ -216,15 +203,13 @@ static Result save(Data* ctx, Data* in, Data* out)
     if (auto r = fileFormat(in, target->name(), file, format); r.isError()) return r;
     const std::string data = schema::schemaFromData(format, target);
 
-    auto parent = std::filesystem::path(file).parent_path();
+    const std::filesystem::path dst(file);
+    auto parent = dst.parent_path();
     std::error_code ec;
     if (!parent.empty()) std::filesystem::create_directories(parent, ec);
     if (ec) return Result::fail("cannot create directory: " + parent.string() + ": " + ec.message());
-    std::ofstream ofs(file, std::ios::binary);
-    if (!ofs) return Result::fail("cannot write: " + file);
-    ofs.write(data.data(), static_cast<std::streamsize>(data.size()));
-    ofs.close();
-    if (!ofs) return Result::fail("cannot write: " + file);
+    std::string write_err;
+    if (!platform::writeFileAtomic(dst, data, write_err)) return Result::fail(write_err);
     fileOutput(out, file, target->path(root), format, data.size());
     return Result::ok();
 }

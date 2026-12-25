@@ -575,6 +575,56 @@ int main(int argc, char** argv)
             require(response.status == HTTP_STATUS_OK && response.body.empty(), "HEAD failed");
         }
         require(request(port, "/probe.txt").body == "static-ok", "static files regressed");
+        {
+            // Percent-decoding, path traversal guard, symlink guard, streaming large file, and MIME types
+            std::ofstream(root / "hello world.txt") << "decoded-space-ok";
+            std::ofstream(root / "model.glb", std::ios::binary) << "glTF";
+            std::ofstream(root / "robot.urdf") << "<robot/>";
+            std::ofstream(root / "mod.mjs") << "export const x = 1;";
+            std::string large(300 * 1024, '\0');
+            for (std::size_t i = 0; i < large.size(); ++i) large[i] = static_cast<char>((i * 31) & 0xFF);
+            {
+                std::ofstream lf(root / "big.bin", std::ios::binary);
+                lf.write(large.data(), static_cast<std::streamsize>(large.size()));
+            }
+            auto outside = root.parent_path() / ("ve_static_secret_" + std::to_string(port) + ".txt");
+            std::ofstream(outside) << "top-secret";
+
+            auto decoded = request(port, "/hello%20world.txt");
+            require(decoded.status == HTTP_STATUS_OK && decoded.body == "decoded-space-ok",
+                    "percent-decoded static path failed");
+            auto traversal = request(port, "/%2e%2e/" + outside.filename().string());
+            require(traversal.status == HTTP_STATUS_NOT_FOUND, "percent-encoded traversal was not blocked");
+            auto bad_pct = request(port, "/probe%2.txt");
+            require(bad_pct.status == HTTP_STATUS_NOT_FOUND, "malformed percent encoding was not rejected");
+
+            std::error_code sym_ec;
+            auto sym = root / "escape.txt";
+            std::filesystem::create_symlink(outside, sym, sym_ec);
+            if (!sym_ec) {
+                auto escaped = request(port, "/escape.txt");
+                std::filesystem::remove(sym, sym_ec);
+                require(escaped.status == HTTP_STATUS_NOT_FOUND, "symlink escape was not blocked");
+            }
+
+            auto glb = request(port, "/model.glb");
+            require(glb.status == HTTP_STATUS_OK && glb.header("Content-Type") == "model/gltf-binary",
+                    ".glb MIME failed");
+            auto urdf = request(port, "/robot.urdf");
+            require(urdf.status == HTTP_STATUS_OK && urdf.header("Content-Type") == "application/xml",
+                    ".urdf MIME failed");
+            auto mjs = request(port, "/mod.mjs");
+            require(mjs.status == HTTP_STATUS_OK && mjs.header("Content-Type") == "application/javascript",
+                    ".mjs MIME failed");
+
+            auto streamed = request(port, "/big.bin");
+            require(streamed.status == HTTP_STATUS_OK && streamed.body == large,
+                    "streamed 300 KiB static file differed");
+
+            std::error_code rm_ec;
+            std::filesystem::remove(outside, rm_ec);
+            std::cout << "PASS static security (percent-decode, symlink guard, MIME, 300 KiB streaming)\n";
+        }
         auto target_d = d("ve/server/static/config/mounts/#0/proxy/#0/target");
         target_d->set("http://127.0.0.1:" + std::to_string(upstream.port()) + "/v2");
         require(request(port, "/api/echo").body.find("/v2/echo") == 0, "dynamic target regressed");
@@ -621,7 +671,7 @@ int main(int argc, char** argv)
         result = 1;
     }
     entry::deinit();
-    std::filesystem::remove(root / "probe.txt");
-    std::filesystem::remove(root);
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(root, cleanup_ec);
     return result;
 }

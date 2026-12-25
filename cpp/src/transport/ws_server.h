@@ -37,10 +37,13 @@ public:
     std::function<void(const ChannelPtr&, std::string_view)> onMessage;
     std::function<void(const ChannelPtr&)>                   onClose;
 
+    std::vector<std::string> allowed_origins;
+
     const hv::EventLoopPtr& loop() const noexcept { return _tcp.loop(); }
 
     bool start(const std::string& host, uint16_t port)
     {
+        _loopback_bind = isLoopbackHost(host);
         _tcp.onConnect = [this](const ChannelPtr& ch) {
             auto state = std::make_shared<ConnState>(this, ch);
             ch->setContextPtr(state);
@@ -84,6 +87,68 @@ public:
     }
 
 private:
+    static std::string_view trimWs(std::string_view sv) noexcept
+    {
+        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
+        return sv;
+    }
+
+    static std::string_view stripPortAndBrackets(std::string_view host_port) noexcept
+    {
+        host_port = trimWs(host_port);
+        if (host_port.empty()) return {};
+        if (host_port.front() == '[') {
+            auto end = host_port.find(']');
+            return end == std::string_view::npos ? std::string_view{} : host_port.substr(1, end - 1);
+        }
+        auto colon = host_port.rfind(':');
+        if (colon != std::string_view::npos && host_port.find(':') == colon) {
+            return host_port.substr(0, colon);
+        }
+        return host_port;
+    }
+
+    static bool isLoopbackHost(std::string_view host) noexcept
+    {
+        host = stripPortAndBrackets(host);
+        return iequals(host, "127.0.0.1") || iequals(host, "localhost") || host == "::1";
+    }
+
+    static std::string_view extractOriginHost(std::string_view origin) noexcept
+    {
+        origin = trimWs(origin);
+        auto sep = origin.find("://");
+        if (sep == std::string_view::npos) return {};
+        auto rest = origin.substr(sep + 3);
+        auto slash = rest.find_first_of("/?#");
+        if (slash != std::string_view::npos) rest = rest.substr(0, slash);
+        return stripPortAndBrackets(rest);
+    }
+
+    bool isHandshakeAllowed(std::string_view host_header, std::string_view origin_header) const noexcept
+    {
+        const auto req_host = stripPortAndBrackets(host_header);
+        if (_loopback_bind && !req_host.empty() && !isLoopbackHost(req_host)) {
+            return false;
+        }
+        origin_header = trimWs(origin_header);
+        if (origin_header.empty()) return true;
+
+        if (!allowed_origins.empty()) {
+            for (const auto& allowed : allowed_origins) {
+                if (allowed == "*" || iequals(origin_header, allowed)) return true;
+            }
+            return false;
+        }
+
+        const auto origin_host = extractOriginHost(origin_header);
+        if (origin_host.empty()) return false;
+        if (!req_host.empty() && iequals(origin_host, req_host)) return true;
+        if (isLoopbackHost(origin_host) && (_loopback_bind || isLoopbackHost(req_host))) return true;
+        return false;
+    }
+
     struct ConnState
     {
         WsServer*                        owner = nullptr;
@@ -96,6 +161,8 @@ private:
         bool                             inValue = false;
         std::string                      wsKey;
         std::string                      wsProtocol;
+        std::string                      host_header;
+        std::string                      origin_header;
         bool                             hasUpgrade = false;
         bool                             handshakeDone = false;
         bool                             opened = false;
@@ -166,6 +233,10 @@ private:
             } else if (iequals(curField, SEC_WEBSOCKET_PROTOCOL) && wsProtocol.empty()) {
                 auto comma = curValue.find(',');
                 wsProtocol = comma == std::string::npos ? curValue : curValue.substr(0, comma);
+            } else if (iequals(curField, "Host")) {
+                host_header = curValue;
+            } else if (iequals(curField, "Origin")) {
+                origin_header = curValue;
             }
             curField.clear();
             curValue.clear();
@@ -179,6 +250,12 @@ private:
                 static constexpr char bad[] =
                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 ch->write(bad, static_cast<int>(sizeof(bad) - 1));
+                return false;
+            }
+            if (!owner->isHandshakeAllowed(host_header, origin_header)) {
+                static constexpr char forbidden[] =
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                ch->write(forbidden, static_cast<int>(sizeof(forbidden) - 1));
                 return false;
             }
             char accept[64] = {0};
@@ -226,6 +303,7 @@ private:
     };
 
     TcpServer _tcp;
+    bool      _loopback_bind = false;
 };
 
 } // namespace ve::transport

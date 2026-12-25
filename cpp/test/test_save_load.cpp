@@ -251,3 +251,37 @@ VE_TEST(save_load_expands_home_directory_in_file_paths)
     VE_ASSERT(session.execute("load " + input).find("ok") != std::string::npos);
     VE_ASSERT_EQ(root.get("port").toInt(), 8080);
 }
+
+VE_TEST(save_load_atomic_overwrite_leaves_no_temp_files)
+{
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("ve_atomic_save_" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(dir);
+    fs::path target = dir / "state.json";
+
+    Data root;
+    root.set("version", 1);
+    service::TerminalSession session(&root);
+    VE_ASSERT(session.execute("save --file " + target.generic_string()).find("ok") != std::string::npos);
+
+    root.set("version", 2);
+    root.set("label", "atomic");
+    VE_ASSERT(session.execute("save --file " + target.generic_string()).find("ok") != std::string::npos);
+
+    int entry_count = 0;
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        ++entry_count;
+        VE_ASSERT_EQ(entry.path().filename().string(), std::string("state.json"));
+    }
+    VE_ASSERT_EQ(entry_count, 1);
+
+    Data verify;
+    service::TerminalSession v_session(&verify);
+    VE_ASSERT(v_session.execute("load --file " + target.generic_string()).find("ok") != std::string::npos);
+    VE_ASSERT_EQ(verify.get("version").toInt(), 2);
+    VE_ASSERT_EQ(verify.get("label").toString(), std::string("atomic"));
+
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}

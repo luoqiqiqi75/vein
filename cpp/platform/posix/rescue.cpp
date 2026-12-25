@@ -342,7 +342,17 @@ bool trySetupRescue() noexcept
 
     bool openedFallbackOutput = false;
     if (fcntl(STDERR_FILENO, F_GETFD) == -1) {
-        g_output = open("ve-crash.log", O_WRONLY | O_CREAT | O_APPEND, 0600);
+        const char* tmp_dir = std::getenv("TMPDIR");
+        char crash_path[512];
+        if (tmp_dir && *tmp_dir) {
+            std::snprintf(crash_path, sizeof(crash_path), "%s/ve-crash.log", tmp_dir);
+        } else {
+            std::snprintf(crash_path, sizeof(crash_path), "/tmp/ve-crash.log");
+        }
+        g_output = open(crash_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        if (g_output == -1) {
+            g_output = open("ve-crash.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+        }
         if (g_output == -1) {
             g_output = STDERR_FILENO;
             g_installed.store(false);

@@ -33,22 +33,10 @@
 #undef ERROR
 #endif
 
-#ifndef _WIN32
-#include <fcntl.h>
-#endif
+#include "../../platform/os.h"
 
-#include <atomic>
 #include <cctype>
-#include <chrono>
 #include <cstring>
-#include <functional>
-#include <future>
-#include <memory>
-#include <mutex>
-#include <string>
-#include <string_view>
-#include <utility>
-#include <vector>
 
 namespace ve::transport {
 
@@ -56,17 +44,6 @@ inline void silenceLog()
 {
     static std::once_flag once;
     std::call_once(once, [] { hlog_disable(); });
-}
-
-inline void setCloseOnExec(int fd) noexcept
-{
-    if (fd < 0) return;
-#ifdef _WIN32
-    SetHandleInformation(reinterpret_cast<HANDLE>(static_cast<intptr_t>(fd)), HANDLE_FLAG_INHERIT, 0);
-#else
-    int flags = ::fcntl(fd, F_GETFD);
-    if (flags >= 0) ::fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-#endif
 }
 
 inline uint16_t socketLocalPort(int fd) noexcept
@@ -150,7 +127,7 @@ public:
         _server.onConnection = [this](const ChannelPtr& ch) {
             if (!ch) return;
             if (ch->isConnected()) {
-                setCloseOnExec(ch->fd());
+                ve::platform::setCloseOnExec(ch->fd());
                 if (onConnect) onConnect(ch);
             } else {
                 if (onClose) onClose(ch);
@@ -167,7 +144,7 @@ public:
         bool ok = runSync(_loop, [this, &host, port, &bound]() -> bool {
             int fd = _server.createsocket(static_cast<int>(port), host.c_str());
             if (fd < 0) return false;
-            setCloseOnExec(fd);
+            ve::platform::setCloseOnExec(fd);
             bound = socketLocalPort(fd);
             if (_server.startAccept() != 0) {
                 _server.closesocket();
@@ -278,7 +255,7 @@ public:
         bool ok = runSync(_loop, [this, &host, port, &bound]() -> bool {
             int fd = _server.createsocket(static_cast<int>(port), host.c_str());
             if (fd < 0) return false;
-            setCloseOnExec(fd);
+            ve::platform::setCloseOnExec(fd);
             bound = socketLocalPort(fd);
             if (_server.startRecv() != 0) {
                 _server.closesocket();
@@ -392,7 +369,7 @@ public:
         int initErr = runSync(loop, [client, &host, port]() -> int {
             int fd = client->createsocket(static_cast<int>(port), host.c_str());
             if (fd < 0) return fd;
-            setCloseOnExec(fd);
+            ve::platform::setCloseOnExec(fd);
             int ret = client->startConnect();
             return ret;
         });

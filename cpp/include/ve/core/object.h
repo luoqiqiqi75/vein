@@ -155,6 +155,24 @@ public:
     static constexpr SignalT TIMER_BASE = 0x1'0000'0000;
 
     SignalT startTimer(uint64_t ms, bool repeat = true, Loop* loop = nullptr);
+
+    // Atomic startTimer: connects action before scheduling so short/single-shot
+    // ticks on another Loop can never race ahead of connect().
+    template<typename Fn,
+        std::enable_if_t<!std::is_convertible_v<Fn, Loop*>
+                      && !std::is_same_v<std::decay_t<Fn>, std::nullptr_t>, int> = 0>
+    SignalT startTimer(uint64_t ms, bool repeat, Fn&& fn, Loop* loop = nullptr) {
+        if constexpr (std::is_convertible_v<Fn, ActionT>) {
+            return startTimerImpl(ms, repeat, ActionT(std::forward<Fn>(fn)), loop);
+        } else {
+            using Tuple = typename basic::FnTraits<std::decay_t<Fn>>::ArgsTuple;
+            return startTimerImpl(ms, repeat, ActionT([fn = std::forward<Fn>(fn)](const Var& data) {
+                _call(fn, data, static_cast<Tuple*>(nullptr),
+                      std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+            }), loop);
+        }
+    }
+
     bool    killTimer(SignalT id);
     bool    hasTimer(SignalT id) const;
     void    killTimers();
@@ -167,6 +185,7 @@ protected:
     void trigger(SignalT signal, const Var& data = {});
 
 private:
+    SignalT startTimerImpl(uint64_t ms, bool repeat, const ActionT& action, Loop* loop);
     VE_DECLARE_UNIQUE_PRIVATE
 };
 

@@ -158,6 +158,27 @@ public:
         _tcp.send(weakCh, rep.serialize(keepAlive, headOnly), !keepAlive);
     }
 
+    std::size_t sendChunkSync(const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                              std::string data, bool close_after = false)
+    {
+        return runSync(_tcp.loop(), [weak_ch, data = std::move(data), close_after]() mutable -> std::size_t {
+            auto ch = weak_ch.lock();
+            if (!ch || !ch->isConnected()) return (std::numeric_limits<std::size_t>::max)();
+            if (!data.empty()) ch->write(data.data(), static_cast<int>(data.size()));
+            if (close_after) ch->close(true);
+            return hio_write_bufsize(ch->io());
+        });
+    }
+
+    std::size_t writeBufSize(const std::weak_ptr<hv::SocketChannel>& weak_ch)
+    {
+        return runSync(_tcp.loop(), [weak_ch]() -> std::size_t {
+            auto ch = weak_ch.lock();
+            if (!ch || !ch->isConnected()) return (std::numeric_limits<std::size_t>::max)();
+            return hio_write_bufsize(ch->io());
+        });
+    }
+
     void closeChannel(const std::weak_ptr<hv::SocketChannel>& weakCh)
     {
         _tcp.closeChannel(weakCh);

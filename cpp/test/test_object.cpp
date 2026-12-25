@@ -549,3 +549,37 @@ VE_TEST(object_timer_survives_throwing_slot) {
     src.killTimer(id);
     lp.stop();
 }
+
+VE_TEST(object_start_timer_atomic_zero_ms_single_shot_never_races) {
+    PoolLoop pool("timer.atomic", 4);
+    pool.start();
+
+    Object obj("obj");
+    constexpr int kCount = 60;
+    std::atomic<int> fired{0};
+    std::atomic<int64_t> count_sum{0};
+
+    for (int i = 0; i < kCount; ++i) {
+        auto id = obj.startTimer(0, false, [&](int64_t c) {
+            count_sum.fetch_add(c, std::memory_order_relaxed);
+            fired.fetch_add(1, std::memory_order_relaxed);
+        }, &pool);
+        VE_ASSERT(id >= Object::TIMER_BASE);
+    }
+
+    VE_ASSERT(VE_WAIT([&] { return fired.load() == kCount; }, 3000));
+    VE_ASSERT_EQ(count_sum.load(), int64_t(kCount));
+
+    // Also verify 0-arg callable, ActionT, and nullptr Loop* overload disambiguation
+    std::atomic<int> extra{0};
+    obj.startTimer(0, false, [&]() { extra.fetch_add(1); }, &pool);
+    obj.startTimer(0, false, Object::ActionT([&](const Var& v) {
+        if (v.toInt64() == 1) extra.fetch_add(1);
+    }), &pool);
+    VE_ASSERT(VE_WAIT([&] { return extra.load() == 2; }, 2000));
+
+    auto null_loop_id = obj.startTimer(50, true, nullptr);
+    if (null_loop_id) obj.killTimer(null_loop_id);
+
+    pool.stop();
+}

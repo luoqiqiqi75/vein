@@ -914,6 +914,106 @@ void checkHostAndEphemeralPorts()
     std::cout << "PASS config/host and ephemeral port: 0" << std::endl;
 }
 
+void checkWebSecurity()
+{
+    std::cout << "CHECK WsServer Host/Origin/allowed_origins and NodeHttpServer CORS" << std::endl;
+
+    auto rawExchange = [](uint16_t port, const std::string& req) -> std::string {
+        transport::TcpClient cli;
+        cli.setConnectTimeoutMs(1000);
+        std::mutex m;
+        std::condition_variable cv;
+        std::string resp;
+        cli.onMessage = [&](std::string_view d) {
+            {
+                std::lock_guard<std::mutex> lk(m);
+                resp.append(d);
+            }
+            cv.notify_all();
+        };
+        require(cli.connect("127.0.0.1", port), "raw security probe connect failed");
+        cli.send(req);
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait_for(lk, 2s, [&] { return resp.find("\r\n\r\n") != std::string::npos; });
+        cli.stop();
+        return resp;
+    };
+
+    auto wsHandshake = [](const std::string& host_hdr, const std::string& origin_hdr) {
+        std::string r = "GET / HTTP/1.1\r\nHost: " + host_hdr + "\r\nUpgrade: websocket\r\n"
+                        "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                        "Sec-WebSocket-Version: 13\r\n";
+        if (!origin_hdr.empty()) r += "Origin: " + origin_hdr + "\r\n";
+        r += "\r\n";
+        return r;
+    };
+
+    // 1. Default loopback WsServer: blocks evil Origin & DNS rebinding Host, allows loopback Origin
+    {
+        Data node;
+        node.set("config/host", "127.0.0.1");
+        node.set("config/port", 0);
+        service::NodeWsServer ws(&node);
+        require(ws.start(), "security WsServer start failed");
+        const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
+
+        auto evil_origin = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), "https://evil.example"));
+        require(evil_origin.find("403 Forbidden") != std::string::npos, "evil Origin was not rejected");
+
+        auto dns_rebind = rawExchange(p, wsHandshake("evil.example:" + std::to_string(p), ""));
+        require(dns_rebind.find("403 Forbidden") != std::string::npos, "DNS rebinding Host was not rejected");
+
+        auto local_origin = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), "http://localhost:5173"));
+        require(local_origin.find("101 Switching Protocols") != std::string::npos, "loopback Origin was rejected");
+
+        auto no_origin = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), ""));
+        require(no_origin.find("101 Switching Protocols") != std::string::npos, "non-browser client was rejected");
+        ws.stop();
+    }
+
+    // 2. Explicit config/allowed_origins allowlist
+    {
+        Data node;
+        node.set("config/host", "127.0.0.1");
+        node.set("config/port", 0);
+        node.at("config/allowed_origins")->append()->set("https://hmi.example");
+        service::NodeWsServer ws(&node);
+        require(ws.start(), "allowlist WsServer start failed");
+        const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
+
+        auto allowed = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), "https://hmi.example"));
+        require(allowed.find("101 Switching Protocols") != std::string::npos, "allowed_origins entry was rejected");
+
+        auto blocked = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), "http://localhost:5173"));
+        require(blocked.find("403 Forbidden") != std::string::npos, "non-listed Origin bypassed allowed_origins");
+        ws.stop();
+    }
+
+    // 3. Optional NodeHttpServer CORS
+    {
+        Data node;
+        node.set("config/host", "127.0.0.1");
+        node.set("config/port", 0);
+        node.set("config/cors_origin", "https://hmi.example");
+        service::NodeHttpServer http(&node);
+        require(http.start(), "CORS NodeHttpServer start failed");
+        const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
+
+        auto preflight = rawExchange(p, "OPTIONS /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        require(preflight.find("204 No Content") != std::string::npos, "CORS OPTIONS preflight failed");
+        require(preflight.find("Access-Control-Allow-Origin: https://hmi.example") != std::string::npos,
+                "CORS preflight missing ACAO header");
+
+        auto get_rep = rawExchange(p, "GET /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        require(get_rep.find("200 OK") != std::string::npos, "CORS GET failed");
+        require(get_rep.find("Access-Control-Allow-Origin: https://hmi.example") != std::string::npos,
+                "CORS GET missing ACAO header");
+        http.stop();
+    }
+
+    std::cout << "PASS Web security and HTTP CORS" << std::endl;
+}
+
 void checkEntryShutdown()
 {
     Gate execution;
@@ -1110,6 +1210,7 @@ int main(int argc, char** argv)
         checkStatic(static_port, gate);
         checkBinTcpClient(ports[4], gate);
         checkHostAndEphemeralPorts();
+        checkWebSecurity();
         require(!wrong_loop.load(), "unbound command executed outside a VE loop");
     } catch (const std::exception& e) {
         std::cerr << "FAIL " << e.what() << std::endl;

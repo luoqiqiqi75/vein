@@ -8,21 +8,13 @@
 
 #include "ve/core/log.h"
 #include "ve/core/data.h"
+#include "platform/os.h"
 
 #include <ctime>
 #include <iomanip>
 #include <filesystem>
 #include <limits>
 #include <cctype>
-#include <cstdlib>
-
-#ifdef _WIN32
-#include <shlobj.h>
-#pragma comment(lib, "shell32.lib")
-#else
-#include <unistd.h>
-#include <pwd.h>
-#endif
 
 #ifdef min
 #undef min
@@ -73,42 +65,21 @@ static constexpr spdlog::level::level_enum _level(ve::LogLevel l)
 static std::string _log_dir(ve::Data* n)
 {
     auto dir = n->get("log/dir").toString();
-    if (!dir.empty()) return dir;
+    if (!dir.empty()) return ve::platform::expandHome(dir);
     std::error_code ec;
     fs::create_directories("log", ec);
     if (!ec) return "log";
-    auto app = n->get("app").toString("Vein");
-#ifdef _WIN32
-    PWSTR wpath = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &wpath))) {
-        fs::path base(wpath);
-        CoTaskMemFree(wpath);
-        return (base / app / "log").string();
-    }
-    return "log";
-#else
-    const char* xdg = std::getenv("XDG_DATA_HOME");
-    fs::path base;
-    if (xdg && *xdg) {
-        base = xdg;
-    } else {
-        const char* home = std::getenv("HOME");
-        if (!home) {
-            auto* pw = getpwuid(getuid());
-            home = pw ? pw->pw_dir : "/tmp";
-        }
-        base = fs::path(home) / ".local" / "share";
-    }
-    return (base / app / "log").string();
-#endif
+    auto data_dir = ve::platform::userDataDir(n->get("app").toString("Vein"));
+    return data_dir.empty() ? std::string("log") : (fs::path(data_dir) / "log").string();
 }
 
-static std::string _log_path(ve::Data* n)
+static std::string _log_path(ve::Data* n, std::string& err_out)
 {
     fs::path dir(_log_dir(n));
     std::error_code ec;
     fs::create_directories(dir, ec);
     if (ec) {
+        err_out = "Cannot create log directory: " + dir.string() + " (" + ec.message() + ")";
         std::cerr << "[ve/log] Cannot create log directory: " << dir << " (" << ec.message() << ")\n";
         return {};
     }
@@ -237,16 +208,31 @@ VE_API bool configure(Data* n)
             sinks.push_back(sink);
             next.console = make("FConsole", {sink}, cl);
         }
+        bool fe_active = false;
+        std::string file_path;
+        std::string file_err;
         if (fe) {
-            auto path = _log_path(n);
-            if (path.empty()) return false;
-            auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path);
-            sink->set_pattern(n->get("log/file/pattern").toString("%L[%Y/%m/%d %H:%M:%S.%e] %v"));
-            sink->set_level(fl);
-            sinks.push_back(sink);
-            next.file = make("FFile", {sink}, fl);
+            file_path = _log_path(n, file_err);
+            if (!file_path.empty()) {
+                try {
+                    auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(file_path);
+                    sink->set_pattern(n->get("log/file/pattern").toString("%L[%Y/%m/%d %H:%M:%S.%e] %v"));
+                    sink->set_level(fl);
+                    sinks.push_back(sink);
+                    next.file = make("FFile", {sink}, fl);
+                    fe_active = true;
+                } catch (const std::exception& e) {
+                    file_err = e.what();
+                    std::cerr << "[ve/log] " << file_err << '\n';
+                    file_path.clear();
+                }
+            }
+            if (!fe_active) {
+                if (!ce) return false;
+                std::cerr << "[ve/log] File logging disabled, falling back to console: " << file_err << '\n';
+            }
         }
-        next.combined = make("ve", sinks, std::min(ce ? cl : spdlog::level::off, fe ? fl : spdlog::level::off));
+        next.combined = make("ve", sinks, std::min(ce ? cl : spdlog::level::off, fe_active ? fl : spdlog::level::off));
         if (interval > 0 && !sinks.empty()) next.flusher = std::make_unique<spdlog::details::periodic_worker>(
             [logger = next.combined] { logger->flush(); }, std::chrono::seconds(interval));
         g.pool.swap(next.pool);
@@ -254,6 +240,10 @@ VE_API bool configure(Data* n)
         g.file.swap(next.file);
         g.combined.swap(next.combined);
         g.flusher.swap(next.flusher);
+        Data* rt = ve::d("ve/log/runtime");
+        rt->set("file_enabled", fe_active);
+        rt->set("file_path", fe_active ? file_path : std::string{});
+        rt->set("file_error", file_err);
         return true;
     } catch (const std::exception& e) {
         std::cerr << "[ve/log] " << e.what() << '\n';

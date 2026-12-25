@@ -6,20 +6,12 @@
 #include "ve/core/schema.h"
 #include "ve/core/impl/json.h"
 #include "ve/core/log.h"
+#include "platform/os.h"
 #include "platform/process_signal.h"
 
 #include <fstream>
-#include <iostream>
 #include <queue>
 #include <filesystem>
-#include <thread>
-
-#ifdef _WIN32
-#  define WIN32_LEAN_AND_MEAN
-#  include <windows.h>
-#else
-#  include <dlfcn.h>
-#endif
 
 #define VE_MIN_API 0
 
@@ -687,54 +679,14 @@ static Vector<Info>& pluginList()
     return list;
 }
 
-#ifdef _WIN32
-static std::string dirnameOfHostExe()
-{
-    char buf[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (!n || n >= MAX_PATH) {
-        return {};
-    }
-    std::string p(buf, buf + n);
-    size_t slash = p.find_last_of("\\/");
-    if (slash == std::string::npos) {
-        return {};
-    }
-    return p.substr(0, slash);
-}
-#endif
-
 bool load(const std::string& path, bool verbose)
 {
-    void* handle = nullptr;
-
-#ifdef _WIN32
-    HMODULE mod = LoadLibraryA(path.c_str());
-    DWORD err = mod ? 0 : GetLastError();
-    if (!mod && path.find_first_of("/\\") == std::string::npos) {
-        std::string dir = dirnameOfHostExe();
-        if (!dir.empty()) {
-            std::string full = dir + '\\' + path;
-            mod = LoadLibraryA(full.c_str());
-            if (mod) {
-                err = 0;
-            }
-        }
-    }
-    if (!mod) {
-        veLogE << "[ve/plugin] LoadLibrary failed: " << path
-               << " (error " << err << ")";
-        return false;
-    }
-    handle = (void*)mod;
-#else
-    handle = dlopen(path.c_str(), RTLD_NOW | RTLD_GLOBAL);
+    std::string err;
+    void* handle = platform::openLibrary(path, err);
     if (!handle) {
-        veLogE << "[ve/plugin] dlopen failed: " << path
-               << " (" << dlerror() << ")";
+        veLogE << "[ve/plugin] " << err << ": " << path;
         return false;
     }
-#endif
 
     // Extract name from path
     std::string name = path;
@@ -759,13 +711,7 @@ bool unload(const std::string& name, bool verbose)
     auto& list = pluginList();
     for (auto it = list.begin(); it != list.end(); ++it) {
         if (it->name == name) {
-            if (it->handle) {
-#ifdef _WIN32
-                FreeLibrary((HMODULE)it->handle);
-#else
-                dlclose(it->handle);
-#endif
-            }
+            platform::closeLibrary(it->handle);
             if (verbose) veLogI << "[ve/plugin] Unloaded: " << name;
             list.erase(it);
             return true;

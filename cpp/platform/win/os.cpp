@@ -1,0 +1,125 @@
+// ----------------------------------------------------------------------------
+// platform/win/os.cpp — Win32 OS helpers
+// ----------------------------------------------------------------------------
+// Copyright (c) 2023-present Thilo and VersatileEngine contributors.
+// SPDX-License-Identifier: MIT
+// See LICENSE file in the project root for full license information.
+// ----------------------------------------------------------------------------
+#include "../os.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <shlobj.h>
+#include <io.h>
+#include <process.h>
+
+#pragma comment(lib, "shell32.lib")
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace ve::platform {
+
+namespace {
+
+std::string dirnameOfHostExe()
+{
+    char buf[MAX_PATH];
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (!n || n >= MAX_PATH) return {};
+    std::string p(buf, buf + n);
+    std::size_t slash = p.find_last_of("\\/");
+    return slash == std::string::npos ? std::string{} : p.substr(0, slash);
+}
+
+} // namespace
+
+std::string homeDir()
+{
+    const char* home = std::getenv("USERPROFILE");
+    return (home && *home) ? std::string(home) : std::string{};
+}
+
+std::string userDataDir(const std::string& app)
+{
+    PWSTR wpath = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &wpath))) {
+        std::filesystem::path base(wpath);
+        CoTaskMemFree(wpath);
+        return (base / app).string();
+    }
+    return {};
+}
+
+bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, std::string& err)
+{
+    static std::atomic<uint64_t> tmp_seq{0};
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
+    std::filesystem::path tmp = dst;
+    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
+
+    auto cleanup = [&] {
+        std::error_code rm_ec;
+        std::filesystem::remove(tmp, rm_ec);
+    };
+
+    FILE* fp = _wfopen(tmp.wstring().c_str(), L"wb");
+    if (!fp) {
+        err = "cannot write: " + dst.string();
+        return false;
+    }
+    bool ok = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size();
+    if (ok) ok = (std::fflush(fp) == 0);
+    if (ok) ok = (_commit(_fileno(fp)) == 0);
+    if (std::fclose(fp) != 0) ok = false;
+    if (!ok) {
+        cleanup();
+        err = "cannot write: " + dst.string();
+        return false;
+    }
+    if (!MoveFileExW(tmp.wstring().c_str(), dst.wstring().c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        cleanup();
+        err = "cannot replace: " + dst.string();
+        return false;
+    }
+    return true;
+}
+
+void* openLibrary(const std::string& path, std::string& err)
+{
+    HMODULE mod = LoadLibraryA(path.c_str());
+    DWORD code = mod ? 0 : GetLastError();
+    if (!mod && path.find_first_of("/\\") == std::string::npos) {
+        std::string dir = dirnameOfHostExe();
+        if (!dir.empty()) {
+            std::string full = dir + '\\' + path;
+            mod = LoadLibraryA(full.c_str());
+            if (mod) code = 0;
+        }
+    }
+    if (!mod) {
+        err = "LoadLibrary failed (error " + std::to_string(code) + ")";
+        return nullptr;
+    }
+    return static_cast<void*>(mod);
+}
+
+void closeLibrary(void* handle)
+{
+    if (handle) FreeLibrary(static_cast<HMODULE>(handle));
+}
+
+void setCloseOnExec(int fd) noexcept
+{
+    if (fd < 0) return;
+    SetHandleInformation(reinterpret_cast<HANDLE>(static_cast<intptr_t>(fd)), HANDLE_FLAG_INHERIT, 0);
+}
+
+} // namespace ve::platform

@@ -339,6 +339,11 @@ void Object::trigger(SignalT signal, const Var& data /*= {}*/)
 
 Object::SignalT Object::startTimer(uint64_t ms, bool repeat, Loop* lp)
 {
+    return startTimerImpl(ms, repeat, ActionT{}, lp);
+}
+
+Object::SignalT Object::startTimerImpl(uint64_t ms, bool repeat, const ActionT& action, Loop* lp)
+{
     if (!lp) lp = loop::current();
     if (!lp) lp = loop::main();
     if (!lp) return 0;
@@ -355,6 +360,7 @@ Object::SignalT Object::startTimer(uint64_t ms, bool repeat, Loop* lp)
     // loop, so the reverse edge never exists.
     LockT lk(_p->mtx);
     _p->timers[id] = Private::Timer{lp, 0, 0, repeat};
+    if (action) _p->addConnection(id, action, _p->token, nullptr);
 
     const Loop::TimerHandle handle = lp->addTimer(ms, repeat, [this, gate, id] {
         TimerPass pass(gate);
@@ -386,6 +392,7 @@ Object::SignalT Object::startTimer(uint64_t ms, bool repeat, Loop* lp)
 
     if (!handle) {
         _p->timers.erase(id);   // the loop has no scheduler
+        if (action) _p->connections.erase(id);
         return 0;
     }
     // Not find()-then-assign: a single-shot tick may already have erased the

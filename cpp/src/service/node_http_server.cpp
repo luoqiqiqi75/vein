@@ -61,6 +61,7 @@ struct NodeHttpServer::Private
     Data*       root = nullptr;
     std::string host;
     uint16_t    port = 12000;
+    std::string cors_origin;
 
     transport::HttpServer server{serverRuntime().nextLoop()};
     std::chrono::steady_clock::time_point startTime;
@@ -95,6 +96,16 @@ struct NodeHttpServer::Private
     {
         const auto path = req.path();
         const auto method = req.method;
+
+        if (!cors_origin.empty()) {
+            rep.headers.emplace_back("Access-Control-Allow-Origin", cors_origin);
+            if (method == HTTP_OPTIONS) {
+                rep.headers.emplace_back("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+                rep.headers.emplace_back("Access-Control-Allow-Headers", "Content-Type, Authorization");
+                rep.fillText("", HTTP_STATUS_NO_CONTENT, "");
+                return;
+            }
+        }
 
         // 1. Health
         if (method == HTTP_GET && path == "/health") {
@@ -244,6 +255,7 @@ NodeHttpServer::NodeHttpServer(Data* node) : _p(std::make_unique<Private>())
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
     _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
+    _p->cors_origin = node->get("config/cors_origin").toString();
 }
 
 NodeHttpServer::~NodeHttpServer()

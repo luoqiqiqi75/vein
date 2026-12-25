@@ -200,6 +200,23 @@ VE_TEST(runtime_log_directory_error_returns_failure_and_keeps_previous_logger) {
     if (!output.empty()) VE_ASSERT_EQ(output.front(), std::string("still usable"));
 }
 
+VE_TEST(runtime_log_unwritable_dir_falls_back_to_console_when_console_enabled) {
+    auto blocker = directory().path / "console_fallback_blocker";
+    { std::ofstream file(blocker); file << "not a directory"; }
+    Data overrides;
+    overrides.set("log/console/enabled", true);
+    overrides.set("log/file/enabled", true);
+    overrides.set("log/dir", blocker.string());
+    overrides.set("log/flush_interval_seconds", 0);
+    VE_ASSERT(setupJson("{}", &overrides));
+    VE_ASSERT(log::getLogFilePath().empty());
+    VE_ASSERT(!d("ve/log/runtime/file_enabled")->getBool(true));
+    VE_ASSERT(!d("ve/log/runtime/file_error")->getString().empty());
+    veLogI << "console fallback still logs";
+    entry::deinit();
+    VE_ASSERT(_disable_logging());
+}
+
 VE_TEST(runtime_periodic_and_severity_flush_reach_file) {
     VE_ASSERT(setupJson(R"({"log":{"async":true,"flush_interval_seconds":1,
         "flush_level":"off","file":{"pattern":"%v"}}})"));

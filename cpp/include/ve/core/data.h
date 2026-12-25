@@ -246,20 +246,35 @@ public:
 
     template<typename T> bool update(int index, T&& t)
     {
-        if (get(index) == t) return false;
+        if (Data* target = child(index)) {
+            if (target->get() == t) return false;
+            target->set(std::forward<T>(t));
+            return true;
+        }
+        if (Var() == t) return false;
         set(index, std::forward<T>(t));
         return true;
     }
     template<typename T> bool update(const std::string& name, int overlap, T&& t)
     {
-        if (get(name, overlap) == t) return false;
+        if (Data* target = child(name, overlap)) {
+            if (target->get() == t) return false;
+            target->set(std::forward<T>(t));
+            return true;
+        }
+        if (Var() == t) return false;
         set(name, overlap, std::forward<T>(t));
         return true;
     }
     template<typename T> bool update(const std::string& path, T&& t)
     {
-        if (get(path) == t) return false;
-        set(path, std::forward<T>(t));
+        if (Data* target = find(path)) {
+            if (target->get() == t) return false;
+            target->set(std::forward<T>(t));
+            return true;
+        }
+        if (Var() == t) return false;
+        at(path)->set(std::forward<T>(t));
         return true;
     }
 
@@ -309,6 +324,9 @@ public:
     {
         for (std::size_t i = 0; i < l.size(); i++) {
             set(l.size() - i - 1, l[l.size() - i - 1]);
+        }
+        while (count() > static_cast<int>(l.size())) {
+            erase(count() - 1);
         }
         return set(get());
     }

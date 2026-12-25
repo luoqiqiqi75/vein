@@ -13,16 +13,10 @@
 #pragma warning(pop)
 #endif
 
-#include <algorithm>
 #include <cctype>
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <optional>
-#include <string>
-#include <string_view>
-#include <unordered_map>
-#include <vector>
 
 namespace ve {
 namespace service {
@@ -38,8 +32,14 @@ static const std::unordered_map<std::string, std::string>& mimeTypes()
         {".htm",   "text/html"},
         {".css",   "text/css"},
         {".js",    "application/javascript"},
+        {".mjs",   "application/javascript"},
         {".json",  "application/json"},
         {".xml",   "application/xml"},
+        {".urdf",  "application/xml"},
+        {".glb",   "model/gltf-binary"},
+        {".gltf",  "model/gltf+json"},
+        {".dae",   "model/vnd.collada+xml"},
+        {".stl",   "model/stl"},
         {".txt",   "text/plain"},
         {".csv",   "text/csv"},
         {".png",   "image/png"},
@@ -87,19 +87,52 @@ static bool isBrowserOptionalProbe(const std::string& rel)
     return false;
 }
 
-static bool isPathSafe(const std::string& relPath)
+static int hexVal(char c) noexcept
 {
-    if (relPath.find("..") != std::string::npos) return false;
-    if (relPath.find('\\') != std::string::npos) return false;
-    if (!relPath.empty() && relPath[0] == '/') return false;
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool percentDecode(std::string_view in, std::string& out)
+{
+    out.clear();
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        char c = in[i];
+        if (c == '%') {
+            if (i + 2 >= in.size()) return false;
+            int hi = hexVal(in[i + 1]);
+            int lo = hexVal(in[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            c = static_cast<char>((hi << 4) | lo);
+            i += 2;
+        }
+        if (static_cast<unsigned char>(c) < 0x20 || c == '\\') return false;
+        out.push_back(c);
+    }
     return true;
 }
 
-static std::string readFileBytes(const std::filesystem::path& filepath)
+static bool isPathSafe(const std::string& rel_path)
 {
-    std::ifstream f(filepath, std::ios::binary);
-    if (!f.is_open()) return {};
-    return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    if (rel_path.find("..") != std::string::npos) return false;
+    if (rel_path.find('\\') != std::string::npos) return false;
+    if (!rel_path.empty() && rel_path[0] == '/') return false;
+    return true;
+}
+
+static bool isWithinRoot(const std::filesystem::path& root_canon,
+                         const std::filesystem::path& full_canon)
+{
+    auto rit = root_canon.begin();
+    auto fit = full_canon.begin();
+    for (; rit != root_canon.end(); ++rit, ++fit) {
+        if (rit->empty()) break;
+        if (fit == full_canon.end() || *fit != *rit) return false;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -152,8 +185,12 @@ struct StaticServer::Private
     void addMountProxy(const std::string& mountPrefix, const std::string& proxyPrefix,
                        const std::string& target, uint32_t timeoutMs);
     std::optional<transport::ProxyTarget> resolveProxy(std::string_view target);
-    bool tryServeFile(const Mount& mount, const std::string& relPath,
-                      transport::HttpResponse& rep);
+    bool resolveStaticFile(const Mount& mount, const std::string& raw_rel,
+                           std::filesystem::path& out_path, std::string& out_mime);
+    bool streamStaticFile(const std::filesystem::path& file_path, const std::string& mime,
+                          const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                          const std::shared_ptr<ExecutionConnection>& st,
+                          bool keep_alive, bool head_only);
 };
 
 StaticServer::Private::Mount* StaticServer::Private::findMount(const std::string& reqPath)
@@ -202,42 +239,108 @@ std::optional<transport::ProxyTarget> StaticServer::Private::resolveProxy(std::s
     return std::nullopt;
 }
 
-bool StaticServer::Private::tryServeFile(const Mount& mount, const std::string& relPath,
-                                         transport::HttpResponse& rep)
+bool StaticServer::Private::resolveStaticFile(const Mount& mount, const std::string& raw_rel,
+                                              std::filesystem::path& out_path, std::string& out_mime)
 {
     if (mount.root.empty()) return false;
 
-    std::string rel = relPath;
-    {
-        const auto cut = rel.find_first_of("?#");
-        if (cut != std::string::npos) rel.erase(cut);
+    std::string_view sv(raw_rel);
+    if (auto cut = sv.find_first_of("?#"); cut != std::string_view::npos) {
+        sv = sv.substr(0, cut);
     }
+    std::string rel;
+    if (!percentDecode(sv, rel)) return false;
     while (!rel.empty() && rel[0] == '/') rel.erase(rel.begin());
     if (rel.empty()) rel = mount.defaultFile;
-
     if (!isPathSafe(rel)) return false;
 
     namespace fs = std::filesystem;
-    const fs::path full = (fs::path(mount.root) / rel).lexically_normal();
-
     std::error_code ec;
-    if (!fs::is_regular_file(full, ec)) {
+    const fs::path root_canon = fs::canonical(fs::path(mount.root), ec);
+    if (ec) return false;
+
+    const fs::path full_canon = fs::canonical(root_canon / rel, ec);
+    if (ec || !isWithinRoot(root_canon, full_canon) || !fs::is_regular_file(full_canon, ec)) {
         if (!isBrowserOptionalProbe(rel)) {
-            veLogWs("[static] file missing:", full.string(), ec ? ec.message().c_str() : "");
+            veLogWs("[static] file missing or blocked:", (root_canon / rel).string(),
+                    ec ? ec.message().c_str() : "");
         }
         return false;
     }
 
-    std::string content = readFileBytes(full);
-    if (content.empty()) {
-        const auto sz = fs::file_size(full, ec);
-        if (!ec && sz > 0) {
-            veLogWs("[static] file read failed:", full.string());
-            return false;
-        }
+    out_path = full_canon;
+    out_mime = mimeForPath(full_canon.filename().string());
+    return true;
+}
+
+bool StaticServer::Private::streamStaticFile(const std::filesystem::path& file_path,
+                                             const std::string& mime,
+                                             const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                                             const std::shared_ptr<ExecutionConnection>& st,
+                                             bool keep_alive, bool head_only)
+{
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const uint64_t file_size = fs::file_size(file_path, ec);
+    if (ec) return false;
+
+    std::ifstream f(file_path, std::ios::binary);
+    if (!f.is_open()) return false;
+
+    static constexpr std::size_t kChunkBytes = 64 * 1024;
+    static constexpr std::size_t kHighWater  = 512 * 1024;
+    static constexpr std::size_t kLowWater   = 256 * 1024;
+    constexpr std::size_t kClosed = (std::numeric_limits<std::size_t>::max)();
+
+    std::string hdr;
+    hdr.reserve(160 + (head_only ? 0 : (std::min)(file_size, static_cast<uint64_t>(kChunkBytes))));
+    hdr += "HTTP/1.1 200 OK\r\nContent-Type: ";
+    hdr += mime;
+    hdr += "\r\nContent-Length: ";
+    hdr += std::to_string(file_size);
+    hdr += "\r\nConnection: ";
+    hdr += keep_alive ? "keep-alive" : "close";
+    hdr += "\r\n\r\n";
+
+    if (head_only || file_size == 0) {
+        server.sendChunkSync(weak_ch, std::move(hdr), !keep_alive);
+        return true;
     }
 
-    rep.fillText(std::move(content), HTTP_STATUS_OK, mimeForPath(rel));
+    if (file_size <= kChunkBytes) {
+        const std::size_t hlen = hdr.size();
+        hdr.resize(hlen + static_cast<std::size_t>(file_size));
+        f.read(hdr.data() + hlen, static_cast<std::streamsize>(file_size));
+        if (static_cast<uint64_t>(f.gcount()) != file_size) return false;
+        server.sendChunkSync(weak_ch, std::move(hdr), !keep_alive);
+        return true;
+    }
+
+    if (server.sendChunkSync(weak_ch, std::move(hdr), false) == kClosed) return true;
+
+    uint64_t remaining = file_size;
+    while (remaining > 0 && st->connected.load(std::memory_order_acquire)) {
+        const std::size_t to_read = static_cast<std::size_t>(
+            (std::min)(remaining, static_cast<uint64_t>(kChunkBytes)));
+        std::string chunk(to_read, '\0');
+        f.read(chunk.data(), static_cast<std::streamsize>(to_read));
+        const std::size_t got = static_cast<std::size_t>(f.gcount());
+        if (got == 0) {
+            server.closeChannel(weak_ch);
+            return true;
+        }
+        chunk.resize(got);
+        remaining -= got;
+
+        std::size_t queued = server.sendChunkSync(weak_ch, std::move(chunk),
+                                                  remaining == 0 && !keep_alive);
+        if (queued == kClosed) return true;
+        while (remaining > 0 && queued > kHighWater && st->connected.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            queued = server.writeBufSize(weak_ch);
+            if (queued == kClosed || queued <= kLowWater) break;
+        }
+    }
     return true;
 }
 
@@ -363,41 +466,54 @@ bool StaticServer::start()
         _p->connections.remove(connectionKey(ch));
     };
     _p->server.onStaticRequest = [this](const hv::SocketChannelPtr& ch, transport::HttpRequest&& req) {
-        postHttpRequest(_p->server, _p->connections.get(connectionKey(ch)), ch, std::move(req),
-            [this](const transport::HttpRequest& r, transport::HttpResponse& rep, const auto&) {
-                std::string reqPath(r.path());
+        const bool keep_alive = req.keepAlive;
+        const bool head_only  = (req.method == HTTP_HEAD);
+        std::weak_ptr<hv::SocketChannel> weak_ch = ch;
+        auto state = _p->connections.get(connectionKey(ch));
+        if (!state) {
+            transport::HttpResponse rep;
+            rep.fillText("connection closed", HTTP_STATUS_SERVICE_UNAVAILABLE);
+            _p->server.sendResponse(weak_ch, rep, false, head_only);
+            return;
+        }
+        std::weak_ptr<ExecutionConnection> weak_state = state;
+        state->loop->post([this, weak_state, weak_ch, req = std::move(req), keep_alive, head_only]() {
+            auto st = weak_state.lock();
+            if (!st || !st->connected.load(std::memory_order_acquire)) return;
 
-                Private::Mount snapshot;
-                {
-                    std::lock_guard<std::mutex> lock(_p->mountsMutex);
-                    auto mount = _p->findMount(reqPath);
-                    if (!mount) {
-                        rep.fillText("Not Found", HTTP_STATUS_NOT_FOUND);
-                        return;
-                    }
-                    snapshot = *mount;
+            std::string req_path(req.path());
+            Private::Mount snapshot;
+            {
+                std::lock_guard<std::mutex> lock(_p->mountsMutex);
+                auto mount = _p->findMount(req_path);
+                if (!mount) {
+                    transport::HttpResponse rep;
+                    rep.fillText("Not Found", HTTP_STATUS_NOT_FOUND);
+                    _p->server.sendResponse(weak_ch, rep, keep_alive, head_only);
+                    return;
                 }
-                auto mount = &snapshot;
+                snapshot = *mount;
+            }
 
-                std::string relPath = reqPath;
-                if (mount->prefix != "/" && !mount->prefix.empty()) {
-                    relPath = reqPath.substr(mount->prefix.size());
-                }
+            std::string rel_path = req_path;
+            if (snapshot.prefix != "/" && !snapshot.prefix.empty()) {
+                rel_path = req_path.substr(snapshot.prefix.size());
+            }
 
-                if (_p->tryServeFile(*mount, relPath, rep)) return;
-                if (mount->spaFallback && !mount->root.empty()) {
-                    namespace fs = std::filesystem;
-                    const fs::path full = (fs::path(mount->root) / mount->defaultFile).lexically_normal();
-                    std::error_code ec;
-                    if (fs::is_regular_file(full, ec)) {
-                        std::string content = readFileBytes(full);
-                        rep.fillText(std::move(content), HTTP_STATUS_OK,
-                                     mimeForPath(mount->defaultFile));
-                        return;
-                    }
-                }
-                rep.fillText("Not Found", HTTP_STATUS_NOT_FOUND);
-            });
+            std::filesystem::path resolved;
+            std::string mime;
+            bool found = _p->resolveStaticFile(snapshot, rel_path, resolved, mime);
+            if (!found && snapshot.spaFallback && !snapshot.root.empty()) {
+                found = _p->resolveStaticFile(snapshot, snapshot.defaultFile, resolved, mime);
+            }
+            if (found && _p->streamStaticFile(resolved, mime, weak_ch, st, keep_alive, head_only)) {
+                return;
+            }
+
+            transport::HttpResponse rep;
+            rep.fillText("Not Found", HTTP_STATUS_NOT_FOUND);
+            _p->server.sendResponse(weak_ch, rep, keep_alive, head_only);
+        });
     };
 
     if (!_p->server.start(_p->host, _p->port)) {
