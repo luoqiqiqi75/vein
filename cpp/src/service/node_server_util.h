@@ -15,7 +15,7 @@ struct NodeConnection : ExecutionConnection
     std::string recvBuf;
     Bytes binBuf;
 
-    void bindLoop() { if (session) session->event_loop = loop.get(); }
+    void bindLoop() { if (session) session->event_loop = loop; }
     void waitAsync() { session->waitAsync(); }
 };
 

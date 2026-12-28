@@ -333,6 +333,7 @@ public:
     {
         stop();
 
+        _stopping.store(false, std::memory_order_release);
         auto thread = std::make_shared<hv::EventLoopThread>();
         thread->start(true);
         auto loop = thread->loop();
@@ -398,9 +399,8 @@ public:
             std::lock_guard<std::mutex> lk(_mtx);
             _thread = std::move(thread);
             _client = std::move(client);
-            _stopping.store(false, std::memory_order_release);
         }
-        return true;
+        return isConnected();
     }
 
     void stop()
@@ -430,6 +430,16 @@ public:
     bool isConnected() const noexcept
     {
         return _connected.load(std::memory_order_acquire);
+    }
+
+    void closeChannel()
+    {
+        std::shared_ptr<hv::TcpClientEventLoopTmpl<hv::SocketChannel>> client;
+        {
+            std::lock_guard<std::mutex> lk(_mtx);
+            client = _client;
+        }
+        if (client && client->channel) client->channel->close(false);
     }
 
     bool isLoopThread()

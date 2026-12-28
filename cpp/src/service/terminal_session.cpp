@@ -1308,37 +1308,52 @@ static Result help(Data* ctx, Data* in, Data* out)
 
     // --- Single command help ---
     if (!topic.empty()) {
-        std::string rendered;
-        auto renderInstr = [&](const Asset* instr, const Asset* root) {
+        Data merged;
+        auto loadInstr = [&](const Factory& f) -> bool {
+            bool has = false;
+            command::withInstruction(f, topic, [&](const Asset* instr, const Asset* root) {
+                merged.fromAsset(instr);
+                command::resolveSchemas(&merged, root);
+                has = true;
+            });
+            if (const Data* cmd_d = f.data(topic, VE_FACTORY_KEY_SEP)) {
+                if (const Data* di = cmd_d->find("instruction")) {
+                    merged.copy(di);
+                    has = true;
+                }
+            }
+            return has;
+        };
+
+        bool found = loadInstr(replF) || loadInstr(cmdF);
+        if (found) {
             if (jsonMode) {
-                Data wrapper;
-                wrapper.set("name", topic);
-                wrapper.fromAsset(instr);
-                rendered = schema::fromData<schema::JsonS>(&wrapper) + "\n";
-                return;
+                merged.set("name", topic);
+                setTextOut(out, schema::fromData<schema::JsonS>(&merged) + "\n");
+                return Result::ok();
             }
 
-            std::string desc = instr->get("description").toString();
+            std::string rendered;
+            std::string desc = merged.get("description").toString();
             rendered += c.bold + topic + c.reset;
             if (!desc.empty()) rendered += " - " + desc;
             rendered += "\n";
 
             // Only emit Usage/Parameters when the instruction actually carries
             // structured info — a description-only entry stays a single line.
-            // Resolve local $ref (#/definitions/...) so help matches bind.
-            std::string explicitUsage = instr->get("usage").toString();
-            const Asset* schema = command::inputSchema(instr, root);
-            const Asset* props = schema ? schema->find("properties") : nullptr;
+            std::string explicitUsage = merged.get("usage").toString();
+            const Data* schema = merged.find("input_schema");
+            const Data* props = schema ? schema->find("properties") : nullptr;
             bool hasProps = props && !props->empty();
 
             if (!explicitUsage.empty() || hasProps) {
                 std::string usage = explicitUsage;
                 if (usage.empty() && props) {
                     std::unordered_set<std::string> req;
-                    if (const Asset* r = schema->find("required"))
-                        for (const Asset* ch : *r) req.insert(ch->get().toString());
+                    if (const Data* r = schema->find("required"))
+                        for (const Data* ch : *r) req.insert(ch->get().toString());
                     usage = topic;
-                    for (const Asset* p : *props) {
+                    for (const Data* p : *props) {
                         std::string pname(p->name());
                         usage += req.count(pname) ? " <" + pname + ">" : " [" + pname + "]";
                     }
@@ -1348,11 +1363,11 @@ static Result help(Data* ctx, Data* in, Data* out)
 
             if (hasProps) {
                 std::unordered_set<std::string> req;
-                if (const Asset* r = schema->find("required"))
-                    for (const Asset* ch : *r) req.insert(ch->get().toString());
+                if (const Data* r = schema->find("required"))
+                    for (const Data* ch : *r) req.insert(ch->get().toString());
 
                 bool hasParams = false;
-                for (const Asset* p : *props) {
+                for (const Data* p : *props) {
                     if (!hasParams) { rendered += "\n" + c.dim + "Parameters:" + c.reset + "\n"; hasParams = true; }
                     std::string pname(p->name());
                     std::string ptype = p->get("type").toString();
@@ -1369,11 +1384,7 @@ static Result help(Data* ctx, Data* in, Data* out)
                     rendered += "\n";
                 }
             }
-        };
 
-        bool found = command::withInstruction(replF, topic, renderInstr);
-        if (!found) found = command::withInstruction(cmdF, topic, renderInstr);
-        if (found) {
             setTextOut(out, rendered);
             return Result::ok();
         }
@@ -1402,6 +1413,9 @@ static Result help(Data* ctx, Data* in, Data* out)
                 command::withInstruction(f, key, [&](const Asset* instr, const Asset*) {
                     item->fromAsset(instr);
                 });
+                if (const Data* cmd_d = f.data(key, VE_FACTORY_KEY_SEP)) {
+                    if (const Data* di = cmd_d->find("instruction")) item->copy(di);
+                }
             }
         };
         addCmds(replF, "repl");

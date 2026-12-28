@@ -13,6 +13,7 @@ struct NodeTcpServer::Private
     Data* root = nullptr;
     std::string host = "0.0.0.0";
     uint16_t port = 12200;
+    std::size_t maxPayload = 64u * 1024u * 1024u;
     transport::TcpServer server{serverRuntime().nextLoop()};
     ConnectionLoops<NodeConnection> connections{"node.tcp"};
 };
@@ -20,6 +21,8 @@ struct NodeTcpServer::Private
 NodeTcpServer::NodeTcpServer(Data* node) : _p(std::make_unique<Private>())
 {
     _p->node = node;
+    const int limit = node->get("config/max_payload").toInt(0);
+    if (limit > 0) _p->maxPayload = static_cast<std::size_t>(limit);
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
@@ -51,24 +54,31 @@ bool NodeTcpServer::start()
         if (!state) return;
         std::weak_ptr<NodeConnection> weak_state = state;
         std::weak_ptr<hv::SocketChannel> weak_ch = ch;
-        state->loop->post([this, weak_state, weak_ch, chunk = std::string(data)] {
-            auto st = weak_state.lock();
-            if (!st || !st->connected.load(std::memory_order_acquire)) return;
-            auto& buffer = st->recvBuf;
-            buffer.append(chunk);
-            std::string::size_type pos;
-            while (st->connected.load(std::memory_order_acquire)
-                   && (pos = buffer.find('\n')) != std::string::npos) {
-                std::string line = buffer.substr(0, pos);
-                buffer.erase(0, pos + 1);
-                if (!line.empty() && line.back() == '\r') line.pop_back();
-                if (!line.empty()) {
-                    processNodeJson(st, [this, weak_ch](std::string msg) {
-                        _p->server.send(weak_ch, std::move(msg));
-                    }, line, "\n");
-                }
+        // Assemble lines on the I/O thread so an unterminated request never
+        // grows the execution queue. A read may contain several complete lines.
+        auto& buffer = state->recvBuf;
+        while (!data.empty()) {
+            const auto end = data.find('\n');
+            const auto part = data.substr(0, end);
+            if (part.size() > _p->maxPayload - buffer.size()) {
+                ch->close(false);
+                return;
             }
-        });
+            buffer.append(part);
+            if (end == std::string_view::npos) return;
+            data.remove_prefix(end + 1);
+            std::string line;
+            line.swap(buffer);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            state->loop->post([this, weak_state, weak_ch, line = std::move(line)] {
+                auto st = weak_state.lock();
+                if (!st || !st->connected.load(std::memory_order_acquire)) return;
+                processNodeJson(st, [this, weak_ch](std::string msg) {
+                    _p->server.send(weak_ch, std::move(msg));
+                }, line, "\n");
+            });
+        }
     };
     _p->server.onClose = [this](const hv::SocketChannelPtr& ch) {
         const int err = ch->error();

@@ -126,6 +126,8 @@ public:
     std::function<void(const ChannelPtr&, HttpRequest&&)> onRequest;
     std::function<void(const ChannelPtr&)>                onClose;
 
+    std::size_t maxPayload = 16u * 1024u * 1024u;
+
     const hv::EventLoopPtr& loop() const noexcept { return _tcp.loop(); }
 
     bool start(const std::string& host, uint16_t port)
@@ -138,8 +140,15 @@ public:
         _tcp.onMessage = [this](const ChannelPtr& ch, std::string_view data) {
             auto state = ch->getContextPtr<ConnState>();
             if (!state) return;
+            if (state->tooLarge) return;
             if (!state->feed(data)) {
-                ch->close(false);
+                if (state->tooLarge) {
+                    HttpResponse rep;
+                    rep.fillJson("{\"error\":\"payload too large\"}", 413);
+                    sendResponse(ch, rep, false);
+                } else {
+                    ch->close(false);
+                }
             }
         };
         _tcp.onClose = [this](const ChannelPtr& ch) {
@@ -175,6 +184,7 @@ private:
         std::string                  curField;
         std::string                  curValue;
         bool                         inValue = false;
+        bool                         tooLarge = false;
 
         ConnState(HttpServer* o, const ChannelPtr& ch) : owner(o), weakCh(ch)
         {
@@ -213,6 +223,10 @@ private:
                 s->current.httpMajor = p->http_major;
                 s->current.httpMinor = p->http_minor;
                 s->current.keepAlive = http_should_keep_alive(p) != 0;
+                if (p->content_length != UINT64_MAX && p->content_length > s->owner->maxPayload) {
+                    s->tooLarge = true;
+                    return -1;
+                }
                 if (iequals(s->current.header("Expect"), "100-continue")) {
                     if (auto ch = s->weakCh.lock(); ch && ch->isConnected()) {
                         static constexpr char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
@@ -222,7 +236,12 @@ private:
                 return 0;
             };
             settings.on_body = [](http_parser* p, const char* at, size_t len) -> int {
-                static_cast<ConnState*>(p->data)->current.body.append(at, len);
+                auto* s = static_cast<ConnState*>(p->data);
+                if (len > s->owner->maxPayload - s->current.body.size()) {
+                    s->tooLarge = true;
+                    return -1;
+                }
+                s->current.body.append(at, len);
                 return 0;
             };
             settings.on_message_complete = [](http_parser* p) -> int {

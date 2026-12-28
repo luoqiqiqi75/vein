@@ -2,19 +2,15 @@
 #include "ve/service/node_service.h"
 #include "node_server_util.h"
 
-#include <functional>
-
 namespace ve {
 namespace service {
 
 namespace {
 
-std::size_t peerKey(const sockaddr_u& addr)
-{
-    char buf[SOCKADDR_STRLEN] = {0};
-    sockaddr_str(const_cast<sockaddr_u*>(&addr), buf, sizeof(buf));
-    return std::hash<std::string_view>{}(buf);
-}
+struct DatagramWorker : NodeConnection {
+    std::string peer;
+    std::atomic<unsigned> pending{0};
+};
 
 } // namespace
 
@@ -25,7 +21,31 @@ struct NodeUdpServer::Private
     std::string host = "0.0.0.0";
     uint16_t port = 12300;
     transport::UdpServer server{serverRuntime().nextLoop()};
-    ConnectionLoops<NodeConnection> connections{"node.udp"};
+    ConnectionLoops<DatagramWorker> workers{"node.udp"};
+
+    // Only the I/O loop assigns peers. Keep consecutive datagrams ordered
+    // without retaining a thread for every source address ever seen.
+    std::shared_ptr<DatagramWorker> workerFor(const sockaddr_u& addr)
+    {
+        char peer[SOCKADDR_STRLEN] = {};
+        sockaddr_str(const_cast<sockaddr_u*>(&addr), peer, sizeof(peer));
+        constexpr std::size_t maxWorkers = 16;
+        std::shared_ptr<DatagramWorker> idle;
+        for (std::size_t i = 0; i < maxWorkers; ++i) {
+            auto worker = workers.get(i);
+            if (!worker) {
+                if (idle) break;
+                idle = std::make_shared<DatagramWorker>();
+                idle->session = std::make_shared<Session>(root, root);
+                if (!workers.add(i, idle)) return {};
+                break;
+            }
+            if (worker->peer == peer) return worker;
+            if (!idle && worker->pending.load() == 0 && !worker->session->hasPendingAsync()) idle = worker;
+        }
+        if (idle) idle->peer = peer;
+        return idle;
+    }
 };
 
 NodeUdpServer::NodeUdpServer(Data* node) : _p(std::make_unique<Private>())
@@ -43,20 +63,16 @@ bool NodeUdpServer::start()
 {
     _p->server.onDatagram = [this](const sockaddr_u& peer, std::string_view data) {
         if (data.empty()) return;
-        const std::size_t key = peerKey(peer);
-        auto state = _p->connections.getOrAdd(key, [this]() {
-            auto s = std::make_shared<NodeConnection>();
-            s->session = std::make_shared<Session>(_p->root, _p->root);
-            return s;
-        });
-        if (!state) return;
-        std::weak_ptr<NodeConnection> weak_state = state;
-        state->loop->post([this, weak_state, peer, message = std::string(data)] {
-            auto st = weak_state.lock();
-            if (!st || !st->connected.load(std::memory_order_acquire)) return;
-            processNodeJson(st, [this, peer](std::string msg) {
-                _p->server.sendTo(peer, std::move(msg));
-            }, message);
+        auto state = _p->workerFor(peer);
+        if (!state || state->pending.load() >= 64) return;
+        ++state->pending;
+        state->loop->post([this, state, peer, message = std::string(data)] {
+            if (state->connected.load(std::memory_order_acquire)) {
+                processNodeJson(state, [this, peer](std::string msg) {
+                    _p->server.sendTo(peer, std::move(msg));
+                }, message);
+            }
+            --state->pending;
         });
     };
     if (!_p->server.start(_p->host, _p->port)) {
@@ -74,7 +90,7 @@ void NodeUdpServer::stop(bool wait)
 {
     const bool was_running = _p->server.isRunning();
     _p->server.stop();
-    _p->connections.stop(wait);
+    _p->workers.stop(wait);
     if (was_running) _p->node->set("runtime/listening", false);
 }
 

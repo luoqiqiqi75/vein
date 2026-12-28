@@ -1,4 +1,4 @@
-#include "ve/service/bin_service.h"
+#include "tcp_bin_frame.h"
 #include "ve/core/impl/bin.h"
 
 namespace ve {
@@ -30,18 +30,16 @@ bool tryPopFrame(Bytes& buf, uint8_t& flag, Var& outVar)
         return false;
     }
     flag = buf[0];
-    uint32_t len = static_cast<uint32_t>(buf[1])
-                 | (static_cast<uint32_t>(buf[2]) << 8)
-                 | (static_cast<uint32_t>(buf[3]) << 16)
-                 | (static_cast<uint32_t>(buf[4]) << 24);
+    const auto len = payloadSize(buf.data());
 
-    if (buf.size() < FRAME_HEADER_SIZE + len) {
+    if (len > buf.size() - FRAME_HEADER_SIZE) {
         return false;
     }
 
     const uint8_t* payload = buf.data() + FRAME_HEADER_SIZE;
     const uint8_t* payEnd  = payload + len;
     outVar = ve::impl::bin::readVar(payload, payEnd);
+    if (payload != payEnd) outVar = Var{};
 
     buf.erase(buf.begin(), buf.begin() + FRAME_HEADER_SIZE + len);
     return true;

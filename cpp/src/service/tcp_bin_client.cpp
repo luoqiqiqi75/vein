@@ -1,4 +1,4 @@
-#include "ve/service/bin_service.h"
+#include "tcp_bin_frame.h"
 #include "ve/core/loop.h"
 #include "ve/core/log.h"
 #include "src/transport/runtime.h"
@@ -27,7 +27,6 @@ struct BinTcpClient::Private
     Loop*      notify_loop = nullptr;
 
     std::atomic<int64_t> next_id{1};
-    std::atomic<bool>    connected{false};
 
     static void dispatch(Callback cb, Loop* cb_loop, Var payload)
     {
@@ -75,7 +74,13 @@ struct BinTcpClient::Private
 
         Var msg;
         uint8_t flag = 0;
-        while (bin::tryPopFrame(recv_buf, flag, msg)) {
+        while (recv_buf.size() >= bin::FRAME_HEADER_SIZE) {
+            if (bin::payloadSize(recv_buf.data()) > bin::MAX_PAYLOAD) {
+                recv_buf.clear();
+                client.closeChannel();
+                return;
+            }
+            if (!bin::tryPopFrame(recv_buf, flag, msg)) break;
             uint8_t ty = static_cast<uint8_t>(flag & bin::FLAG_TYPE_MASK);
             if (ty == bin::FLAG_NOTIFY) {
                 Callback cb;
@@ -119,7 +124,6 @@ struct BinTcpClient::Private
 
     void onDisconnect()
     {
-        connected.store(false, std::memory_order_release);
         failAllPending();
     }
 };
@@ -141,22 +145,19 @@ bool BinTcpClient::connect(const std::string& host, uint16_t port)
     _p->client.onMessage    = [this](std::string_view data) { _p->onRecv(data); };
     _p->client.onDisconnect = [this](int, const std::string&) { _p->onDisconnect(); };
 
-    bool ok = _p->client.connect(host, port);
-    _p->connected.store(ok, std::memory_order_release);
-    return ok;
+    return _p->client.connect(host, port);
 }
 
 void BinTcpClient::disconnect()
 {
     _p->client.stop();
-    _p->connected.store(false, std::memory_order_release);
     _p->recv_buf.clear();
     _p->failAllPending();
 }
 
 bool BinTcpClient::isConnected() const
 {
-    return _p->connected.load(std::memory_order_acquire) && _p->client.isConnected();
+    return _p->client.isConnected();
 }
 
 void BinTcpClient::onNotify(Callback cb, Loop* loop)
@@ -185,41 +186,15 @@ bool BinTcpClient::callAsync(Var request, Callback cb, int timeoutMs, Loop* loop
     Bytes frame = bin::encodeFrame(bin::FLAG_REQUEST, req);
     std::string packet(reinterpret_cast<const char*>(frame.data()), frame.size());
 
-    {
-        std::lock_guard<std::mutex> lk(_p->pending_mtx);
-        if (_p->pending.count(id) > 0) {
-            return false; // duplicate in-flight id
-        }
-        _p->pending.emplace(id, Private::Pending{std::move(cb), loop, INVALID_TIMER_ID});
-    }
-
-    hv::TimerID tid = INVALID_TIMER_ID;
+    // Reply, timeout and disconnect all acquire this mutex to claim completion.
+    // Publish the entry only for a request accepted by the transport.
+    std::lock_guard<std::mutex> lk(_p->pending_mtx);
+    if (_p->pending.count(id) || !_p->client.send(std::move(packet))) return false;
+    auto& pending = _p->pending[id];
+    pending.cb = std::move(cb);
+    pending.cb_loop = loop;
     if (timeoutMs > 0) {
-        tid = _p->client.setTimeout(timeoutMs, [this, id]() { _p->onTimeout(id); });
-        bool still_pending = false;
-        {
-            std::lock_guard<std::mutex> lk(_p->pending_mtx);
-            if (auto it = _p->pending.find(id); it != _p->pending.end()) {
-                it->second.timer_id = tid;
-                still_pending = true;
-            }
-        }
-        if (!still_pending) {
-            _p->client.cancelTimer(tid);
-        }
-    }
-
-    if (!_p->client.send(std::move(packet))) {
-        hv::TimerID cancel_id = INVALID_TIMER_ID;
-        {
-            std::lock_guard<std::mutex> lk(_p->pending_mtx);
-            if (auto it = _p->pending.find(id); it != _p->pending.end()) {
-                cancel_id = it->second.timer_id;
-                _p->pending.erase(it);
-            }
-        }
-        _p->client.cancelTimer(cancel_id);
-        return false;
+        pending.timer_id = _p->client.setTimeout(timeoutMs, [this, id]() { _p->onTimeout(id); });
     }
     return true;
 }

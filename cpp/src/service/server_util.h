@@ -135,7 +135,7 @@ private:
 
 struct ExecutionConnection
 {
-    std::unique_ptr<EventLoop> loop;
+    std::shared_ptr<EventLoop> loop;
     std::atomic<bool> connected{true};
 
     void bindLoop() {}
@@ -160,7 +160,7 @@ public:
 
     bool add(std::size_t key, std::shared_ptr<State> state)
     {
-        state->loop = std::make_unique<EventLoop>(_name + "." + std::to_string(key));
+        state->loop = std::make_shared<EventLoop>(_name + "." + std::to_string(key));
         if (!state->loop->start()) return false;
         state->bindLoop();
         std::lock_guard<std::mutex> lock(_mutex);
@@ -173,26 +173,6 @@ public:
         std::lock_guard<std::mutex> lock(_mutex);
         auto it = _states.find(key);
         return it == _states.end() ? nullptr : it->second;
-    }
-
-    std::shared_ptr<State> getOrAdd(std::size_t key, const std::function<std::shared_ptr<State>()>& factory)
-    {
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            auto it = _states.find(key);
-            if (it != _states.end()) return it->second;
-        }
-        auto state = factory();
-        state->loop = std::make_unique<EventLoop>(_name + "." + std::to_string(key));
-        if (!state->loop->start()) return nullptr;
-        state->bindLoop();
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto [it, inserted] = _states.emplace(key, state);
-        if (!inserted) {
-            state->loop->stop();
-            return it->second;
-        }
-        return state;
     }
 
     void remove(std::size_t key)

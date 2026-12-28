@@ -89,6 +89,7 @@ VE_TEST(runtime_json_configures_async_logging) {
     veLogI << "last message";
     entry::deinit();
     VE_ASSERT_EQ(log::getLogFilePath(), path);
+    VE_ASSERT_EQ(lines(path).size(), size_t(4001));
     veLogI << "after module shutdown";
     VE_ASSERT(_disable_logging());
     auto output = lines(path);
@@ -139,10 +140,16 @@ VE_TEST(runtime_pool_uses_compile_time_default_and_accepts_user_replacement) {
     VE_ASSERT(setupJson("{}"));
     VE_ASSERT(loop::pool() == pool);
     PoolLoop custom("custom", 2);
+    VE_ASSERT(custom.start());
     loop::setPool(&custom);
     VE_ASSERT(loop::pool() == &custom);
+    entry::deinit();
+    VE_ASSERT(!pool->isRunning());
+    VE_ASSERT(custom.isRunning());
     loop::setPool(nullptr);
     VE_ASSERT(loop::pool() == pool);
+    VE_ASSERT(pool->isRunning());
+    loop::stopDefaultPool();
 }
 
 VE_TEST(runtime_rejects_invalid_json_settings) {

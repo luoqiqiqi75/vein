@@ -13,6 +13,7 @@
 #include "node_commands.h"
 #include "node_server_util.h"
 #include "src/transport/http_server.h"
+#include "src/transport/origin.h"
 
 #include <algorithm>
 #include <chrono>
@@ -104,16 +105,12 @@ struct NodeHttpServer::Private
     static void execute(Pipeline pipe, const std::shared_ptr<Session>& session,
                         transport::HttpResponse& rep, bool notFoundAs404 = false)
     {
-        const bool background = pipe.contextData()->get("async").toBool(false);
-        Result result = executeNodeRequest(pipe, session, [&rep, notFoundAs404](const Data& data) {
-            int st = data.get("accepted").toBool(false) ? HTTP_STATUS_ACCEPTED
+        executeNodeRequest(pipe, session, [&rep, notFoundAs404](const Data& data) {
+            int st = (data.get("accepted").toBool(false) || data.get("code").toInt(0) > 0) ? HTTP_STATUS_ACCEPTED
                 : (notFoundAs404 && data.get("code").toInt() == ERR_NOT_FOUND) ? HTTP_STATUS_NOT_FOUND
                 : HTTP_STATUS_OK;
             rep.fillJson(schema::fromData<schema::JsonS>(&data, schema::JsonS::compact()), st);
         }, false);
-        if (!background && result.isAccepted()) {
-            rep.fillJson("{\"code\":" + std::to_string(result.code()) + "}", HTTP_STATUS_ACCEPTED);
-        }
     }
 
     void handleRequest(const transport::HttpRequest& req, transport::HttpResponse& rep,
@@ -127,6 +124,14 @@ struct NodeHttpServer::Private
         const std::string_view path = decoded_path;
         const auto method = req.method;
 
+        const auto host_header = req.header("Host");
+        const auto origin = transport::trimWs(req.header("Origin"));
+        if ((transport::isLoopbackHost(host) && !host_header.empty() && !transport::isLoopbackHost(host_header)) ||
+            (!origin.empty() && cors_origin != "*" && !transport::iequals(origin, cors_origin)
+             && !transport::sameOrigin(host_header, origin))) {
+            rep.fillJson("{\"error\":\"origin not allowed\"}", HTTP_STATUS_FORBIDDEN);
+            return;
+        }
         if (!cors_origin.empty()) {
             rep.headers.emplace_back("Access-Control-Allow-Origin", cors_origin);
             if (method == HTTP_OPTIONS) {
@@ -169,6 +174,10 @@ struct NodeHttpServer::Private
             }
             auto sv = subPath(path, 5);
             Data* tar = sv.empty() ? root : root->atPath(sv, VE_NODE_PATH_SEP, VE_NODE_KEY_SEP);
+            if (!tar) {
+                rep.fillJson("{\"error\":\"invalid path\"}", HTTP_STATUS_BAD_REQUEST);
+                return;
+            }
             tar->copy(&tmp, method == HTTP_PUT ? Data::COPY_DEFAULT : Data::COPY_STRICT);
             rep.fillJson("");
             return;
@@ -194,8 +203,9 @@ struct NodeHttpServer::Private
             auto sv = subPath(path, isLong ? 6 : 2);
             if (sv.empty()) {
                 Data list;
-                list.set(Var(Var::ListV{}));
-                for (const auto& m : asset::mounts()) list.append()->set(m);
+                auto ms = asset::mounts();
+                list.reserve(ms.sizeAsInt());
+                for (const auto& m : ms) list.append()->set(m);
                 rep.fillJson(schema::fromData<schema::JsonS>(&list, schema::JsonS::compact()));
                 return;
             }
@@ -293,6 +303,8 @@ NodeHttpServer::NodeHttpServer(Data* node) : _p(std::make_unique<Private>())
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
     _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
+    const int limit = node->get("config/max_payload").toInt(0);
+    if (limit > 0) _p->server.maxPayload = static_cast<std::size_t>(limit);
     _p->cors_origin = node->get("config/cors_origin").toString();
 }
 

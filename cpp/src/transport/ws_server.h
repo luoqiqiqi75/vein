@@ -1,7 +1,7 @@
 // ws_server.h — RFC 6455 WebSocket server built on transport::TcpServer + libhv WebSocketParser.
 #pragma once
 
-#include "runtime.h"
+#include "origin.h"
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -88,45 +88,6 @@ public:
     }
 
 private:
-    static std::string_view trimWs(std::string_view sv) noexcept
-    {
-        while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
-        while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t')) sv.remove_suffix(1);
-        return sv;
-    }
-
-    static std::string_view stripPortAndBrackets(std::string_view host_port) noexcept
-    {
-        host_port = trimWs(host_port);
-        if (host_port.empty()) return {};
-        if (host_port.front() == '[') {
-            auto end = host_port.find(']');
-            return end == std::string_view::npos ? std::string_view{} : host_port.substr(1, end - 1);
-        }
-        auto colon = host_port.rfind(':');
-        if (colon != std::string_view::npos && host_port.find(':') == colon) {
-            return host_port.substr(0, colon);
-        }
-        return host_port;
-    }
-
-    static bool isLoopbackHost(std::string_view host) noexcept
-    {
-        host = stripPortAndBrackets(host);
-        return iequals(host, "127.0.0.1") || iequals(host, "localhost") || host == "::1";
-    }
-
-    static std::string_view extractOriginHost(std::string_view origin) noexcept
-    {
-        origin = trimWs(origin);
-        auto sep = origin.find("://");
-        if (sep == std::string_view::npos) return {};
-        auto rest = origin.substr(sep + 3);
-        auto slash = rest.find_first_of("/?#");
-        if (slash != std::string_view::npos) rest = rest.substr(0, slash);
-        return stripPortAndBrackets(rest);
-    }
-
     bool isHandshakeAllowed(std::string_view host_header, std::string_view origin_header) const noexcept
     {
         const auto req_host = stripPortAndBrackets(host_header);
@@ -143,11 +104,8 @@ private:
             return false;
         }
 
-        const auto origin_host = extractOriginHost(origin_header);
-        if (origin_host.empty()) return false;
-        if (!req_host.empty() && iequals(origin_host, req_host)) return true;
-        if (isLoopbackHost(origin_host) && (_loopback_bind || isLoopbackHost(req_host))) return true;
-        return false;
+        if (sameOrigin(host_header, origin_header)) return true;
+        return isLoopbackHost(originAuthority(origin_header)) && (_loopback_bind || isLoopbackHost(req_host));
     }
 
     struct ConnState

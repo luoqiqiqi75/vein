@@ -505,6 +505,8 @@ void checkTransport(const char* name, uint16_t port, Gate& gate)
         if constexpr (Format == Wire::Repl) {
             reader.send(R"({"cmd":"schema xml /read_probe -d 1"})");
         } else {
+            reader.send(R"({"cmd":"_test.service.accept","id":17})");
+            reader.expect("queued-foreground");
             reader.send(R"({"op":"children","params":{"path":"read_probe","offset":1,"limit":1}})");
             reader.expect("item#1");
             reader.send(R"({"op":"meta","params":{"path":"read_probe"}})");
@@ -882,7 +884,26 @@ void checkBinTcpClient(uint16_t port, Gate& gate)
                 "BinTcpClient notify callback did not receive direct Var push on cbLoop");
     }
 
-    client.disconnect();
+    // Losing a connection must complete each accepted call exactly once.
+    // Neither duplicate IDs nor sends rejected after disconnect own a callback.
+    {
+        gate.reset();
+        ReleaseGate release{gate};
+        Var::DictV dict;
+        dict["cmd"] = Var("_test.service.slow");
+        dict["id"] = Var(99123);
+        const Var request(std::move(dict));
+        std::atomic<int> completions{0};
+        auto complete = [&](const Var&) { ++completions; };
+        require(client.callAsync(request, complete, 2000), "pending request not accepted");
+        gate.waitStarted(1);
+        require(!client.callAsync(request, complete, 2000), "duplicate pending id was accepted");
+        client.disconnect();
+        gate.release();
+        gate.waitFinished(1);
+        require(!client.callAsync(request, complete, 1), "disconnected request was accepted");
+        require(completions.load() == 1, "pending request completed more or less than once");
+    }
     cbLoop.stop();
     std::cout << "PASS BinTcpClient" << std::endl;
 }
@@ -981,6 +1002,28 @@ void checkWebSecurity()
         return resp;
     };
 
+    auto checkPayloadLimit = [](auto makeServer, std::string bytes) {
+        Data config;
+        config.set("config/host", "127.0.0.1");
+        config.set("config/port", 0);
+        config.set("config/max_payload", 16);
+        auto server = makeServer(&config);
+        require(server->start(), "limited TCP server start failed");
+        std::promise<void> disconnected;
+        transport::TcpClient cli;
+        cli.onDisconnect = [&](int, const std::string&) { disconnected.set_value(); };
+        require(cli.connect("127.0.0.1", static_cast<uint16_t>(config.get("runtime/port").toInt())),
+                "limited TCP client connect failed");
+        require(cli.send(bytes.substr(0, 2)) && cli.send(bytes.substr(2)), "TCP send failed");
+        require(disconnected.get_future().wait_for(2s) == std::future_status::ready,
+                "oversize TCP request did not close the connection");
+        cli.stop();
+        server->stop();
+    };
+    checkPayloadLimit([](Data* n) { return std::make_unique<service::NodeTcpServer>(n); }, std::string(17, 'x'));
+    checkPayloadLimit([](Data* n) { return std::make_unique<service::BinTcpServer>(n); },
+                      std::string("\x00\x11\x00\x00\x00", 5));
+
     auto wsHandshake = [](const std::string& host_hdr, const std::string& origin_hdr) {
         std::string r = "GET / HTTP/1.1\r\nHost: " + host_hdr + "\r\nUpgrade: websocket\r\n"
                         "Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
@@ -1037,10 +1080,20 @@ void checkWebSecurity()
         node.set("config/host", "127.0.0.1");
         node.set("config/port", 0);
         node.set("config/cors_origin", "https://hmi.example");
+        node.set("config/max_payload", 4);
         service::NodeHttpServer http(&node);
         require(http.start(), "CORS NodeHttpServer start failed");
         const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
 
+        for (const char* headers : {"Host: evil.example", "Host: localhost\r\nOrigin: https://other.example"}) {
+            auto rejected = rawExchange(p, std::string("GET /health HTTP/1.1\r\n") + headers + "\r\n\r\n");
+            require(rejected.find("403 Forbidden") != std::string::npos, "HTTP Host/Origin check failed");
+        }
+        for (const char* origin : {"https://hmi.example", "http://localhost:80"}) {
+            auto allowed = rawExchange(p, std::string("GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: ")
+                                          + origin + "\r\n\r\n");
+            require(allowed.find("200 OK") != std::string::npos, "HTTP allowed Origin rejected");
+        }
         auto preflight = rawExchange(p, "OPTIONS /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         require(preflight.find("204 No Content") != std::string::npos, "CORS OPTIONS preflight failed");
         require(preflight.find("Access-Control-Allow-Origin: https://hmi.example") != std::string::npos,
@@ -1050,6 +1103,15 @@ void checkWebSecurity()
         require(get_rep.find("200 OK") != std::string::npos, "CORS GET failed");
         require(get_rep.find("Access-Control-Allow-Origin: https://hmi.example") != std::string::npos,
                 "CORS GET missing ACAO header");
+        for (const char* verb : {"PUT", "POST"}) {
+            const auto bad = rawExchange(p, std::string(verb) + " /data/foo%23abc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\n\r\n1");
+            require(bad.find("400 Bad Request") != std::string::npos, "invalid path must produce HTTP 400");
+        }
+        const std::string request = "POST /ve HTTP/1.1\r\nHost: 127.0.0.1\r\n";
+        require(rawExchange(p, request + "Content-Length: 5\r\n\r\n").find("413 ") != std::string::npos,
+                "oversize Content-Length not rejected before reading body");
+        require(rawExchange(p, request + "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").find("413 ") != std::string::npos,
+                "chunked request limit not enforced");
         http.stop();
     }
 
@@ -1313,6 +1375,9 @@ int main(int argc, char** argv)
         out->set("finished", true);
         return Result::ok();
     };
+    command::reg("_test.service.accept", [](Data*, Data*) {
+        return Result::accept(9, "queued-foreground");
+    });
     command::reg("_test.service.slow", [&](Data*, Data*, Data* out) {
         if (!loop::current() || loop::current() == &command_loop) wrong_loop = true;
         return execute(out);

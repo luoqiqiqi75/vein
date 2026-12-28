@@ -1,5 +1,5 @@
 // tcp_bin_server.cpp - per-connection native binary protocol execution
-#include "ve/service/bin_service.h"
+#include "tcp_bin_frame.h"
 #include "ve/core/log.h"
 #include "node_server_util.h"
 
@@ -12,6 +12,7 @@ struct BinTcpServer::Private
     Data* root = nullptr;
     std::string host = "0.0.0.0";
     uint16_t port = 11000;
+    std::size_t maxPayload = bin::MAX_PAYLOAD;
     transport::TcpServer server{serverRuntime().nextLoop()};
     ConnectionLoops<NodeConnection> connections{"bin.tcp"};
 
@@ -32,8 +33,8 @@ struct BinTcpServer::Private
         sendVarFrame(state, weak_ch, flag, schema::fromData<schema::VarS>(&data));
     }
 
-    void processFrames(const std::shared_ptr<NodeConnection>& state,
-                       const std::weak_ptr<hv::SocketChannel>& weak_ch)
+    void processFrame(const std::shared_ptr<NodeConnection>& state,
+                      const std::weak_ptr<hv::SocketChannel>& weak_ch, Bytes& frame)
     {
         Var message;
         uint8_t flag;
@@ -42,25 +43,24 @@ struct BinTcpServer::Private
             sendFrame(weak_state, weak_ch,
                 data.get("code").toInt() < 0 ? bin::FLAG_ERROR : bin::FLAG_RESPONSE, data);
         };
-        while (state->connected.load(std::memory_order_acquire)
-               && bin::tryPopFrame(state->binBuf, flag, message)) {
-            if ((flag & bin::FLAG_TYPE_MASK) != bin::FLAG_REQUEST) continue;
-            Pipeline pipe;
-            if (!schema::toData<schema::VarS>(pipe.contextData(), message)) {
-                Data error;
-                error.set("code", int64_t(ERR_INVALID));
-                error.set("message", "invalid binary request");
-                reply(error);
-                continue;
-            }
-            executeNodeRequest(std::move(pipe), state->session, reply);
+        if (!bin::tryPopFrame(frame, flag, message) || (flag & bin::FLAG_TYPE_MASK) != bin::FLAG_REQUEST) return;
+        Pipeline pipe;
+        if (!message.isDict() || !schema::toData<schema::VarS>(pipe.contextData(), message)) {
+            Data error;
+            error.set("code", int64_t(ERR_INVALID));
+            error.set("message", "invalid binary request");
+            reply(error);
+            return;
         }
+        executeNodeRequest(std::move(pipe), state->session, reply);
     }
 };
 
 BinTcpServer::BinTcpServer(Data* node) : _p(std::make_unique<Private>())
 {
     _p->node = node;
+    const int limit = node->get("config/max_payload").toInt(0);
+    if (limit > 0) _p->maxPayload = static_cast<std::size_t>(limit);
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
@@ -90,12 +90,31 @@ bool BinTcpServer::start()
         if (!state) return;
         std::weak_ptr<NodeConnection> weak_state = state;
         std::weak_ptr<hv::SocketChannel> weak_ch = ch;
-        state->loop->post([this, weak_state, weak_ch, chunk = std::string(data)] {
-            auto st = weak_state.lock();
-            if (!st || !st->connected.load(std::memory_order_acquire)) return;
-            st->binBuf.insert(st->binBuf.end(), chunk.begin(), chunk.end());
-            _p->processFrames(st, weak_ch);
-        });
+        // Check the header on the I/O thread, even while a foreground command is blocked.
+        auto& buffer = state->binBuf;
+        buffer.insert(buffer.end(), data.begin(), data.end());
+        std::size_t offset = 0;
+        while (buffer.size() - offset >= bin::FRAME_HEADER_SIZE) {
+            const auto length = bin::payloadSize(buffer.data() + offset);
+            if (length > _p->maxPayload) {
+                ch->close(false);
+                return;
+            }
+            const std::size_t size = bin::FRAME_HEADER_SIZE + length;
+            if (buffer.size() - offset < size) break;
+            Bytes frame;
+            if (size == buffer.size()) {
+                frame.swap(buffer);
+            } else {
+                frame.assign(buffer.begin() + offset, buffer.begin() + offset + size);
+                offset += size;
+            }
+            state->loop->post([this, weak_state, weak_ch, frame = std::move(frame)]() mutable {
+                auto st = weak_state.lock();
+                if (st && st->connected.load(std::memory_order_acquire)) _p->processFrame(st, weak_ch, frame);
+            });
+        }
+        if (offset) buffer.erase(buffer.begin(), buffer.begin() + offset);
     };
     _p->server.onClose = [this](const hv::SocketChannelPtr& ch) {
         const int err = ch->error();
