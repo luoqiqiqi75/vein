@@ -18,7 +18,7 @@
  */
 
 import { Asset } from "./asset.js";
-import { decodeBinRecords, encodeBinTree } from "./bin-format.js";
+import { EMPTY_DICT, EMPTY_LIST, encodeBinTree } from "./bin-format.js";
 import { COPY_DEFAULT, Data } from "./data.js";
 import {
   type MdSchemaOptions,
@@ -89,15 +89,19 @@ export interface BinSchemaOptions {
 
 function binEncodeValue(node: Data | Asset, autoIgnore: boolean): unknown {
   const val = node.get();
-  if (val !== null || !(node instanceof Data)) return val;
-  for (const c of node) {
-    if (autoIgnore && c.name().startsWith("_")) continue;
-    return null;
+  if (node instanceof Data) {
+    if (val !== null) return val;
+    for (const c of node) {
+      if (autoIgnore && c.name().startsWith("_")) continue;
+      return null;
+    }
+  } else if (node.count()) {
+    return val;
   }
   const [cc, nc] = node.capacity();
-  if (nc >= 0) return {};
-  if (cc >= 0) return [];
-  return null;
+  if (nc >= 0) return EMPTY_DICT;
+  if (cc >= 0) return EMPTY_LIST;
+  return val;
 }
 
 class BinFormat implements SchemaFormat<Uint8Array, BinSchemaOptions> {
@@ -129,45 +133,9 @@ class BinFormat implements SchemaFormat<Uint8Array, BinSchemaOptions> {
     raw: Uint8Array | ArrayBuffer,
     copyFlags: number = COPY_DEFAULT
   ): boolean {
-    let records;
-    try {
-      records = decodeBinRecords(raw);
-    } catch {
-      return false;
-    }
-    if (records.length === 0) return false;
-
-    const built = new Array<Data>(records.length);
-    for (let idx = records.length - 1; idx >= 0; idx--) {
-      const rec = records[idx];
-      let val = rec.value;
-      const cur = new Data(rec.name);
-      if (
-        rec.childCount === 0 &&
-        val !== null &&
-        typeof val === "object" &&
-        !(val instanceof Uint8Array)
-      ) {
-        if (Array.isArray(val) && val.length === 0) {
-          cur.reserve(0);
-          val = null;
-        } else if (!Array.isArray(val) && Object.keys(val).length === 0) {
-          cur.reserve(0, 0);
-          val = null;
-        }
-      }
-      if (val !== null && val !== undefined) cur.set(val);
-      if (rec.childCount > 0) {
-        const ch = new Array<Data>(rec.childCount);
-        for (let i = 0; i < rec.childCount; i++) {
-          ch[i] = built[rec.childStart + i];
-        }
-        cur.insert(ch);
-      }
-      built[idx] = cur;
-    }
-
-    node.copy(built[0], copyFlags);
+    const asset = this.toAsset(raw);
+    if (!asset) return false;
+    node.fromAsset(asset, copyFlags);
     return true;
   }
 

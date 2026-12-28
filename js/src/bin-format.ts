@@ -18,6 +18,9 @@ export const BIN_ENDIAN_LE = 1;
 export const BIN_RECORD_SIZE = 40;
 export const BIN_FLAG_CHECKSUM = 0x0001;
 export const BIN_INVALID_IDX = 0xffffffff;
+// Structural leaves have no value payload. Explicit [] and {} use MessagePack.
+export const EMPTY_LIST = Symbol("empty list node");
+export const EMPTY_DICT = Symbol("empty dictionary node");
 export const BIN_HASH_THRESHOLD = 12;
 
 export const BIN_NONE = 0;
@@ -915,12 +918,11 @@ export function encodeBinTree<N>(
       valType = BIN_BYTES;
       const off = pushPayloadWithLen(v);
       recDv.setBigUint64(recOff + 32, BigInt(off), true);
-    } else if (Array.isArray(v)) {
-      valType = BIN_LIST;
-      const off = pushPayloadWithLen(mpEncode(v));
-      recDv.setBigUint64(recOff + 32, BigInt(off), true);
+    } else if (v === EMPTY_LIST || v === EMPTY_DICT) {
+      valType = v === EMPTY_LIST ? BIN_LIST : BIN_DICT;
+      recDv.setBigUint64(recOff + 32, BigInt(BIN_INVALID_IDX), true);
     } else if (typeof v === "object") {
-      valType = BIN_DICT;
+      valType = Array.isArray(v) ? BIN_LIST : BIN_DICT;
       const off = pushPayloadWithLen(mpEncode(v));
       recDv.setBigUint64(recOff + 32, BigInt(off), true);
     } else {
@@ -1167,7 +1169,7 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
       case BIN_DICT: {
         const pOff = Number(dv.getBigUint64(recOff + 32, true));
         if (pOff === BIN_INVALID_IDX) {
-          value = valType === BIN_DICT ? {} : [];
+          value = valType === BIN_DICT ? EMPTY_DICT : EMPTY_LIST;
           break;
         }
         if (pOff + 4 > paySize) throw new Error("Corrupt VEBN container payload");

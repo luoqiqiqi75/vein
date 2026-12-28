@@ -455,9 +455,10 @@ export class Data {
 
   #atKey(key: number | string, overlap: number = 0, keySep: string = KEY_SEP): Data {
     if (typeof key === "number") {
+      if (!Number.isInteger(key)) throw new RangeError(`Invalid child index: ${key}`);
       const existing = this.child(key);
       if (existing) return existing;
-      if (key < 0) return null as unknown as Data;
+      if (key < 0) throw new RangeError(`Negative index ${key} out of range`);
       const curCnt = this.#children ? this.#children.length : 0;
       this.append("", key - curCnt);
       return this.#children![key];
@@ -476,11 +477,14 @@ export class Data {
     let name: string;
     let idx: number;
     if (overlap !== 0) {
+      if (!Number.isInteger(overlap) || overlap < 0) {
+        throw new RangeError(`Invalid overlap index: ${overlap}`);
+      }
       name = key;
       idx = overlap;
     } else {
       const parsed = parseKey(key, keySep);
-      if (!parsed) return null as unknown as Data;
+      if (!parsed) throw new RangeError(`Invalid key: ${key}`);
       [name, idx] = parsed;
     }
     if (!name) {
@@ -488,7 +492,7 @@ export class Data {
     }
     const existing = this.child(name, idx);
     if (existing) return existing;
-    if (idx < 0) return null as unknown as Data;
+    if (idx < 0) throw new RangeError(`Negative index ${idx} out of range for key '${name}'`);
     const curCnt = this.count(name);
     this.append(name, idx - curCnt);
     return this.child(name, idx)!;
@@ -533,6 +537,30 @@ export class Data {
     if (overlap !== 0) return this.#atKey(path, overlap, keySep);
     const len = path.length;
     if (len === 0) return this;
+    if (path.indexOf(keySep) !== -1) {
+      let probe: Data | null = this;
+      let pStart = 0;
+      while (pStart < len) {
+        let pEnd = path.indexOf(pathSep, pStart);
+        if (pEnd === -1) pEnd = len;
+        if (pEnd > pStart) {
+          const seg = pStart === 0 && pEnd === len ? path : path.slice(pStart, pEnd);
+          if (seg.indexOf(keySep) !== -1) {
+            const parsed = parseKey(seg, keySep);
+            if (!parsed) throw new RangeError(`Invalid key: ${seg}`);
+            const [nm, idx] = parsed;
+            const existing: Data | null = probe ? (!nm ? probe.child(idx) : probe.child(nm, idx)) : null;
+            if (!existing && idx < 0) {
+              throw new RangeError(`Negative index ${idx} out of range`);
+            }
+            probe = existing;
+          } else {
+            probe = probe ? probe.#findKey(seg, keySep) : null;
+          }
+        }
+        pStart = pEnd + 1;
+      }
+    }
     let cur: Data = this;
     let start = 0;
     while (start < len) {
@@ -823,7 +851,7 @@ export class Data {
   erase(path: string): boolean {
     if (!path) return false;
     const node = this.find(path);
-    if (!node || !node.#parent) return false;
+    if (!node || node === this || !node.#parent) return false;
     return node.#parent.take(node) !== null;
   }
 
@@ -928,23 +956,9 @@ export class Data {
     const doUpdate = (copyFlags & COPY_UPDATE) !== 0;
     const doReplace = (copyFlags & COPY_REPLACE) !== 0;
 
-    let otherVal = other.get();
-    let assetEmpty: "dict" | "list" | null = null;
-    if (
-      !(other instanceof Data) &&
-      other.empty() &&
-      otherVal !== null &&
-      typeof otherVal === "object" &&
-      !(otherVal instanceof Uint8Array)
-    ) {
-      if (Array.isArray(otherVal) && otherVal.length === 0) {
-        assetEmpty = "list";
-        otherVal = null;
-      } else if (!Array.isArray(otherVal) && Object.keys(otherVal).length === 0) {
-        assetEmpty = "dict";
-        otherVal = null;
-      }
-    }
+    const [cc, nc] = other.capacity();
+    // Asset.get() projects structural leaves as containers. Data stores only their capacity.
+    const otherVal = !(other instanceof Data) && cc === 0 ? null : other.get();
 
     if (depth !== 0) {
       if (doRemove && this.#children && this.#children.length > 0) {
@@ -959,16 +973,10 @@ export class Data {
       }
 
       if (doInsert) {
-        if (other instanceof Data) {
-          const [cc, nc] = other.capacity();
-          this.reserve(cc, nc);
-        } else if (other.count() > 0) {
-          this.reserve(other.count());
-        } else if (assetEmpty === "dict") {
-          this.reserve(0, 0);
-        } else if (assetEmpty === "list") {
-          this.reserve(0);
+        if (doRemove && doReplace && !this.#children?.length) {
+          this.#children = this.#nameIndex = null;
         }
+        this.reserve(cc, nc);
       }
 
       const nextDepth = depth < 0 ? -1 : depth - 1;

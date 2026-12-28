@@ -60,11 +60,11 @@ function unescapeXml(s: string): string {
     if (ent === "apos") return "'";
     if (ent.startsWith("#x") || ent.startsWith("#X")) {
       const code = Number.parseInt(ent.slice(2), 16);
-      return Number.isNaN(code) ? full : String.fromCodePoint(code);
+      return Number.isNaN(code) || code < 0 || code > 0x10ffff ? full : String.fromCodePoint(code);
     }
     if (ent.startsWith("#")) {
       const code = Number.parseInt(ent.slice(1), 10);
-      return Number.isNaN(code) ? full : String.fromCodePoint(code);
+      return Number.isNaN(code) || code < 0 || code > 0x10ffff ? full : String.fromCodePoint(code);
     }
     return full;
   });

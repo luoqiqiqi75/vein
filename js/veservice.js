@@ -181,6 +181,8 @@ OTHER DEALINGS IN THE SOFTWARE.
     #nextId = 1;
     /** @type {Promise<this> | undefined} */
     #opening;
+    /** @type {((err: Error) => void) | null} */
+    #abortOpening = null;
     #abort = new AbortController();
     /** @type {Map<string, {handlers: Set<Listener>, once: boolean, depth: number}>} */
     #callbacks = new Map();
@@ -231,25 +233,55 @@ OTHER DEALINGS IN THE SOFTWARE.
         let settled = false;
         const socket = this.#socketFactory(this.url);
         this.#socket = socket;
-        const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
-          ? setTimeout(() => {
-              if (settled) return;
-              settled = true;
-              reject(new Error("Connection timeout"));
-              this.close();
-            }, timeoutMs)
-          : null;
+        /** @type {(() => void) | null} */
+        let onSignalAbort = null;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timer = null;
+        const cleanupConnect = () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (options.signal && onSignalAbort) {
+            options.signal.removeEventListener("abort", onSignalAbort);
+            onSignalAbort = null;
+          }
+          if (this.#abortOpening === failOpening) this.#abortOpening = null;
+        };
         /** @param {Error} err */
-        const failed = (err) => {
-          if (timer !== null) clearTimeout(timer);
+        const failOpening = (err) => {
+          cleanupConnect();
           if (!settled) {
             settled = true;
             reject(err);
           }
+        };
+        /** @param {Error} err */
+        const failed = (err) => {
+          failOpening(err);
           this.#disconnect(err);
         };
+        this.#abortOpening = failOpening;
+        if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+          timer = setTimeout(() => {
+            if (settled) return;
+            failed(new Error("Connection timeout"));
+            socket.close();
+          }, timeoutMs);
+        }
+        if (options.signal) {
+          onSignalAbort = () => {
+            failed(abortError(options.signal));
+            socket.close();
+          };
+          if (options.signal.aborted) {
+            onSignalAbort();
+            return;
+          }
+          options.signal.addEventListener("abort", onSignalAbort, { once: true });
+        }
         socket.onOpen(() => {
-          if (timer !== null) clearTimeout(timer);
+          cleanupConnect();
           if (this.#closed || settled) return;
           settled = true;
           this.#connected = true;
@@ -276,7 +308,15 @@ OTHER DEALINGS IN THE SOFTWARE.
               this.#callbacks.delete(key);
               this.#aliases.delete(path);
             }
-            if (entry) for (const cb of entry.handlers) cb(path, msg.data);
+            if (entry) {
+              for (const cb of [...entry.handlers]) {
+                try {
+                  cb(path, msg.data);
+                } catch (err) {
+                  console.error("veservice listener error", err);
+                }
+              }
+            }
             return;
           }
           const id = msg.id;
@@ -291,7 +331,7 @@ OTHER DEALINGS IN THE SOFTWARE.
         });
       });
       this.#opening = opening;
-      return options.signal ? raceWithSignal(opening, 0, options.signal) : opening;
+      return opening;
     }
 
     /** @param {Error} error */
@@ -299,6 +339,7 @@ OTHER DEALINGS IN THE SOFTWARE.
       if (this.#closed) return;
       this.#closed = true;
       this.#connected = false;
+      this.#abortOpening?.(error);
       this.#abort.abort();
       for (const entry of [...this.#pending.values()]) {
         entry.reject(error);
@@ -374,10 +415,23 @@ OTHER DEALINGS IN THE SOFTWARE.
           settled = true;
           cleanup();
           this.#pending.delete(id);
-          // Wire up the alias before the socket can deliver the first event.
-          if (reply.code === 0 && message.op === "subscribe" && typeof reply.path === "string") {
-            const key = /** @type {Envelope} */ (message.params).path;
-            if (typeof key === "string") this.#aliases.set(reply.path, pathOf(key));
+          // Wire up or clean up aliases before the socket can deliver the next event.
+          if (reply.code === 0 && message.params && typeof message.params === "object") {
+            const rawKey = /** @type {Envelope} */ (message.params).path;
+            if (typeof rawKey === "string") {
+              const reqKey = pathOf(rawKey);
+              if (message.op === "subscribe") {
+                for (const [canonical, requested] of this.#aliases) {
+                  if (requested === reqKey || canonical === reqKey) this.#aliases.delete(canonical);
+                }
+                if (typeof reply.path === "string") this.#aliases.set(reply.path, reqKey);
+              } else if (message.op === "unsubscribe") {
+                const resolved = this.subscriptionKey(reqKey);
+                for (const [canonical, requested] of this.#aliases) {
+                  if (requested === resolved || canonical === reqKey) this.#aliases.delete(canonical);
+                }
+              }
+            }
           }
           resolve(reply);
         };

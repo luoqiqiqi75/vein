@@ -191,7 +191,13 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
     }
     if (route === "data") {
       const root = hub.rootGetter();
-      const node = path ? root.at(path, 0, "/", "#") : root;
+      let node: Data;
+      try {
+        node = path ? root.at(path, 0, "/", "#") : root;
+      } catch (e) {
+        if (e instanceof RangeError) return json(res, {error: "invalid path"}, 400);
+        throw e;
+      }
       node.fromNative(payload, method === "POST" ? COPY_STRICT : COPY_DEFAULT);
       return empty(res);
     }
@@ -206,6 +212,10 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
 
 /** Attach VE HTTP routes and path-scoped WebSocket handling onto an existing Node `http.Server`. */
 export function attachTo(server: Server, options: AttachOptions = {}): AttachedService {
+  return attach(server, options, false);
+}
+
+function attach(server: Server, options: AttachOptions, standalone: boolean): AttachedService {
   const hub = new SyncHub(options.rootGetter, options.registry);
   const config = hub.rootGetter().at("ve/server/node");
   const wsPath = options.wsPath ?? config.get<string>("ws/config/path") ?? "/ws";
@@ -382,13 +392,20 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
   });
 
   const onUpgrade = (req: IncomingMessage, socket: Duplex, head: Buffer) => {
-    let pathname: string;
+    let pathname: string | undefined;
     try {
       pathname = new URL(req.url ?? "/", "http://localhost").pathname;
     } catch {
+      // Leave unmatched upgrades to other handlers on shared servers.
+    }
+    if (pathname !== wsPath) {
+      if (standalone) {
+        const status = pathname === undefined ? "400 Bad Request" : "404 Not Found";
+        socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+      }
       return;
     }
-    if (pathname !== wsPath) return;
     if (!allowRequest(req)) {
       socket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       socket.destroy();
@@ -463,7 +480,7 @@ export async function serve(options: ServerOptions = {}): Promise<RunningServer>
   }
   let attached: AttachedService;
   try {
-    attached = attachTo(server, { ...options, host, http: true });
+    attached = attach(server, { ...options, host, http: true }, true);
   } catch (error) {
     server.close();
     throw error;

@@ -33,6 +33,14 @@ function error(message: string, code = -2): Reply {
   return {code, message};
 }
 
+function intParam(value: unknown, fallback: number, name: string): number | Reply {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    return error(`${name} must be an integer`);
+  }
+  return value;
+}
+
 function meta(node: Data) {
   const v = node.get();
   const type = v == null ? "Null" : typeof v === "boolean" ? "Bool"
@@ -110,9 +118,20 @@ export class SyncHub {
       try {
         for (const item of items) {
           const { op, cmd, params } = item;
-          const reply = op
-            ? this.#op(op, object(params) ? params : {}, peer)
-            : (await this.registry.runLocal(cmd, object(params) || Array.isArray(params) ? params : {})).toJSON() as Reply;
+          let reply: Reply;
+          if (op) {
+            if (params !== undefined && !object(params)) {
+              reply = error("operation params must be an object");
+            } else {
+              reply = this.#op(op, params ?? {}, peer);
+            }
+          } else {
+            if (params !== undefined && !object(params) && !Array.isArray(params)) {
+              reply = error("command params must be an object or array");
+            } else {
+              reply = (await this.registry.runLocal(cmd, params ?? {})).toJSON() as Reply;
+            }
+          }
           if (!batch || reply.code !== 0) return {...id, ...reply};
           results.push(reply.data ?? null);
         }
@@ -133,14 +152,15 @@ export class SyncHub {
 
   #op(op: string, p: Fields, peer?: Peer): Reply {
     const root = this.rootGetter();
-    const path = splitPath(String(p.path ?? "")).join("/");
-    const depth = Number(p.depth ?? -1);
+    if (p.path !== undefined && typeof p.path !== "string") return error("path must be a string");
+    const path = splitPath(p.path ?? "").join("/");
     if (op === "commands") {
       const commands = _listCommandMeta(this.registry, true).map(m => ({name: m.name, help: m.description}));
       return {code: 0, data: {commands}};
     }
     if (op === "describe") {
-      const name = String(p.name ?? "");
+      if (p.name !== undefined && typeof p.name !== "string") return error("name must be a string");
+      const name = p.name ?? "";
       if (!name) return error("name required");
       if (Object.hasOwn(operations, name)) return {code: 0, data: {name, description: operations[name]}};
       if (!this.registry.has(name, true)) return error("not found: " + name, -3);
@@ -149,14 +169,26 @@ export class SyncHub {
     if (op === "set" || op === "push") {
       const key = op === "set" ? "value" : "tree";
       if (!(key in p)) return error(key + " required");
-      const target = path ? root.at(path) : root;
+      let pushFlags = 0;
+      if (op === "push") {
+        const defaultFlags = (p.insert !== false ? COPY_INSERT : 0) | (p.replace !== false ? COPY_REPLACE : 0)
+          | (p.remove ? COPY_REMOVE : 0) | (p.update ? COPY_UPDATE : 0);
+        const parsedFlags = intParam(p.flags, defaultFlags, "flags");
+        if (typeof parsedFlags !== "number") return parsedFlags;
+        pushFlags = parsedFlags;
+      }
+      let target: Data;
+      try {
+        target = path ? root.at(path) : root;
+      } catch (e) {
+        if (e instanceof RangeError) return error(e.message);
+        throw e;
+      }
       if (op === "set") {
         if (object(p.value)) target.fromNative(p.value);
         else target.set(p.value);
       } else {
-        const flags = (p.insert !== false ? COPY_INSERT : 0) | (p.replace !== false ? COPY_REPLACE : 0)
-          | (p.remove ? COPY_REMOVE : 0) | (p.update ? COPY_UPDATE : 0);
-        target.fromNative(p.tree, Number(p.flags ?? flags));
+        target.fromNative(p.tree, pushFlags);
       }
       return {code: 0, data: {path: target.path(root)}};
     }
@@ -174,14 +206,20 @@ export class SyncHub {
       case "get": return {code: 0, data: {value: node.get()}};
       case "meta": return {code: 0, data: meta(node)};
       case "pull": {
-        const format = String(p.format ?? "");
+        const depth = intParam(p.depth, -1, "depth");
+        if (typeof depth !== "number") return depth;
+        const format = typeof p.format === "string" ? p.format : (p.format == null ? "" : String(p.format));
         if (!format) return {code: 0, data: {tree: node.toNative(depth)}};
         if (format.toLowerCase() === "bin") return error("bin is not a text format", -4);
         if (!schema.has(format)) return error("unknown format: " + format);
         return {code: 0, data: {format, text: schema.fromData(format, node, {depth})}};
       }
       case "children": {
-        const children = node.childEntries(Number(p.offset ?? 0), Number(p.limit ?? -1)).map(({key, data}) => ({
+        const offset = intParam(p.offset, 0, "offset");
+        if (typeof offset !== "number") return offset;
+        const limit = intParam(p.limit, -1, "limit");
+        if (typeof limit !== "number") return limit;
+        const children = node.childEntries(offset, limit).map(({key, data}) => ({
           key, ...(p.value ? {value: data.get()} : {}), ...(p.meta ? meta(data) : {}),
         }));
         return {code: 0, data: {children}};
@@ -195,9 +233,11 @@ export class SyncHub {
         return {code: 0};
       case "subscribe": {
         if (!peer || !this.#peers.has(peer)) return error("subscribe not supported", -4);
+        const depth = intParam(p.depth, -1, "depth");
+        if (typeof depth !== "number") return depth;
         const key = node.path(root);
         peer.subscriptions.get(key)?.();
-        const snapshot = () => depth === 0 || node.empty() ? node.get() : node.toNative(depth);
+        const snapshot = () => depth === 0 ? node.get() : node.toNative(depth);
         const notify = () => {
           if (p.once) peer.subscriptions.delete(key);
           peer.send({event: "data.changed", path: key, data: snapshot()});

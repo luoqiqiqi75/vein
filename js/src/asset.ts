@@ -9,7 +9,7 @@
  *   - AssetMountTable is a pure longest-prefix mount lookup matching C++ `ve::asset`.
  */
 
-import { BIN_HASH_THRESHOLD, decodeBinRecords, encodeBinTree } from "./bin-format.js";
+import { BIN_HASH_THRESHOLD, EMPTY_DICT, EMPTY_LIST, decodeBinRecords, encodeBinTree } from "./bin-format.js";
 import { Data, KEY_SEP, PATH_SEP, parseKey, splitPath, toKey, type Unsub } from "./data.js";
 import {
   type SearchOptions,
@@ -31,8 +31,8 @@ export interface AssetExportOptions {
 
 type AssetNameSlot = Asset | Asset[];
 const EMPTY_ASSETS: readonly Asset[] = Object.freeze([]);
-const EMPTY_LIST: readonly unknown[] = Object.freeze([]);
-const EMPTY_DICT: Readonly<Record<string, unknown>> = Object.freeze({});
+const LIST_VALUE = Object.freeze([]);
+const DICT_VALUE = Object.freeze({});
 const ASSET_HASH_THRESHOLD = BIN_HASH_THRESHOLD;
 const NODE_INSPECT = Symbol.for("nodejs.util.inspect.custom");
 
@@ -261,6 +261,12 @@ export class Asset {
     return total <= 1 ? nm : toKey(nm, rank, keySep);
   }
 
+  capacity(): [number, number] {
+    if (this.#value === EMPTY_DICT) return [0, 0];
+    if (this.#value === EMPTY_LIST) return [0, -1];
+    return [this.#children.length || -1, this.#named?.size ?? -1];
+  }
+
   count(name?: string): number {
     const children = this.#children;
     if (name === undefined) return children.length;
@@ -487,11 +493,9 @@ export class Asset {
   get<T = unknown>(path: string | number, defaultValue?: T): T;
   get<T = unknown>(path?: string | number, defaultValue?: T): T {
     const fallback = (defaultValue === undefined ? null : defaultValue) as T;
-    if (path === undefined) {
-      return (this.#value === null || this.#value === undefined ? fallback : this.#value) as T;
-    }
-    const ch = typeof path === "number" ? this.child(path) : this.find(path);
-    return (ch && ch.#value !== null && ch.#value !== undefined ? ch.#value : fallback) as T;
+    const ch = path === undefined ? this : typeof path === "number" ? this.child(path) : this.find(path);
+    const v = ch ? ch.#value : null;
+    return (v === EMPTY_LIST ? LIST_VALUE : v === EMPTY_DICT ? DICT_VALUE : v ?? fallback) as T;
   }
 
   toNative(depth: number = -1, autoIgnore: boolean = true): unknown {
@@ -504,7 +508,7 @@ export class Asset {
     return searchNodeTree<Asset>(
       this,
       (n) => n.#name,
-      (n) => n.#value,
+      (n) => n.get(),
       (n) => n.childEntries().map((e) => ({ key: e.key, child: e.asset })),
       pattern,
       options
@@ -516,7 +520,7 @@ export class Asset {
     return formatTreeDump<Asset>(
       this,
       rootLabel,
-      (n) => n.#value,
+      (n) => n.get(),
       (n) => n.count(),
       (n) => n.childEntries().map((e) => ({ key: e.key, child: e.asset })),
       depth,

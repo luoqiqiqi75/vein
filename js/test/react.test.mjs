@@ -65,3 +65,44 @@ test("useData coalesces multiple synchronous writes into a single microtask re-r
   assert.deepEqual(seen, [0, 5]);
   await act(async () => renderer.unmount());
 });
+
+test("useChildren catches render-to-subscribe drift and useWatch tracks batch inserts", async () => {
+  data.reset();
+  const list = d("items");
+  list.append("first").set(1);
+
+  let injected = false;
+  const snapshots = [];
+  function ListView() {
+    const items = useChildren("items");
+    snapshots.push(items.map(e => e.key));
+    if (!injected) {
+      injected = true;
+      // Simulate a mutation occurring after snapshot read, before effect subscribe runs
+      list.append("second").set(2);
+    }
+    return null;
+  }
+
+  let renderer;
+  await act(async () => { renderer = create(React.createElement(ListView)); });
+  assert.deepEqual(snapshots.at(-1), ["first", "second"]);
+  await act(async () => renderer.unmount());
+
+  // useWatch with depth=2 must watch all children of a batch insert, not just the first
+  const revs = [];
+  function Watcher() {
+    revs.push(useWatch("items", 2));
+    return null;
+  }
+  await act(async () => { renderer = create(React.createElement(Watcher)); });
+  const before = revs.at(-1);
+  const b1 = new (list.constructor)("b1", 10);
+  const b2 = new (list.constructor)("b2", 20);
+  await act(async () => { list.insert([b1, b2]); });
+  const afterInsert = revs.at(-1);
+  assert.ok(afterInsert > before);
+  await act(async () => { b2.set(21); });
+  assert.ok(revs.at(-1) > afterInsert);
+  await act(async () => renderer.unmount());
+});

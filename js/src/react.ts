@@ -30,7 +30,13 @@ function scheduleFlush(): void {
     flushScheduled = false;
     const fns = [...pendingNotifies];
     pendingNotifies.clear();
-    for (const fn of fns) fn();
+    for (const fn of fns) {
+      try {
+        fn();
+      } catch (err) {
+        console.error("ve react flush error", err);
+      }
+    }
   });
 }
 
@@ -134,13 +140,26 @@ export function useChildren(
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!node) return () => {};
-      const { notify, cancel } = createCoalescedNotify(() => {
+      const { notify, cancel } = createCoalescedNotify(onStoreChange);
+      const onMutate = () => {
         versionRef.current += 1;
-        onStoreChange();
-      });
-      const u1 = node.on(DATA_ADDED, notify);
-      const u2 = node.on(DATA_REMOVED, notify);
-      const u3 = node.on(DATA_REORDERED, notify);
+        notify();
+      };
+      const u1 = node.on(DATA_ADDED, onMutate);
+      const u2 = node.on(DATA_REMOVED, onMutate);
+      const u3 = node.on(DATA_REORDERED, onMutate);
+      if (cacheRef.current.node === node) {
+        const live = node.childEntries();
+        const prev = cacheRef.current.list;
+        if (
+          live.length !== prev.length ||
+          live.some((e, i) => e.data !== prev[i].data || e.key !== prev[i].key)
+        ) {
+          versionRef.current += 1;
+          cacheRef.current = { node, version: versionRef.current, list: live };
+          onStoreChange();
+        }
+      }
       return () => {
         cancel();
         u1();
@@ -183,7 +202,7 @@ export function useWatch(target: string | Data | null, depth: number = 0): numbe
         onStoreChange();
       });
       const unsub = node.onActivated((ev) => {
-        if (depth !== 0 && ev.signal === DATA_ADDED && ev.value instanceof Data) {
+        if (depth !== 0 && ev.signal === DATA_ADDED) {
           let dist = 1;
           let p = ev.source;
           while (p && p !== node) {
@@ -191,7 +210,15 @@ export function useWatch(target: string | Data | null, depth: number = 0): numbe
             p = p.parent()!;
           }
           if (depth < 0 || dist <= depth) {
-            ev.value.watchAll(true, depth < 0 ? -1 : depth - dist);
+            const childDepth = depth < 0 ? -1 : depth - dist;
+            const count = ev.overlap > 0 ? ev.overlap + 1 : 1;
+            if (count > 1 && ev.index >= 0) {
+              for (let i = 0; i < count; i++) {
+                ev.source.child(ev.index + i)?.watchAll(true, childDepth);
+              }
+            } else if (ev.value instanceof Data) {
+              ev.value.watchAll(true, childDepth);
+            }
           }
         }
         notify();
@@ -237,11 +264,25 @@ export function useCommands(prefix: string = ""): CommandMeta[] {
   const versionRef = useRef(0);
 
   const subscribe = useCallback((onStoreChange: () => void) => {
-    const { notify, cancel } = createCoalescedNotify(() => {
+    const { notify, cancel } = createCoalescedNotify(onStoreChange);
+    const unsub = cmd.onChange(() => {
       versionRef.current += 1;
-      onStoreChange();
+      notify();
     });
-    const unsub = cmd.onChange(notify);
+    if (cacheRef.current.version >= 0) {
+      const pfx = cacheRef.current.prefix;
+      const all = _listCommandMeta(cmd);
+      const live = pfx ? all.filter((m) => m.name.startsWith(pfx)) : all;
+      const prev = cacheRef.current.list;
+      if (
+        live.length !== prev.length ||
+        live.some((m, i) => m.name !== prev[i].name || m.description !== prev[i].description || m.origin !== prev[i].origin)
+      ) {
+        versionRef.current += 1;
+        cacheRef.current = { prefix: pfx, version: versionRef.current, list: live };
+        onStoreChange();
+      }
+    }
     return () => {
       cancel();
       unsub();

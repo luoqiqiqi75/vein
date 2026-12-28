@@ -356,7 +356,13 @@ export class NodeClient {
       _clearRemoteOrigin(this.#cmd, this.#origin);
       this.#setStatus("connecting");
       if (this.#closed) return;
-      const connecting = this.connect();
+      if (this.#reconnectTimer) {
+        clearTimeout(this.#reconnectTimer);
+        this.#reconnectTimer = null;
+      }
+      this.#reconnectAttempts = 0;
+      this.#runtimeNode().update("reconnect_attempts", 0);
+      const connecting = this.#startConnect(true);
       const gen = this.#generation;
       void connecting.catch(() => this.#scheduleReconnect(gen));
     });
@@ -400,7 +406,7 @@ export class NodeClient {
     return this.#startConnect();
   }
 
-  #startConnect(): Promise<this> {
+  #startConnect(autoReconnect = false): Promise<this> {
     if (this.#closed) return Promise.reject(new Error("Connection closed"));
     const gen = ++this.#generation;
     const run = (async (): Promise<this> => {
@@ -454,7 +460,9 @@ export class NodeClient {
         if (gen === this.#generation) {
           _clearRemoteOrigin(this.#cmd, this.#origin);
           this.#runtimeNode().update("last_error", String(error));
-          if (this.#status === "connecting") this.#setStatus("failed");
+          if (this.#status === "connecting" && !(autoReconnect && this.#reconnectEnabled())) {
+            this.#setStatus("failed");
+          }
         }
         throw error;
       }
