@@ -108,7 +108,11 @@ static bool _log_level(const ve::Var& v, spdlog::level::level_enum& l)
 template<bool Console = true, bool File = true> static spdlog::logger* _logger()
 {
     if (!g.combined) {
+        // A library-only caller may never run entry::deinit(). Do not start a
+        // background thread whose lifetime would extend into DLL teardown.
         ve::Data defaults;
+        defaults.set("log/flush_interval_seconds", 0);
+        defaults.set("log/flush_level", "debug");
         ve::log::configure(&defaults);
     }
     if constexpr (Console && File) return g.combined.get();
@@ -249,6 +253,20 @@ VE_API bool configure(Data* n)
         std::cerr << "[ve/log] " << e.what() << '\n';
         return false;
     }
+}
+
+VE_API void stopWorkers()
+{
+    g.flusher.reset();
+    if (g.pool) {
+        // Keep the configured sinks and levels available to late shutdown logs.
+        // The base logger copy writes synchronously without the retired pool.
+        g.pool.reset();
+        for (auto* logger : {&g.console, &g.file, &g.combined}) {
+            if (*logger) *logger = std::make_shared<spdlog::logger>(**logger);
+        }
+    }
+    if (g.combined) g.combined->flush();
 }
 
 VE_API void flush() { if (auto* logger = _logger()) logger->flush(); }

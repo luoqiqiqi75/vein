@@ -316,6 +316,8 @@ void Object::trigger(SignalT signal, const Var& data /*= {}*/)
             SenderScope scope(sender_obj);
             d.action(data);
         }
+        // A direct slot (including an inline Loop::post) may destroy the sender.
+        if (sender.dead()) return;
         if (d.shot) {
             d.shot.kill();
             has_dead = true;

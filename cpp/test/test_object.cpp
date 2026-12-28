@@ -583,3 +583,15 @@ VE_TEST(object_start_timer_atomic_zero_ms_single_shot_never_races) {
 
     pool.stop();
 }
+
+VE_TEST(object_once_can_destroy_sender_during_dispatch)
+{
+    auto sender = std::make_unique<Object>();
+    Object receiver;
+    bool called = false;
+    sender->once<1>(&receiver, [&](const Var&) { sender.reset(); });
+    sender->connect<1>(&receiver, [&](const Var&) { called = true; });
+    sender->trigger<1>();
+    VE_ASSERT(!sender && !called);
+    VE_ASSERT(Object::sender() == nullptr);
+}

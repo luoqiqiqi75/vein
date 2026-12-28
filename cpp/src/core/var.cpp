@@ -6,6 +6,7 @@
 // See LICENSE file in the project root for full license information.
 // ----------------------------------------------------------------------------
 #include "ve/core/var.h"
+#include "ve/core/convert.h"
 
 #include <iomanip>
 #include <cstdio>
@@ -178,8 +179,8 @@ bool Var::toBool(bool def) const {
     } else if (_type == DOUBLE) {
         return _storage._double != 0.0;
     } else if (_type == STRING) {
-        const auto& s = _storage._str->value;
-        return s == "true" || s == "1" || !s.empty();
+        bool value;
+        return Convert<bool>::fromString(_storage._str->value, value) ? value : def;
     }
     return def;
 }

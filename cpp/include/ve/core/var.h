@@ -115,10 +115,8 @@ public:
         } else if constexpr (is_dict_like_v<T>) {
             _type = DICT;
             _storage._dict = new DictV();
-            for (const auto& kv : v) {
-                using KVAccess = typename T::KVAccessT;
-                (*_storage._dict)[KVAccess::key(kv)] = Var(KVAccess::value(kv));
-            }
+            for (const auto& kv : v)
+                (*_storage._dict)[kv.first] = Var(kv.second);
         } else if constexpr (basic::Meta<T>::is_numeric) {
             if constexpr (std::is_same_v<T, bool>)
                 { _type = BOOL; _storage._bool = v; }

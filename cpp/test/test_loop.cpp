@@ -221,6 +221,8 @@ VE_TEST(loop_global_pool_pointer) {
     Loop* p = loop::pool();
     VE_ASSERT(p != nullptr);
     VE_ASSERT(p->isRunning());
+    loop::stopDefaultPool();
+    VE_ASSERT(!p->isRunning());
 }
 
 VE_TEST(loop_main_quit_preserves_dispatch_until_stop) {

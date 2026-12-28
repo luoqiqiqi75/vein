@@ -744,3 +744,20 @@ VE_TEST(var_is_empty_and_dict_empty) {
     VE_ASSERT(!Var(0).isEmpty());
     VE_ASSERT(!Var(false).isEmpty());
 }
+
+VE_TEST(var_bool_text_and_dictionary_constructors)
+{
+    VE_ASSERT(!Var("false").toBool(true));
+    VE_ASSERT(!Var("0").toBool(true));
+    VE_ASSERT(!Var(" FALSE ").toBool(true));
+    VE_ASSERT(Var("true").toBool());
+    VE_ASSERT(Var("1").toBool());
+    VE_ASSERT(!Var("unknown").toBool());
+    VE_ASSERT(Var("unknown").toBool(true));
+    Dict<int> ordered;
+    ordered["x"] = 3;
+    Hash<int> hashed;
+    hashed["x"] = 4;
+    VE_ASSERT_EQ(Var(ordered).toDict().value("x").toInt(), 3);
+    VE_ASSERT_EQ(Var(hashed).toDict().value("x").toInt(), 4);
+}

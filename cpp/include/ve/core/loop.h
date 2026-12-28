@@ -106,6 +106,8 @@ namespace loop {
 // Configure providers before starting tasks; restore them after tasks stop.
 VE_API Loop* main();
 VE_API Loop* pool();
+// Stops only the built-in workers. The next pool() call starts them on demand.
+VE_API void  stopDefaultPool();
 VE_API void  setMain(Loop* loop);
 VE_API void  setPool(Loop* loop);
 

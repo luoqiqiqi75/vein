@@ -144,8 +144,10 @@ template<int N = 10> inline void blank() { line<N, '\n'>(); }
 VE_API bool configure(Data* config);
 
 // --- flush control ---
-// In async mode flush() queues a request. Reconfiguration and normal process
-// exit drain the queue and flush sinks through the resource owner's destructor.
+// In async mode flush() queues a request. Once producers have stopped,
+// stopWorkers() drains the queue and keeps the same sinks for synchronous
+// shutdown logs. entry::deinit() calls it before unloading the runtime.
+VE_API void stopWorkers();
 VE_API void flush();
 
 // --- query ---

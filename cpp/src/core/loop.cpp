@@ -658,35 +658,10 @@ namespace {
 
 struct CoreLoops
 {
-    MainLoop* default_main = nullptr;
-    PoolLoop* default_pool = nullptr;
-    Loop*     main         = nullptr;
-    Loop*     pool         = nullptr;
-
-    ~CoreLoops()
-    {
-        delete default_pool;
-        delete default_main;
-    }
-
-    Loop* mainLoop()
-    {
-        if (main) return main;
-        if (!default_main) {
-            default_main = new MainLoop;
-        }
-        return default_main;
-    }
-
-    Loop* poolLoop()
-    {
-        if (pool) return pool;
-        if (!default_pool) {
-            default_pool = new PoolLoop("pool");
-            default_pool->start();
-        }
-        return default_pool;
-    }
+    MainLoop default_main;
+    PoolLoop default_pool{"pool"};
+    Loop* main = nullptr;
+    Loop* pool = nullptr;
 };
 
 CoreLoops& coreLoops()
@@ -699,8 +674,24 @@ thread_local Loop* t_currentLoop = nullptr;
 
 } // namespace
 
-Loop* loop::main() { return coreLoops().mainLoop(); }
-Loop* loop::pool() { return coreLoops().poolLoop(); }
+Loop* loop::main()
+{
+    auto& loops = coreLoops();
+    return loops.main ? loops.main : &loops.default_main;
+}
+
+Loop* loop::pool()
+{
+    auto& loops = coreLoops();
+    if (loops.pool) return loops.pool;
+    if (!loops.default_pool.isRunning()) loops.default_pool.start();
+    return &loops.default_pool;
+}
+
+void loop::stopDefaultPool()
+{
+    coreLoops().default_pool.stop();
+}
 
 void loop::setMain(Loop* loop)
 {

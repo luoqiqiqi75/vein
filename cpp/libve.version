@@ -22,6 +22,9 @@ VE_1.0 {
     _ZN2ve*;
     _ZNK2ve*;
 
+    # The public Module::State stream operator is declared in the global namespace.
+    _Zls*N2ve6Module5StateE;
+
     # RTTI / typeinfo / vtable for ve:: types
     _ZTIN2ve*;   # typeinfo
     _ZTSN2ve*;   # typeinfo name

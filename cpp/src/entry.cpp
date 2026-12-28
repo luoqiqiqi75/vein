@@ -640,12 +640,14 @@ void deinit()
     }
     g.modules.clear();
 
+    loop::stopDefaultPool();
     loop::main()->stop();
     if (previous_loop != main_loop) loop::setCurrent(previous_loop);
 
     if (verbose) {
         veLogI << "[ve/entry] deinit complete";
     }
+    log::stopWorkers();
 }
 
 // --- convenience -----------------------------------------------------------
