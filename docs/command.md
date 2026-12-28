@@ -40,7 +40,10 @@ All three languages share the same `Result` code convention:
 - **`Proc`**: `std::function<Result(Data* ctx, Data* in, Data* out)>`.
 - **Automatic callable adaptation**: `command::reg("math.add", [](int a, int b) { return a + b; })` inspects any lambda or function via `basic::FnTraits` (`convert::parse(F, Proc&)`) — `Result(Data*, Data*, Data*)`, `Result(Data*, Data*)`, `Result(Data*)`, and `Result()` pass directly; plain typed callables unpack positional args from `in` (`VarS`) and write non-`void`/`Result` returns onto `out`.
 - **`Command`**: Lightweight handle over a registered factory entry with `contextData()`, `inputData()`, `outputData()`, optional target `Loop*`, synchronous `run()`, and callback-based `call(cb, cb_loop)`.
-- **`Pipeline`**: Copyable handle over a shared execution graph of `Command` / `Proc` steps. Steps share `contextData()` and pass `Data*` nodes without copying; executes via `async()` or `sync(cur_loop)` (pumping the caller's loop if bound to the same thread) and stops cleanly on error or `cancel()`.
+- **`Pipeline`** runs an ordered queue of commands. Copies share the queue, context and result. `add(command)` keeps the command's input and output bindings. `add(factoryEntry, in, out)` defaults to the pipeline's input and output. All steps see the same `contextData()`.
+  - `sync()` executes local steps directly. A step assigned to another loop has 30 seconds to start by default. `sync(caller, queueTimeoutMs)` changes this limit. An expired step is withdrawn. Once started, the step finishes before control returns because it may borrow the caller's data. The caller does not process unrelated events while waiting.
+  - `async()` schedules the queue on the calling loop. A step bound to another loop returns control to the calling loop on completion. With no calling loop, unbound steps execute inline.
+  - Both modes stop at the first non-success result. `cancel()` stops the queue after any in-flight step. `result()` reports the outcome and `errorData()` exposes the failed step's output until the next run. Keep externally supplied nodes alive through completion.
 
 ### Python & JavaScript (`py/ve/command.py`, `js/src/command.ts`)
 

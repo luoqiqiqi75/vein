@@ -1,107 +1,94 @@
-// pipeline.cpp - transient command/proc execution graph
+// pipeline.cpp - ordered command execution
 
 #include "ve/core/pipeline.h"
 
 #include <atomic>
 #include <chrono>
-#include <future>
-
-#include "ve/core/log.h"
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <optional>
 
 namespace ve {
 
 struct Pipeline::Private
 {
-    Data* ctx_d = nullptr;
-    Data* in_d = nullptr;
-    Data* out_d = nullptr;
-
-    Data* pipe_d = nullptr;
-
-    // IDLE -> RUNNING (async) -> STOPPING (error/cancel) -> IDLE (after cleanup)
-    enum State : int { IDLE, RUNNING, STOPPING };
-    std::atomic<int> state = IDLE;
-
-    // per run; fulfilled after the state returns to IDLE
-    std::promise<void> finish;
-    std::shared_future<void> finished;
-
+    Data ctx, input, output, procs;
+    Object events;
     List<Command> commands;
-
+    std::optional<Command> failed;
     Result result;
 
-public:
-    Private() { ctx_d = new Data; }
-    ~Private() { delete ctx_d; }
+    enum State { IDLE, RUNNING, STOPPING };
+    std::atomic<State> state{IDLE};
 
-    void execute(std::shared_ptr<Private> self);
-};
-
-void Pipeline::Private::execute(std::shared_ptr<Private> self)
-{
-    if (state == RUNNING && !commands.empty()) { // continue
-        const Command exec_c = commands.front();
-        commands.pop_front();
-        exec_c.call([self] (Command& c) {
-            Result r = c.result();
-            int s = RUNNING;
-            if (!r.isSuccess() && self->state.compare_exchange_strong(s, STOPPING))
-                self->result = std::move(r); // first stop reason wins
-            self->execute(self);
-        });
-    } else { // stop
-        if (state == STOPPING && result.isSuccess()) result.setCode(CANCELED); // stopped without a failing step
-        pipe_d->trigger<FINISHED>();
-        pipe_d->disconnectAll(); // must reconnect if restart
-        commands.clear();
-        auto done = std::move(finish);
-        state = IDLE;
-        done.set_value();
+    void start()
+    {
+        if (state.exchange(RUNNING) != IDLE) std::terminate();
+        result = Result::ok();
+        failed.reset();
+        events.trigger<STARTED>();
     }
-}
+
+    Command* next()
+    {
+        return state == RUNNING && !commands.empty() ? &commands.front() : nullptr;
+    }
+
+    void complete(Result step)
+    {
+        if (!step.isSuccess()) {
+            State running = RUNNING;
+            if (!state.compare_exchange_strong(running, STOPPING)) return;
+            if (step.isError()) failed = commands.front();
+        }
+        result = std::move(step);
+        commands.pop_front();
+    }
+
+    void finish()
+    {
+        if (state == STOPPING && result.isSuccess()) result = Result(CANCELED);
+        commands.clear();
+        events.trigger<FINISHED>();
+        events.disconnectAll();
+        procs.clear();
+        state = IDLE;
+    }
+};
 
 Pipeline::Pipeline(const Data* ctx) : _p(std::make_shared<Private>())
 {
-    _p->ctx_d->copy(ctx);
-
-    _p->ctx_d->remove("_pipe");
-    _p->pipe_d = _p->ctx_d->at("_pipe");
-
-    _p->in_d = _p->pipe_d->at("i");
-    _p->out_d = _p->pipe_d->at("o");
+    if (ctx) _p->ctx.copy(ctx);
 }
 
 Pipeline::~Pipeline() = default;
 
-Data* Pipeline::contextData() const { return _p->ctx_d; }
-Data* Pipeline::inputData() const { return _p->in_d; }
-Data* Pipeline::outputData() const { return _p->out_d; }
-
-Object* Pipeline::object() const { return _p->pipe_d; }
-
+Data* Pipeline::contextData() const { return &_p->ctx; }
+Data* Pipeline::inputData() const { return &_p->input; }
+Data* Pipeline::outputData() const { return &_p->output; }
+const Data* Pipeline::errorData() const { return _p->failed ? _p->failed->outputData() : nullptr; }
 const Result& Pipeline::result() const { return _p->result; }
+Object* Pipeline::object() const { return &_p->events; }
 
 Command* Pipeline::add(Command command)
 {
-    if (_p->state != Private::IDLE) {
-        veLogW << "<ve::pipeline> commands cannot change while running";
-        return nullptr;
-    }
+    if (_p->state != Private::IDLE) std::terminate();
     command.setContextDatas(contextData(), command.inputData(), command.outputData());
-    _p->commands.push_back(command);
+    _p->commands.push_back(std::move(command));
     return &_p->commands.back();
+}
+
+Command* Pipeline::add(Data* entry, Data* in, Data* out)
+{
+    return add(Command(entry, contextData(), in ? in : inputData(), out ? out : outputData()));
 }
 
 Command* Pipeline::addProc(Proc proc, Loop* loop)
 {
-    if (_p->state != Private::IDLE) {
-        veLogW << "<ve::pipeline> commands cannot change while running";
-        return nullptr;
-    }
-    Data* fac_d = _p->pipe_d->at("proc")->append();
-    fac_d->set(Var::callable(std::move(proc)));
-    if (loop) fac_d->set("loop", Var::ptr(loop));
-    return add(Command(fac_d));
+    auto* entry = _p->procs.append()->set(Var::callable(std::move(proc)));
+    if (loop) entry->set("loop", Var::ptr(loop));
+    return add(entry);
 }
 
 void Pipeline::onStarted(Object* observer, Callback cb, Loop* loop) { on<STARTED>(observer, std::move(cb), loop); }
@@ -109,34 +96,76 @@ void Pipeline::onFinished(Object* observer, Callback cb, Loop* loop) { on<FINISH
 
 void Pipeline::cancel() const
 {
-    int s = Private::RUNNING;
-    _p->state.compare_exchange_strong(s, Private::STOPPING); // result set by the stop branch
+    Private::State running = Private::RUNNING;
+    _p->state.compare_exchange_strong(running, Private::STOPPING);
 }
 
 void Pipeline::async() const
 {
-    int s = Private::IDLE;
-    if (!_p->state.compare_exchange_strong(s, Private::RUNNING)) {
-        veLogE << "<ve::pipeline> already running";
-        return;
-    }
-    _p->finish = std::promise<void>();
-    _p->finished = _p->finish.get_future().share();
-    _p->result = Result::ok();
-    _p->pipe_d->trigger<STARTED>();
-    _p->execute(_p);
+    _p->start();
+    auto* caller = loop::current();
+    if (caller) caller->post([self = *this, caller] { self.resume(caller); });
+    else resume(nullptr);
 }
 
-void Pipeline::sync(Loop* cur_l) const
+void Pipeline::resume(Loop* caller) const
 {
-    if (!cur_l) cur_l = loop::current();   // the loop driving this thread, if any
-    async();
-    const auto finished = _p->finished;
-    if (!cur_l) return finished.wait();
-    // keep pumping so steps bound to this loop can run; sleep only when idle
-    while (finished.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-        if (!cur_l->processEvents()) finished.wait_for(std::chrono::milliseconds(1));
+    while (Command* step = _p->next()) {
+        if (step->loop() && step->loop() != caller) {
+            step->call([self = *this, caller](Command& command) {
+                self._p->complete(command.result());
+                self.resume(caller);
+            }, caller);
+            return;
+        }
+        _p->complete(step->run().result());
     }
+    _p->finish();
+}
+
+// Only a queued step can expire. Once running it borrows the caller's Data until it returns.
+static Result runOnLoop(Command& step, int queueTimeoutMs)
+{
+    struct Dispatch {
+        std::mutex mutex;
+        std::condition_variable done;
+        Command* pending;
+    };
+    auto dispatch = std::make_shared<Dispatch>();
+    dispatch->pending = &step;
+    step.loop()->post([dispatch] {
+        std::lock_guard lock(dispatch->mutex);
+        if (!dispatch->pending) return;
+        dispatch->pending->run();
+        dispatch->pending = nullptr;
+        dispatch->done.notify_one();
+    });
+
+    std::unique_lock lock(dispatch->mutex);
+    if (!dispatch->done.wait_for(lock, std::chrono::milliseconds(queueTimeoutMs),
+                                 [&] { return !dispatch->pending; })) {
+        dispatch->pending = nullptr;
+        return Result::fail("command queue timeout");
+    }
+    return step.result();
+}
+
+void Pipeline::sync(Loop* caller) const
+{
+    sync(caller, 30000);
+}
+
+void Pipeline::sync(Loop* caller, int queueTimeoutMs) const
+{
+    if (!caller) caller = loop::current();
+    _p->start();
+    while (Command* step = _p->next()) {
+        if (step->loop() && step->loop() != caller)
+            _p->complete(runOnLoop(*step, queueTimeoutMs));
+        else
+            _p->complete(step->run().result());
+    }
+    _p->finish();
 }
 
 } // namespace ve

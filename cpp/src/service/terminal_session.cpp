@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <optional>
 #include <map>
+#include <tuple>
 #include <unordered_set>
 
 namespace ve {
@@ -1526,87 +1527,47 @@ std::string TerminalSession::execute(const std::string& line)
         cmd = args[0];
     }
 
-    auto [builtinNode, builtinWordCount] = resolveFactoryCommand(factory::at("service/repl"), args);
-    auto [cmdNode, cmdWordCount] = resolveFactoryCommand(command::factory(), args);
-    Data* resolvedNode = builtinNode ? builtinNode : cmdNode;
-    size_t resolvedWordCount = builtinNode ? builtinWordCount : cmdWordCount;
-    std::string resolvedName;
-    for (size_t i = 0; i < resolvedWordCount; ++i) {
-        if (i > 0) resolvedName += ".";
-        resolvedName += args[i];
-    }
+    auto [entry, wordCount] = resolveFactoryCommand(factory::at("service/repl"), args);
+    const bool isCommand = !entry;
+    if (isCommand) std::tie(entry, wordCount) = resolveFactoryCommand(command::factory(), args);
+    if (!entry) return "unknown: " + cmd + "  (type 'help')\n";
 
-    bool isCmdCmd = !builtinNode && cmdNode;
-
-    std::string jsonBody;
-    const size_t originalCommandWordCount = resolvedWordCount + (asyncMode ? 1 : 0);
-    const bool fullJsonMode = isCmdCmd
-        && extractJsonBody(line, originalCommandWordCount, jsonBody);
-
-    auto fillCommand = [&](Data* in, Data* ctx) -> Result {
-        if (isCmdCmd) {
-            std::string bindError;
-            bool bound = false;
-            if (fullJsonMode) {
-                bound = command::bindJson(jsonBody, in, &bindError);
-            } else {
-                Strings tokens(args.begin() + resolvedWordCount, args.end());
-                bound = command::bind(command::factory(), resolvedName, tokens, in, &bindError);
-            }
-            if (!bound) {
-                return Result::fail(bindError.empty() ? "invalid command arguments" : bindError);
-            }
-        }
-        prepareContext(ctx, args);
-        ctx->set("_session", Var::ptr(static_cast<Session*>(this)));
-        return Result::ok();
+    std::string name = args.front();
+    for (size_t i = 1; i < wordCount; ++i) name += "." + args[i];
+    const bool color = useColor();
+    auto render = [isCommand, color](Data* out, const Result& result) {
+        return isCommand ? renderCmdResult(out, result, color) : renderCommandOutput(out, result);
     };
 
-    bool color = useColor();
-    auto render = [&](Data* out, const Result& r) {
-        return isCmdCmd ? renderCmdResult(out, r, color) : renderCommandOutput(out, r);
-    };
-
-    if (resolvedNode) {
-        if (asyncMode) {
-            Pipeline pipe;
-            Result bindResult = fillCommand(pipe.inputData(), pipe.contextData());
-            if (bindResult.isError()) {
-                return render(nullptr, bindResult);
-            }
-            Command* command = pipe.add(Command(resolvedNode));
-            command->setContextDatas(pipe.contextData(), pipe.inputData(), pipe.outputData());
-            if (!command->loop()) command->setLoop(loop::current());
-
-            auto asyncOut = _p->asyncOutput;
-            auto token = beginAsync();
-            pipe.onFinished(nullptr, [token, asyncOut, resolvedName, isCmdCmd, color](Pipeline& pipe) {
-                std::string text = isCmdCmd
-                    ? renderCmdResult(pipe.outputData(), pipe.result(), color)
-                    : renderCommandOutput(pipe.outputData(), pipe.result());
-                if (asyncOut && !text.empty()) {
-                    if (text.back() != '\n') text.push_back('\n');
-                    const char* y = color ? "\x1b[33m" : "";
-                    const char* r = color ? "\x1b[0m"  : "";
-                    asyncOut(std::string(y) + "[" + resolvedName + "]" + r + " " + text);
-                }
-            });
-            pipe.async();
-            return "accepted\n";
-        }
-
-        Command command(resolvedNode);
-        Result bindResult = fillCommand(command.inputData(), command.contextData());
-        if (bindResult.isError()) {
-            return render(nullptr, bindResult);
-        }
-
-        runForeground(command);
-        updateCurrentFromOut(this->current, command.outputData());
-        return render(command.outputData(), command.result());
+    Pipeline pipe;
+    if (isCommand) {
+        std::string json, error;
+        auto* in = pipe.inputData();
+        bool bound = extractJsonBody(line, wordCount + (asyncMode ? 1 : 0), json)
+            ? command::bindJson(json, in, &error)
+            : command::bind(command::factory(), name, Strings(args.begin() + wordCount, args.end()), in, &error);
+        if (!bound) return render(nullptr, Result::fail(error.empty() ? "invalid command arguments" : error));
     }
 
-    return "unknown: " + cmd + "  (type 'help')\n";
+    prepareContext(pipe.contextData(), args);
+    pipe.contextData()->set("_session", Var::ptr(static_cast<Session*>(this)));
+    pipe.add(entry);
+    if (!asyncMode) {
+        pipe.sync();
+        updateCurrentFromOut(current, pipe.outputData());
+        return render(pipe.outputData(), pipe.result());
+    }
+
+    pipe.onFinished(nullptr, [token = beginAsync(), send = _p->asyncOutput, name, render, color](Pipeline& done) {
+        auto text = render(done.outputData(), done.result());
+        if (!send || text.empty()) return;
+        if (text.back() != '\n') text.push_back('\n');
+        const char* yellow = color ? "\x1b[33m" : "";
+        const char* reset = color ? "\x1b[0m" : "";
+        send(std::string(yellow) + "[" + name + "]" + reset + " " + text);
+    });
+    pipe.async();
+    return "accepted\n";
 }
 
 std::string TerminalSession::prompt() const

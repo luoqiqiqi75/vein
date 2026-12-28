@@ -1,8 +1,4 @@
-// node_commands.cpp — envelope v2: op|cmd/params → code/message/data
-//
-// Command implementations registered in factory::at("service/op").
-// resolveCmd() reads "op" (std factory) or "cmd" (command factory) from ctx.
-// formatReply() mutates a Pipeline's contextData into reply format.
+// node_commands.cpp — Node protocol operations and request dispatch
 
 #include "node_commands.h"
 
@@ -10,9 +6,6 @@
 #include "ve/core/command.h"
 #include "ve/core/schema.h"
 #include "ve/core/pipeline.h"
-#include "ve/core/res.h"
-
-#include <future>
 
 namespace ve {
 namespace service {
@@ -326,153 +319,99 @@ VE_API void registerNodeCommands(Factory& op_f)
     command::reg(op_f, "describe",    op::describe);
 }
 
-void runForeground(Command& command)
+static Result addCommand(Pipeline& pipe, Data* item, Data* out)
 {
-    if (!command.loop() || command.loop() == loop::current()) {
-        command.run();
-        return;
-    }
-    std::promise<void> completed;
-    auto finished = completed.get_future();
-    command.call([&completed](Command&) { completed.set_value(); });
-    finished.get();
+    const auto op = item->get("op").toString();
+    const auto key = op.empty() ? item->get("cmd").toString() : op;
+    if (key.empty()) return Result::fail(ERR_INVALID, "op or cmd required");
+
+    const Factory& registry = op.empty() ? command::factory() : factory::at("service/op");
+    auto command = command::create(registry, key, pipe.contextData(), item->at("params"), out);
+    if (!command.valid()) return Result::fail(ERR_NOT_FOUND, "unknown: " + key);
+    pipe.add(std::move(command));
+    return Result::ok();
 }
 
-CmdRef resolveCmd(Data* ctx)
+static Result prepareRequest(Pipeline& pipe)
 {
-    std::string op = ctx->get("op").toString();
-    if (!op.empty()) {
-        Factory& f = factory::at("service/op");
-        return {f.has(op) ? &f : nullptr, op};
+    auto* ctx = pipe.contextData();
+    auto* out = pipe.outputData()->at("data");
+    auto* batch = ctx->find("batch");
+    if (!batch) return addCommand(pipe, ctx, out);
+
+    const auto value = batch->get();
+    if (value.isList()) schema::VarS::toData(batch, value, Data::COPY_STRICT);
+    else if (!value.isNull() || schema::VarS::containerType(batch) != Var::LIST)
+        return Result::fail(ERR_INVALID, "batch must be a list");
+
+    out->reserve(batch->count());
+    for (auto* item : *batch) {
+        auto result = addCommand(pipe, item, out->append());
+        if (!result) return result;
     }
-    std::string cmd = ctx->get("cmd").toString();
-    if (!cmd.empty()) {
-        Factory& f = command::factory();
-        return {f.has(cmd) ? &f : nullptr, cmd};
-    }
-    return {nullptr, {}};
+    return Result::ok();
 }
 
-// Stop at the failing step. Only that step's output belongs to the error.
-static Result stepResult(const Command& step)
+static void sendResult(Pipeline& pipe, const NodeReply& reply)
 {
-    auto result = step.result();
-    if (result.isError() && step.contextData()->find("batch")) {
-        auto* out = step.contextData()->find("data");
-        if (out) {
-            std::unique_ptr<Data> detail(out->take(step.outputData()));
-            out->clear();
-            if (detail) out->copy(detail.get(), Data::COPY_STRICT);
-        }
-    }
-    return result;
-}
-
-static void formatReply(Data* ctx, const Result& result)
-{
+    if (!reply) return;
+    auto* ctx = pipe.contextData();
+    const Result& result = pipe.result();
     ctx->erase("op");
     ctx->erase("cmd");
     ctx->erase("batch");
     ctx->erase("params");
     ctx->erase("async");
     ctx->erase("reply");
-    ctx->set("code", static_cast<std::int64_t>(result.code()));
-    if (result.isError()) {
-        // The dispatcher preallocates data even when the failed command writes nothing.
-        if (Data* d = ctx->find("data"); d && schema::VarS::containerType(d) == Var::NONE && d->get().isNull())
-            ctx->erase("data");
-    }
+    ctx->set("code", result.code());
     if (!result.message().empty()) ctx->set("message", result.message());
+
+    if (result.isError()) {
+        const auto* detail = pipe.errorData();
+        if (detail && (!detail->get().isNull() || schema::VarS::containerType(detail) != Var::NONE))
+            ctx->at("data")->copy(detail);
+    } else {
+        ctx->insert(pipe.outputData()->take("data"));
+    }
+    reply(*ctx);
 }
 
 Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session, NodeReply reply,
                           bool push_async_result)
 {
-    Data* ctx = pipe.contextData();
+    auto* ctx = pipe.contextData();
     ctx->set("_session", Var::ptr(session.get()));
-    const bool background = ctx->get("async").toBool(false);
-    std::vector<Command> commands;
-    auto reject = [&](Result error) {
-        if (reply) {
-            Data response;
-            if (auto id = ctx->find("id")) response.at("id")->copy(id);
-            response.set("code", error.code());
-            response.set("message", error.message());
-            reply(response);
-        }
-        return error;
-    };
-    auto add = [&](Data* item, Data* out) {
-        auto ref = resolveCmd(item);
-        if (!ref.factory) {
-            return ref.key.empty() ? Result::fail(ERR_INVALID, "op or cmd required")
-                                   : Result::fail(ERR_NOT_FOUND, "unknown: " + ref.key);
-        }
-        auto command = command::create(*ref.factory, ref.key, ctx, item->at("params"), out);
-        if (!background) {
-            commands.push_back(std::move(command));
-        } else if (item == ctx) {
-            if (!command.loop()) command.setLoop(loop::current());
-            pipe.add(std::move(command));
-        } else {
-            auto* target = command.loop() ? command.loop() : loop::current();
-            pipe.addProc([step = std::move(command)](Data*, Data*, Data*) mutable {
-                return stepResult(step.run());
-            }, target);
-        }
-        return Result::ok();
-    };
     ctx->erase("data");
-    if (Data* batch = ctx->find("batch")) {
-        const auto value = batch->get();
-        if (value.isList()) schema::VarS::toData(batch, value, Data::COPY_STRICT);
-        else if (!value.isNull() || schema::VarS::containerType(batch) != Var::LIST)
-            return reject(Result::fail(ERR_INVALID, "batch must be a list"));
-        const auto items = batch->children();
-        Data* out = ctx->at("data");
-        out->reserve(items.sizeAsInt());
-        for (auto* item : items) {
-            auto result = add(item, out->append());
-            if (!result) return reject(result);
-        }
-    } else {
-        auto result = add(ctx, ctx->at("data"));
-        if (!result) return reject(result);
-    }
-
-    if (!background) {
-        Result result = Result::ok();
-        // Advance on the connection thread so an unbound batch step cannot
-        // inherit the registered loop of the preceding step.
-        for (auto& command : commands) {
-            runForeground(command);
-            result = stepResult(command);
-            if (!result.isSuccess()) break;
-        }
+    const auto prepared = prepareRequest(pipe);
+    if (!prepared) {
         if (reply) {
-            formatReply(ctx, result);
-            reply(*ctx);
+            Data error;
+            if (auto* id = ctx->find("id")) error.at("id")->copy(id);
+            error.set("code", prepared.code());
+            error.set("message", prepared.message());
+            reply(error);
         }
-        return result;
+        return prepared;
     }
 
-    // HTTP has a single acknowledgement response. Its response callback must
-    // not be retained by the background command after the handler returns.
-    NodeReply result_reply = (push_async_result && reply) ? reply : NodeReply{};
+    if (!ctx->get("async").toBool(false)) {
+        pipe.sync();
+        sendResult(pipe, reply);
+        return pipe.result();
+    }
+
     auto token = session->beginAsync();
-    pipe.onFinished(nullptr, [session, token, result_reply](Pipeline& pipe) {
-        if (result_reply) {
-            formatReply(pipe.contextData(), pipe.result());
-            result_reply(*pipe.contextData());
-        }
-    });
     if (reply) {
         Data accepted;
-        if (auto id = ctx->find("id")) accepted.at("id")->copy(id);
+        if (auto* id = ctx->find("id")) accepted.at("id")->copy(id);
         accepted.set("code", 0);
         accepted.set("accepted", true);
         reply(accepted);
     }
+    if (!push_async_result) reply = {};
+    pipe.onFinished(nullptr, [session, token, reply = std::move(reply)](Pipeline& done) {
+        sendResult(done, reply);
+    });
     pipe.async();
     return Result::accept();
 }

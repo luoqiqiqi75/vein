@@ -5,7 +5,6 @@
 
 namespace ve {
 
-class Command;
 class Data;
 class Factory;
 class Pipeline;
@@ -77,12 +76,6 @@ private:
 };
 
 VE_API void registerNodeCommands(Factory& f);
-
-// Foreground terminal and node requests wait only when crossing loops.
-void runForeground(Command& command);
-
-struct CmdRef { Factory* factory = nullptr; std::string key; };
-VE_API CmdRef resolveCmd(Data* ctx);
 
 using NodeReply = std::function<void(const Data&)>;
 // Executes an already parsed envelope. Foreground requests stay serial on the

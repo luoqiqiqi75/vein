@@ -15,10 +15,7 @@
 
 namespace ve {
 
-// Pipeline is a copyable handle over a shared execution graph.
-// It does NOT inherit Object (so it stays freely copyable/movable); completion
-// is reported purely through the Callback. The shared Private keeps the graph
-// alive across asynchronous (loop-bound) steps with no manual ownership.
+// Copies share the same command queue, context and result.
 class VE_API Pipeline
 {
 public:
@@ -42,9 +39,11 @@ public:
     Data* contextData() const;
     Data* inputData() const;
     Data* outputData() const;
+    const Data* errorData() const;  // output of the failed step, valid until the next run
 
-    // command link
+    // A prebuilt Command keeps its input/output bindings. A factory entry defaults to the pipeline's.
     Command* add(Command command);
+    Command* add(Data* entry, Data* in = nullptr, Data* out = nullptr);
     Command* addProc(Proc proc, Loop* loop = nullptr);
 
     // state control
@@ -52,11 +51,10 @@ public:
 
     template<StateSignal SS> void on(Object* observer, Callback cb, Loop* loop = nullptr)
     {
-        auto action = [self = *this, cb = std::move(cb)] {
-            Pipeline p = std::move(self);
-            cb(p);
-        };
-        object()->connect<SS>(observer, action, loop);
+        object()->connect<SS>(observer, [self = *this, cb = std::move(cb)] {
+            Pipeline pipe = self;
+            cb(pipe);
+        }, loop);
     }
 
     void onStarted(Object* observer, Callback cb, Loop* loop = nullptr);
@@ -64,7 +62,9 @@ public:
 
     // exec
     void async() const;
-    void sync(Loop* cur_l = nullptr) const;
+    void sync(Loop* caller = nullptr) const;
+    // The deadline applies to queueing on another loop. A running step completes before return.
+    void sync(Loop* caller, int queueTimeoutMs) const;
 
     const Result& result() const;
 
@@ -72,6 +72,7 @@ protected:
     Object* object() const;
 
 private:
+    void resume(Loop* caller) const;
     VE_DECLARE_SHARED_PRIVATE
 };
 
