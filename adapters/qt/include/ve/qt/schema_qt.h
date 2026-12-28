@@ -15,7 +15,19 @@ namespace ve::schema {
 
 struct QJsonS
 {
-    struct ExportOptions { bool auto_ignore = true; };
+    using ExportOptions = VarS::ExportOptions;
+
+    template<typename Node>
+    static QJsonValue fromNode(const Node* node, const ExportOptions& options = {})
+    {
+        return qt::varToQJsonValue(VarS::fromNode(node, options));
+    }
+
+    static QJsonValue fromAsset(const Asset* a, const ExportOptions& options = {}) { return fromNode(a, options); }
+    static Asset::Pack toAsset(const QJsonValue& data, bool with_checksum = false, bool auto_ignore = false)
+    {
+        return VarS::toAsset(qt::qJsonValueToVar(data), with_checksum, auto_ignore);
+    }
 
     VE_API static QJsonValue fromData(const Data* d);
     VE_API static QJsonValue fromData(const Data* d, const ExportOptions& options);
@@ -25,7 +37,19 @@ struct QJsonS
 
 struct QVariantS
 {
-    struct ExportOptions { bool auto_ignore = true; };
+    using ExportOptions = VarS::ExportOptions;
+
+    template<typename Node>
+    static QVariant fromNode(const Node* node, const ExportOptions& options = {})
+    {
+        return qt::varToQVariant(VarS::fromNode(node, options));
+    }
+
+    static QVariant fromAsset(const Asset* a, const ExportOptions& options = {}) { return fromNode(a, options); }
+    static Asset::Pack toAsset(const QVariant& data, bool with_checksum = false, bool auto_ignore = false)
+    {
+        return VarS::toAsset(qt::qVariantToVar(data), with_checksum, auto_ignore);
+    }
 
     VE_API static QVariant fromData(const Data* d);
     VE_API static QVariant fromData(const Data* d, const ExportOptions& options);

@@ -22,30 +22,21 @@ target_link_libraries(veqtbrowser PRIVATE Qt${QT_VERSION_MAJOR}::Quick Qt${QT_VE
 
 target_include_directories(veqtbrowser PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
-set_property(TARGET veqtbrowser APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/browser.json")
+file(GENERATE OUTPUT "$<TARGET_FILE_DIR:veqtbrowser>/browser.json"
+    INPUT "${CMAKE_CURRENT_SOURCE_DIR}/browser.json.in")
+
 if(VE_QT_BROWSER_DEPLOY_WEBAPP)
     set_property(TARGET veqtbrowser APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/res/webapp/index.html"
         "${PROJECT_SOURCE_DIR}/js/veservice.js")
     add_custom_command(
         TARGET veqtbrowser POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_SOURCE_DIR}/browser.json
-            $<TARGET_FILE_DIR:veqtbrowser>/browser.json
         COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${CMAKE_CURRENT_SOURCE_DIR}/res/webapp
             $<TARGET_FILE_DIR:veqtbrowser>/webapp
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             ${PROJECT_SOURCE_DIR}/js/veservice.js
             $<TARGET_FILE_DIR:veqtbrowser>/webapp/veservice.js
-        COMMENT "Copy browser.json, webapp/ and veservice.js next to veqtbrowser"
-    )
-else()
-    add_custom_command(
-        TARGET veqtbrowser POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            ${CMAKE_CURRENT_SOURCE_DIR}/browser.json
-            $<TARGET_FILE_DIR:veqtbrowser>/browser.json
-        COMMENT "Copy browser.json (VE_QT_BROWSER_DEPLOY_WEBAPP=OFF: not syncing webapp/)"
+        COMMENT "Copy webapp/ and veservice.js next to veqtbrowser"
     )
 endif()

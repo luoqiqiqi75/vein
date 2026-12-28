@@ -14,8 +14,7 @@ QJsonValue QJsonS::fromData(const Data* d)
 
 QJsonValue QJsonS::fromData(const Data* d, const ExportOptions& options)
 {
-    const Var v = VarS::fromData(d, {options.auto_ignore});
-    return qt::varToQJsonValue(v);
+    return fromNode(d, options);
 }
 
 bool QJsonS::toData(Data* d, const QJsonValue& data)
@@ -43,8 +42,7 @@ QVariant QVariantS::fromData(const Data* d)
 
 QVariant QVariantS::fromData(const Data* d, const ExportOptions& options)
 {
-    const Var v = VarS::fromData(d, {options.auto_ignore});
-    return qt::varToQVariant(v);
+    return fromNode(d, options);
 }
 
 bool QVariantS::toData(Data* d, const QVariant& data)

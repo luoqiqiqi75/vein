@@ -16,9 +16,10 @@ BrowserModule::BrowserModule()
 
 void BrowserModule::ready()
 {
-    const int http = ve::d("ve/server/static/runtime/port")->getInt();
-    const int ws = ve::d("ve/server/node/ws/runtime/port")->getInt();
-    if (!http || !ws) {
+    const auto* root = ve::data::root();
+    const int http = root->get("ve/server/static/runtime/port").toInt();
+    const int ws = root->get("ve/server/node/ws/runtime/port").toInt();
+    if (http <= 0 || http > 65535 || ws <= 0 || ws > 65535) {
         veLogE << "[browser] Static HTTP and WebSocket listeners are required";
         return;
     }

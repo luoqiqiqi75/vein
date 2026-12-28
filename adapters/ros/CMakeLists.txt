@@ -143,6 +143,12 @@ if(_VE_ROS_HAS_FASTDDS)
     target_compile_definitions(${VE_ROS_LIBRARY} PRIVATE VE_ROS_HAS_FASTDDS=1)
 endif()
 
+if(VE_BUILD_TEST)
+    add_executable(veros_schema_test test/test_yaml_schema.cpp)
+    target_link_libraries(veros_schema_test PRIVATE Vein::veros)
+    add_test(NAME veros_schema_test COMMAND veros_schema_test)
+endif()
+
 message(STATUS "  + public headers: include/ve/ros/*.h")
 message(STATUS "  + source tree: src/base, src/backend/*, src/module")
 message(STATUS "")

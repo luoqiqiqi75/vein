@@ -70,17 +70,14 @@ Var yamlToVar(const YAML::Node& yn)
 
 YAML::Node dataToYaml(Data* n)
 {
-    const std::string encoded = schema::fromData<schema::YamlS>(n);
-    return YAML::Load(encoded);
+    return varToYaml(schema::VarS::fromNode(n));
 }
 
 void yamlToData(const YAML::Node& yn, Data* n)
 {
     if (!n)
         return;
-    YAML::Emitter emitter;
-    emitter << yn;
-    schema::toData<schema::YamlS>(n, std::string(emitter.c_str()));
+    schema::VarS::toData(n, yamlToVar(yn));
 }
 
 std::string encode(const Var& v)
@@ -108,23 +105,23 @@ Var decode(const std::string& yaml_str)
 
 namespace ve::schema {
 
+Asset::Pack YamlS::toAsset(const std::string& data, bool with_checksum, bool auto_ignore)
+{
+    try {
+        return VarS::toAsset(ve::ros::yaml::yamlToVar(YAML::Load(data)), with_checksum, auto_ignore);
+    } catch (const YAML::Exception&) {
+        return {};
+    }
+}
+
 std::string YamlS::fromData(const Data* d, int indent)
 {
-    ExportOptions o;
-    o.indent = indent;
-    return fromData(d, o);
+    return fromNode(d, indent);
 }
 
 std::string YamlS::fromData(const Data* d, const ExportOptions& options)
 {
-    YAML::Emitter emitter;
-    emitter.SetIndent(options.indent > 0 ? options.indent : 2);
-    if (options.flow) {
-        emitter.SetMapFormat(YAML::Flow);
-        emitter.SetSeqFormat(YAML::Flow);
-    }
-    emitter << ve::ros::yaml::varToYaml(schema::fromData<schema::VarS>(d));
-    return emitter.c_str();
+    return fromNode(d, options);
 }
 
 bool YamlS::toData(Data* d, const std::string& data)
@@ -132,9 +129,7 @@ bool YamlS::toData(Data* d, const std::string& data)
     return toData(d, data, Data::COPY_DEFAULT);
 }
 
-bool YamlS::toData(Data* d,
-                                     const std::string& data,
-                                     int copy_flags)
+bool YamlS::toData(Data* d, const std::string& data, int copy_flags)
 {
     if (!d)
         return false;
@@ -147,6 +142,18 @@ bool YamlS::toData(Data* d,
     }
 }
 
+std::string YamlS::emitYaml(const Var& value, const ExportOptions& options)
+{
+    YAML::Emitter emitter;
+    emitter.SetIndent(options.indent > 0 ? options.indent : 2);
+    if (options.flow) {
+        emitter.SetMapFormat(YAML::Flow);
+        emitter.SetSeqFormat(YAML::Flow);
+    }
+    emitter << ve::ros::yaml::varToYaml(value);
+    return emitter.c_str();
+}
+
 namespace {
 
 const bool yaml_schema_registered = []() {
@@ -156,7 +163,9 @@ const bool yaml_schema_registered = []() {
         },
         [](Data* d, const std::string& data) -> bool {
             return toData<YamlS>(d, data);
-        }
+        },
+        [](const Asset* a, const Data*) { return fromAsset<YamlS>(a); },
+        [](const std::string& data) { return toAsset<YamlS>(data); }
     });
     return true;
 }();

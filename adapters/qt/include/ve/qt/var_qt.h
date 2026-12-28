@@ -31,7 +31,8 @@ inline QString varToQString(const Var& v) { return varToQVariant(v).toString(); 
 
 } // namespace ve::qt
 
-namespace ve::convert {
+// ADL must see these overloads even when convert.h was included before Qt.
+QT_BEGIN_NAMESPACE
 
 // QString <-> std::string
 inline bool parse(const QString& from, std::string& out)
@@ -47,29 +48,33 @@ inline bool parse(const std::string& from, QString& out)
 }
 
 // Var <-> QString
-inline bool parse(const Var& from, QString& out)
+inline bool parse(const ve::Var& from, QString& out)
 {
     out = ve::qt::utf8ToQString(from.toString());
     return true;
 }
 
-inline bool parse(const QString& from, Var& out)
+inline bool parse(const QString& from, ve::Var& out)
 {
-    out = Var(ve::qt::qStringToUtf8(from));
+    out = ve::Var(ve::qt::qStringToUtf8(from));
     return true;
 }
 
 // Var <-> QVariant
-inline bool parse(const Var& from, QVariant& out)
+inline bool parse(const ve::Var& from, QVariant& out)
 {
     out = ve::qt::varToQVariant(from);
     return true;
 }
 
-inline bool parse(const QVariant& from, Var& out)
+inline bool parse(const QVariant& from, ve::Var& out)
 {
     out = ve::qt::qVariantToVar(from);
     return true;
 }
 
+QT_END_NAMESPACE
+
+namespace ve::convert {
+using QT_PREPEND_NAMESPACE(parse);
 } // namespace ve::convert

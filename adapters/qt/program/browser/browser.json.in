@@ -4,8 +4,8 @@
   "version": 2,
 
   "plugins": [
-    { "path": "libveqt.dll" },
-    { "path": "veqtbrowser.dll" }
+    { "path": "$<TARGET_FILE_NAME:Vein::veqt>" },
+    { "path": "$<TARGET_FILE_NAME:veqtbrowser>" }
   ],
 
   "modules": {

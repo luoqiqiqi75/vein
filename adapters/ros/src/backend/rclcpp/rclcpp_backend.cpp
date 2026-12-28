@@ -662,18 +662,15 @@ public:
 #ifndef VE_ROS_HAS_GENERIC_PUBSUB
         return Result::fail("GenericSubscription not available on Foxy, requires Galactic+");
 #else
+        if (request.topic.empty()) return Result::fail("topic is required");
         std::shared_ptr<rclcpp::Node> node;
+        std::string topic_type = request.type;
         {
             std::lock_guard<std::mutex> lock(mu_);
             if (!node_) return Result::fail("rclcpp backend is not started");
             node = node_;
+            if (topic_type.empty()) topic_type = inferTopicTypeLocked(request.topic);
         }
-
-        if (request.topic.empty()) return Result::fail("topic is required");
-
-        const std::string topic_type = request.type.empty()
-            ? inferTopicTypeLocked(request.topic)
-            : request.type;
         if (topic_type.empty()) return Result::fail("topic type is required");
 
         const std::string payload_format = normalizedPayloadFormat(request.payload_format);
