@@ -59,7 +59,7 @@ The service layer exposes both Node operations and registered commands uniformly
 | WebSocket | `NodeWsServer` (`node_service.h`) | Envelope v2.2 request/reply + `data.changed` push subscriptions |
 | TCP / UDP | `NodeTcpServer`, `NodeUdpServer` (`node_service.h`) | Framed JSON envelopes |
 | Binary TCP | `BinTcpServer`, `BinTcpClient` (`bin_service.h`) | `[flag:1][len:4 LE][bin::writeVar]` IPC frames |
-| Terminal REPL | `TerminalReplServer`, `TerminalStdioClient`, `TerminalTcpClient` (`terminal_service.h`) | Interactive shell (`ls`, `cd`, `get`, `set`, `run`, ...) over stdio or TCP |
+| Terminal REPL | `TerminalReplServer`, `TerminalStdioClient`, `TerminalTcpClient` (`terminal_service.h`) | Interactive shell (`ls`, `cd`, `get`, `set`, `cmd`, ...) over stdio or TCP |
 
 Remote clients choose between two layers:
 - **`veservice`** (lightweight protocol client in JS/Python): stateless request/reply, throws native language errors on `code < 0`. Use `send` to inspect the complete envelope.

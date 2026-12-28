@@ -67,7 +67,7 @@ try {
   if (!result.isSuccess()) throw new Error(result.message)
   console.log("tick", (await changed).value)
 } finally {
-  link.close()
+  await ve.rpc.unmount()
 }
 ```
 

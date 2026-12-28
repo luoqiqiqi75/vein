@@ -46,7 +46,7 @@ Reading missing paths (`find`, `get`, `const at`) never mutates the tree; writin
 - **Bubbling & silencing**:
   - Enable `watch(true)` / `watchAll(true)` to propagate descendant changes upward as `DATA_ACTIVATED`.
   - Enable `silent(true)` / `silentAll(true)` to suppress signal emission during bulk edits.
-  - In Python/JS, `batch(...)` groups notifications cleanly.
+  - In Python/JS, `batch(origin)` tags all `DataEvent` emissions within the block with an `origin` string (useful for echo suppression in sync clients).
 - **Copy / Merge semantics (`copy`)**: Syncs one subtree into another using bitflags:
   - `COPY_INSERT` — create missing keys
   - `COPY_REMOVE` — delete keys absent from source
@@ -64,7 +64,7 @@ In C++, range iteration over `Data` requires a stable child list. `children()` t
 
 ### Serialization Formats
 
-JSON and Var imports preserve the distinction between `null`, `[]` and `{}`. A container node stores an empty list or dictionary as its own value and its contents as children. This preserves the container type if its last child is removed. For objects, an explicit `_value` supplies the node's own value. When copying onto a node that holds a local callable, omit `COPY_REPLACE` if the callable should survive.
+JSON and Var imports preserve the distinction between `null`, `[]` and `{}` using lazy child/name storage reservation (`reserve(0)` for an empty list, `reserve(0, 0)` for an empty dict) while keeping the node's own value null unless an explicit `_value` is provided. This preserves the container type even when empty or after its last child is removed. When copying onto a node that holds a local callable, omit `COPY_REPLACE` if the callable should survive.
 
 `Data` converts bidirectionally with multiple formats through `schema` (`schema::fromData<F>` / `schema::toData<F>` in C++, `schema` modules in JS/Python) and a runtime format registry (`registerSchemaFormat` for plugin formats like YAML / QJson):
 
@@ -73,7 +73,7 @@ JSON and Var imports preserve the distinction between `null`, `[]` and `{}`. A c
 | **JSON** (`JsonS`) | Leaf -> `Var` JSON. Non-leaf shape follows first child: named -> JSON object (optional `"_value"` if parent also holds a value; repeated sibling names export first only), anonymous -> JSON array. |
 | **XML** (`XmlS`) | Attributes become `@attr` child nodes; text content becomes node value; repeated elements keep `name#N`. |
 | **Markdown** (`MdS`) | Headings map to child nodes (`name` = cleaned heading, value = body text); modified titles store `_title`; skipped heading levels store `_level`. |
-| **Binary** (`BinS`) | Compact little-endian tree encoding (`Var` + child count + recursive children), with optional compression and checksum. |
+| **Binary** (`BinS`) | Unified VEBN v1 flat indexed binary tree (40-byte BFS node records + string, payload, and hash pools, shared identically with `Asset`), with optional GZIP compression and FNV-1a checksum. |
 | **Var / Native** (`VarS`) | Converts between `Data` subtrees and nested `Var` (`ListV`/`DictV`) or native JS/Python dicts & lists. |
 
 #### C++ Serialization Chain: `Schema -> Node -> Var -> Convert`

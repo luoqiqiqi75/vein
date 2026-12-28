@@ -44,15 +44,15 @@ Top-level keys:
 | `log` | Logger snapshot (`level`, `dir`, `async`, `queue_size`, `worker_threads`, `overflow_policy`, `flush_interval_seconds`, `flush_level`, `console`, `file`) — applied in `setup()` so startup logs honor it |
 | `version` | Minimum entry config schema version required (`setup()` refuses if higher than `VE_ENTRY_VERSION`) |
 | `blacklist` | Module keys to skip (`"a.b"` also skips every descendant `"a.b.*"`) |
-| `plugins` | Dynamic libraries `[{ path, enabled?, min_api?, name? }, ...]` loaded at the start of `init()` |
+| `plugins` | Dynamic libraries `[{ path?, name?, enabled?, min_api? }, ...]` loaded at the start of `init()` (`name` resolves platform library names automatically) |
 | `modules` | Per-module configuration subtrees copied onto the live global node tree (`/ve/entry/modules/a/b` -> `/a/b`) |
 
 During `setup()`, config lands exclusively in the `/ve/entry` staging area. Once `init()` completes and all modules reach `READY`, `/ve/entry` is erased so the live tree contains only active module state.
 
 ### Built-In Runtime Modules
 
-- **`ve.core`**: Installs crash rescue (`ve/core/config/rescue/enabled`) and core loop/runtime plumbing.
-- **`ve.server`**: Opt-in service suite configured under `modules/ve/server`:
+- **`ve.core`**: Installs crash rescue (`ve/core/config/rescue/enabled`), core loop/runtime plumbing, and optional runtime plugin loading (`ve/core/config/plugin/fixed`, default `true`; set `false` to register the `plugin` command).
+- **`ve.server`**: Built-in service suite configured under `modules/ve/server` (individual listeners toggle via `enable`, or disable the module via `blacklist`):
   - `node/{http,ws,tcp,udp}` (default ports `12000`–`12300`)
   - `bin/tcp` (default port `11000`)
   - `terminal/{repl,ai}` (default ports `10000` / `10100`)
