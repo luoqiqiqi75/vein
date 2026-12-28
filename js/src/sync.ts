@@ -109,10 +109,10 @@ export class SyncHub {
       const results = [];
       try {
         for (const item of items) {
-          const params = object(item.params) ? item.params : {};
-          const reply = item.op
-            ? this.#op(item.op, params, peer)
-            : (await this.registry.runLocal(item.cmd, params)).toJSON() as Reply;
+          const { op, cmd, params } = item;
+          const reply = op
+            ? this.#op(op, object(params) ? params : {}, peer)
+            : (await this.registry.runLocal(cmd, object(params) || Array.isArray(params) ? params : {})).toJSON() as Reply;
           if (!batch || reply.code !== 0) return {...id, ...reply};
           results.push(reply.data ?? null);
         }

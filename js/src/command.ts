@@ -78,14 +78,15 @@ export interface CommandRegOptions {
   raw?: boolean;
 }
 
+export type CommandParams = Record<string, unknown> | unknown[];
 export type CommandHandler<P = Record<string, any>> = (params: P) => unknown | Promise<unknown>;
 export type RawCommandHandler = (ctx: Data, input: Data, output: Data) => unknown | Promise<unknown>;
 export type BatchCommandItem =
-  | { cmd: string; params?: Record<string, unknown> }
-  | [cmd: string, params?: Record<string, unknown>];
+  | { cmd: string; params?: CommandParams }
+  | [cmd: string, params?: CommandParams];
 
 /** @internal */
-export type _RemoteRunner = (key: string, params: Record<string, unknown>) => Promise<Result>;
+export type _RemoteRunner = (key: string, params: CommandParams) => Promise<Result>;
 
 interface LocalEntry {
   meta: CommandMeta;
@@ -374,14 +375,17 @@ export class CommandRegistry {
   // --- execution ---
 
   // A server must never forward incoming commands to another connected peer.
-  async runLocal<T = unknown>(key: string, params: Record<string, unknown> = {}): Promise<Result<T>> {
+  async runLocal<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
     const local = this.#local.get(key);
     if (local) return this.#runLocal<T>(local, params);
-    if (key === "search") return this.#runBuiltinSearch(params) as Result<T>;
+    if (key === "search") {
+      if (Array.isArray(params)) return Result.fail("search requires named params", -2);
+      return this.#runBuiltinSearch(params) as Result<T>;
+    }
     return Result.fail<T>("command not found: " + key, -3);
   }
 
-  async run<T = unknown>(key: string, params: Record<string, unknown> = {}): Promise<Result<T>> {
+  async run<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
     const local = this.#local.get(key);
     if (local) return this.#runLocal<T>(local, params);
     const remote = this.#pickRemote(key);
@@ -422,7 +426,7 @@ export class CommandRegistry {
     }
   }
 
-  async #runLocal<T>(entry: LocalEntry, params: Record<string, unknown>): Promise<Result<T>> {
+  async #runLocal<T>(entry: LocalEntry, params: CommandParams): Promise<Result<T>> {
     try {
       if (entry.raw) {
         const ctx = new Data("_ctx");
@@ -438,7 +442,7 @@ export class CommandRegistry {
         }
         return Result.ok<T>((ret === undefined ? outD.toNative() : ret) as T);
       }
-      const ret = await (entry.fn as CommandHandler)(params);
+      const ret = await (entry.fn as CommandHandler<CommandParams>)(params);
       if (ret instanceof Result) return ret as Result<T>;
       return Result.ok<T>((ret === undefined ? null : ret) as T);
     } catch (err) {

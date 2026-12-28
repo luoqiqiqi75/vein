@@ -60,6 +60,30 @@ test("HTTP and WebSocket share Data and validate the entire envelope before exec
   assert.equal(root.find("a"), null);
 });
 
+test("RPC set and push keep local copy flags in sync with the server", async t => {
+  const {server, root} = await fixture(t);
+  const mirror = new ve.Data("");
+  const link = new ve.rpc.NodeClient(server.wsUrl, "", {rootGetter: () => mirror, reconnect: false});
+  t.after(() => link.close());
+  await link.connect();
+  await link.push("cfg", {value: 42, keep: 7});
+  await link.set("cfg", {value: null, added: []});
+  assert.deepEqual(root.at("cfg").toNative(), {value: null, keep: 7, added: []});
+  assert.deepEqual(mirror.at("cfg").toNative(), root.at("cfg").toNative());
+  await link.push("cfg", {value: "", added: {}}, {remove: true});
+  assert.deepEqual(mirror.at("cfg").toNative(), {value: "", added: {}});
+  assert.deepEqual(mirror.at("cfg").toNative(), root.at("cfg").toNative());
+  for (const value of [[1, 2], [], null, "", false, 0]) {
+    await link.set("sample", value);
+    assert.deepEqual(await link.get("sample"), value);
+    assert.deepEqual(mirror.get("sample"), value);
+  }
+  await link.push("", 0, {replace: false});
+  assert.equal(root.get(), 0);
+  assert.equal(mirror.get(), 0);
+  assert.equal(link.data().get("runtime/connected"), true);
+});
+
 test("RPC directly reuses veservice and mirrors local Node commands, events and binary assets", async t => {
   const {server, root, assets} = await fixture(t, {wsPath: "/live"});
   const clientRoot = new ve.Data("");
@@ -235,6 +259,54 @@ test("attachTo mounts VE onto an existing http.Server and enforces Host/Origin s
   // Detaching restores existing HTTP listener without closing httpServer
   await attached.close();
   assert.equal(await (await fetch(base + "/d/demo/v")).text(), "custom:/d/demo/v");
+});
+
+test("NodeClient tracks HTTP origin, encodes indexed paths and restores subscriptions", async t => {
+  const a = await fixture(t);
+  const b = await fixture(t);
+  b.root.at("items").fromNative([{v: 7}, {v: 10}]);
+  b.root.at("system/tick").set(8);
+  b.registry.reg("sum", ([a, b]) => a + b);
+  b.registry.reg("busy", () => ve.Result.fail("busy", -9, {retry: 2}));
+  const root = new ve.Data("");
+  const link = new ve.rpc.NodeClient(a.server.wsUrl, "live", {rootGetter: () => root, reconnect: false});
+  t.after(() => link.close());
+  await link.connect();
+  await link.subscribe("system/tick", {depth: 0});
+  const cfg = link.data().at("config");
+  cfg.update("url", b.server.wsUrl);
+  assert.equal(link.httpUrl, b.server.httpUrl);
+  assert.equal(link.data().get("runtime/connected"), false);
+  for (let i = 0; i < 100 && !link.connected; i++) await delay(10);
+  assert.equal(link.connected, true);
+  assert.equal(root.get("live/system/tick"), 8);
+  assert.equal(await link.fetchData("items/#1/v"), 10);
+  assert.equal((await link.registry.run("sum", [2, 3])).data, 5);
+  const sum = await fetch(b.server.httpUrl + "/command/sum", {method: "POST", body: "[3,4]"});
+  assert.equal((await sum.json()).data, 7);
+  assert.deepEqual(await link.batch([]), []);
+  await assert.rejects(link.batch([{cmd: "sum", params: [2, 3]}, {cmd: "busy"}], {async: true}),
+    {code: -9, message: "busy", data: {retry: 2}});
+  // An explicit override can equal the currently derived address.
+  cfg.update("http_url", b.server.httpUrl);
+  cfg.update("url", a.server.wsUrl);
+  assert.equal(link.httpUrl, b.server.httpUrl);
+  cfg.update("http_url", "");
+  assert.equal(link.httpUrl, a.server.httpUrl);
+  link.close();
+  assert.equal(link.data().get("runtime/connected"), false);
+});
+
+test("failed mount detaches the config watcher", async () => {
+  const root = new ve.Data("");
+  let opens = 0;
+  await assert.rejects(ve.rpc.mount("broken", "ws://offline", {
+    rootGetter: () => root, reconnect: false,
+    socketFactory() { opens++; throw new Error("offline"); },
+  }));
+  root.at("ve/client/node/broken/config/url").update("ws://other");
+  await delay(10);
+  assert.equal(opens, 1);
 });
 
 test("NodeClient supports multi-endpoint registry isolation, deduped connect, generational reconnect and 5-phase state", async () => {

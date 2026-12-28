@@ -1,5 +1,6 @@
 #include "ve/service/bin_service.h"
 #include "ve/core/loop.h"
+#include "ve/core/log.h"
 #include "src/transport/runtime.h"
 
 namespace ve {
@@ -225,6 +226,12 @@ bool BinTcpClient::callAsync(Var request, Callback cb, int timeoutMs, Loop* loop
 
 bool BinTcpClient::call(Var request, Var& outResponse, int timeoutMs)
 {
+    if (_p->client.isLoopThread()) {
+        veLogW << "BinTcpClient::call would block its own reply on the I/O thread. "
+                  "Use callAsync or dispatch the callback to a separate loop.";
+        return false;
+    }
+
     struct SyncWaiter
     {
         std::mutex              mtx;

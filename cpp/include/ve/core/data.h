@@ -11,13 +11,6 @@
 #include "object.h"
 #include "schema.h"
 
-#ifndef VE_DATA_KEY_SEP
-#define VE_DATA_KEY_SEP VE_NODE_KEY_SEP
-#endif
-#ifndef VE_DATA_PATH_SEP
-#define VE_DATA_PATH_SEP VE_NODE_PATH_SEP
-#endif
-
 namespace ve {
 
 class Asset;
@@ -82,6 +75,8 @@ public:
     int count() const;
     int count(const std::string& name) const;
 
+    // Takes a locked snapshot of the pointer list. Callers must keep children alive
+    // while using it. Direct iterators also require a stable child list.
     Datas        children() const;
     Datas        children(int offset, int limit) const;
     Datas        children(const std::string& name) const;
@@ -124,7 +119,7 @@ public:
         COPY_INSERT  = 0x01,  // append children for keys missing here
         COPY_REMOVE  = 0x02,  // remove children whose key does not exist in other
         COPY_UPDATE  = 0x04,  // write value via update() (suppress unchanged signal) instead of set()
-        COPY_REPLACE = 0x08,  // overwrite non-null values; without it only null values are written
+        COPY_REPLACE = 0x08,  // copy any source value, including null; without it only fill null targets
 
         COPY_DEFAULT = COPY_INSERT | COPY_REPLACE,
         COPY_STRICT  = COPY_DEFAULT | COPY_REMOVE,  // dest becomes an exact copy of other

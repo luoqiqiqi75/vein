@@ -196,7 +196,7 @@ def test_veservice_list_params_ve_error_accepted_timeout_and_http_keepalive():
 
     asyncio.run(run_mock())
 
-    # 5. Stdlib HTTP keep-alive connection reuse + stale socket retry
+    # 5. Stdlib HTTP keep-alive connection reuse, stale sockets and lost responses
     connections = 0
     requests = 0
 
@@ -214,6 +214,9 @@ def test_veservice_list_params_ve_error_accepted_timeout_and_http_keepalive():
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
             req = json.loads(raw)
+            if req.get("cmd") == "drop_reply":
+                self.close_connection = True
+                return
             body = json.dumps({"id": req["id"], "code": 0, "data": {"n": requests}}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -237,12 +240,16 @@ def test_veservice_list_params_ve_error_accepted_timeout_and_http_keepalive():
                 assert r1 == {"n": 1}
                 assert r2 == {"n": 2}
                 assert connections == 1
-                # Force close cached idle socket to verify automatic 1-shot retry
+                # A locally closed socket can be replaced before sending.
                 assert len(client._http_pool) == 1
                 client._http_pool[0].sock.close()
                 r3 = await client.command("ping")
                 assert r3 == {"n": 3}
                 assert connections == 2
+                with pytest.raises(ConnectionError):
+                    await client.command("drop_reply")
+                assert requests == 4
+                assert await client.command("ping") == {"n": 5}
 
         asyncio.run(run_keepalive())
     finally:

@@ -9,6 +9,7 @@
 #include "ve/core/asset.h"
 #include "ve/core/data.h"
 #include "ve/core/log.h"
+#include "export_children.h"
 #include <pugixml.hpp>
 #include <sstream>
 #include <string>
@@ -30,7 +31,7 @@ static void nodeToXmlNode(const NodeT* ve_d, pugi::xml_node& xml_node, bool auto
     }
 
     // children (including @attr children)
-    for (const auto* child : *ve_d) {
+    for (const auto* child : impl::exportChildren(ve_d)) {
         if (!child) continue;
         std::string child_name(child->name());
 

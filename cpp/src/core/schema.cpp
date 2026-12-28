@@ -7,6 +7,7 @@
 #include "ve/core/impl/bin.h"
 #include "ve/core/impl/xml.h"
 #include "ve/core/impl/md.h"
+#include "impl/export_children.h"
 
 namespace ve {
 
@@ -213,15 +214,7 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int
         return d->get();
     }
 
-    Vector<const NodeT*> visible_children;
-    visible_children.reserve(static_cast<std::size_t>(d->count()));
-    for (auto* child : *d) {
-        if (options.auto_ignore && child && !child->name().empty() && child->name()[0] == '_') {
-            continue;
-        }
-        visible_children.push_back(child);
-    }
-
+    const auto visible_children = impl::visibleChildren(d, options.auto_ignore);
     const int nch = visible_children.sizeAsInt();
     if (nch == 0) {
         return d->get();

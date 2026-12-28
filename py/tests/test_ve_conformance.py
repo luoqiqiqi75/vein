@@ -18,6 +18,8 @@ import ve  # noqa: E402
 from ve import (  # noqa: E402
     Asset,
     COPY_DEFAULT,
+    COPY_INSERT,
+    COPY_REPLACE,
     COPY_STRICT,
     COPY_UPDATE,
     a,
@@ -33,6 +35,8 @@ SPEC = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
 
 FLAG_MAP = {
     "COPY_DEFAULT": int(COPY_DEFAULT),
+    "COPY_INSERT": int(COPY_INSERT),
+    "COPY_REPLACE": int(COPY_REPLACE),
     "COPY_STRICT": int(COPY_STRICT),
     "COPY_STRICT_UPDATE": int(COPY_STRICT | COPY_UPDATE),
 }

@@ -18,6 +18,7 @@ import {
   command as globalCommand,
 } from "./command.js";
 import {
+  COPY_DEFAULT,
   COPY_INSERT,
   COPY_REPLACE,
   COPY_REMOVE,
@@ -77,7 +78,12 @@ function normPath(path: string): string {
   return splitPath(path).join("/");
 }
 
+function httpPath(path: string): string {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
 function deriveHttpUrl(wsUrl: string): string {
+  if (/^https?:\/\//.test(wsUrl)) return wsUrl.replace(/\/+$/, "");
   if (!wsUrl) return "";
   try {
     const u = new URL(wsUrl);
@@ -89,11 +95,7 @@ function deriveHttpUrl(wsUrl: string): string {
 }
 
 /** Sync incoming root snapshot without clobbering the local process's own `ve/` system subtree. */
-function syncSnapshotPreservingLocalVe(target: Data, incoming: Data, isGlobalRoot: boolean, flags = COPY_STRICT): void {
-  if (!isGlobalRoot) {
-    target.copy(incoming, flags | COPY_UPDATE);
-    return;
-  }
+function syncGlobalRoot(target: Data, incoming: Data, flags: number): void {
   const incomingEntries = incoming.childEntries().filter((e) => e.key !== "ve");
   const incomingKeys = new Set(incomingEntries.map((e) => e.key));
   for (const { key, data: curChild } of target.childEntries()) {
@@ -108,7 +110,7 @@ function syncSnapshotPreservingLocalVe(target: Data, incoming: Data, isGlobalRoo
     }
     dst.copy(srcChild, flags | COPY_UPDATE);
   }
-  if (flags & COPY_REPLACE) target.update(incoming.get());
+  if ((flags & COPY_REPLACE) || target.get() === null) target.update(incoming.get());
 }
 
 export type SubscribeTarget = string | { path: string; depth?: number; immediate?: boolean; once?: boolean };
@@ -199,13 +201,9 @@ export class NodeClient {
 
     const cfg = this.#configNode();
     const resolvedUrl = url || cfg.get<string>("url") || "";
-    const resolvedHttp = (
-      options.httpUrl ??
-      (/^https?:\/\//.test(resolvedUrl) ? resolvedUrl : undefined) ??
-      (!url || url === cfg.get("url") ? cfg.get<string>("http_url") : undefined) ??
-      deriveHttpUrl(resolvedUrl)
-    ).replace(/\/+$/, "");
-
+    // An empty override follows config/url through the httpUrl getter.
+    const httpOverride = options.httpUrl ??
+      (resolvedUrl === cfg.get("url") ? cfg.get<string>("http_url") : undefined) ?? "";
     const subscribeRoot = options.subscribeRoot ?? Boolean(cfg.get("subscribe_root") ?? false);
     const preSubPaths = cfg.find("subscribe_paths")?.toNative();
     const subscribePathStrings = options.subscribePaths
@@ -221,7 +219,7 @@ export class NodeClient {
 
     batch(() => {
       cfg.update("url", resolvedUrl);
-      cfg.update("http_url", resolvedHttp);
+      cfg.update("http_url", httpOverride);
       cfg.update("mount_path", this.#mountPath);
       cfg.update("subscribe_root", subscribeRoot);
       if (subscribePathStrings) {
@@ -314,18 +312,13 @@ export class NodeClient {
     return this.mountPath ? root.at(this.mountPath) : root;
   }
 
-  #applyIncomingData(remotePath: string, payload: unknown, depth: number = -1): void {
+  #applyIncomingData(remotePath: string, payload: unknown, depth = -1, flags = COPY_STRICT): void {
     const p = normPath(remotePath);
-    const isGlobalRoot = !this.mountPath && !p;
     batch(() => {
       const target = p ? this.#mountNode().at(p) : this.#mountNode();
-      if (depth === 0) {
-        target.update(payload);
-        return;
-      }
-      const tmp = new Data(target.name());
-      tmp.fromNative(payload);
-      syncSnapshotPreservingLocalVe(target, tmp, isGlobalRoot);
+      if (depth === 0) target.update(payload);
+      else if (this.mountPath || p) target.fromNative(payload, flags | COPY_UPDATE);
+      else syncGlobalRoot(target, new Data(target.name()).fromNative(payload), flags);
     }, this.#origin);
   }
 
@@ -353,20 +346,17 @@ export class NodeClient {
     this.#urlUnsub = this.#configNode().at("url").onChanged((ev) => {
       const nextUrl = typeof ev.value === "string" ? ev.value : "";
       if (!nextUrl || this.#closed || nextUrl === this.#activeUrl) return;
-      if (this.#reconnectTimer) {
-        clearTimeout(this.#reconnectTimer);
-        this.#reconnectTimer = null;
-      }
       this.#generation++;
       this.#connectingPromise = null;
       const old = this.#service;
       this.#service = undefined;
       old?.close();
       _clearRemoteOrigin(this.#cmd, this.#origin);
-      this.#connected = false;
-      void this.#connectInternal(false).catch(() => {
-        if (!this.#closed && this.#reconnectEnabled()) this.#scheduleReconnect(this.#generation);
-      });
+      this.#setStatus("connecting");
+      if (this.#closed) return;
+      const connecting = this.connect();
+      const gen = this.#generation;
+      void connecting.catch(() => this.#scheduleReconnect(gen));
     });
   }
 
@@ -387,19 +377,13 @@ export class NodeClient {
     this.#reconnectTimer = setTimeout(() => {
       this.#reconnectTimer = null;
       if (this.#closed || gen !== this.#generation) return;
-      void this.#connectInternal(true).catch(() => {
-        if (!this.#closed) this.#scheduleReconnect(this.#generation);
-      });
+      const connecting = this.#startConnect();
+      const nextGen = this.#generation;
+      void connecting.catch(() => this.#scheduleReconnect(nextGen));
     }, delayMs);
   }
 
   connect(): Promise<this> {
-    if (this.#connected) return Promise.resolve(this);
-    if (this.#connectingPromise) return this.#connectingPromise;
-    return this.#connectInternal(false);
-  }
-
-  #connectInternal(fromReconnect: boolean): Promise<this> {
     if (this.#connected) return Promise.resolve(this);
     if (this.#connectingPromise) return this.#connectingPromise;
     if (this.#reconnectTimer) {
@@ -408,15 +392,15 @@ export class NodeClient {
     }
     this.#closed = false;
     this.#watchConfigUrl();
-    const gen = ++this.#generation;
-    if (!fromReconnect) {
-      this.#reconnectAttempts = 0;
-      this.#runtimeNode().update("reconnect_attempts", 0);
-      this.#setStatus("connecting");
-    } else {
-      this.#setStatus("reconnecting");
-    }
+    this.#reconnectAttempts = 0;
+    this.#runtimeNode().update("reconnect_attempts", 0);
+    this.#setStatus("connecting");
+    return this.#startConnect();
+  }
 
+  #startConnect(): Promise<this> {
+    if (this.#closed) return Promise.reject(new Error("Connection closed"));
+    const gen = ++this.#generation;
     const run = (async (): Promise<this> => {
       const liveUrl = this.url;
       this.#activeUrl = liveUrl;
@@ -467,9 +451,7 @@ export class NodeClient {
         if (gen === this.#generation) {
           _clearRemoteOrigin(this.#cmd, this.#origin);
           this.#runtimeNode().update("last_error", String(error));
-          if (!this.#closed && !fromReconnect) {
-            this.#setStatus("failed");
-          }
+          if (this.#status === "connecting") this.#setStatus("failed");
         }
         throw error;
       }
@@ -559,7 +541,7 @@ export class NodeClient {
   ): Promise<Asset> {
     const p = normPath(remotePath);
     const qs = options.compress ? "?compress=1" : "";
-    const shard = await this.#fetch(`${this.#httpBase()}/asset/${p}${qs}`, {}, options, async (resp) => {
+    const shard = await this.#fetch(`${this.#httpBase()}/asset/${httpPath(p)}${qs}`, {}, options, async (resp) => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status} GET /asset/${p}`);
       return Asset.fromBytes(new Uint8Array(await resp.arrayBuffer()));
     });
@@ -576,7 +558,7 @@ export class NodeClient {
     const p = normPath(remotePath);
     const bytes = shard.toBytes({ compress: options.compress, checksum: options.checksum });
     await this.#fetch(
-      `${this.#httpBase()}/asset/${p}`,
+      `${this.#httpBase()}/asset/${httpPath(p)}`,
       {
         method: "PUT",
         headers: { "Content-Type": "application/octet-stream" },
@@ -591,14 +573,14 @@ export class NodeClient {
 
   async unmountRemoteAsset(remotePath: string, options: HttpRequestOptions = {}): Promise<void> {
     const p = normPath(remotePath);
-    await this.#fetch(`${this.#httpBase()}/asset/${p}`, { method: "DELETE" }, options, async (resp) => {
+    await this.#fetch(`${this.#httpBase()}/asset/${httpPath(p)}`, { method: "DELETE" }, options, async (resp) => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status} DELETE /asset/${p}`);
     });
   }
 
   async fetchData<T = unknown>(remotePath: string = "", options: HttpRequestOptions = {}): Promise<T> {
     const p = normPath(remotePath);
-    const urlPath = p ? `/d/${p}` : "/d";
+    const urlPath = p ? `/d/${httpPath(p)}` : "/d";
     return this.#fetch(`${this.#httpBase()}${urlPath}`, {}, options, async (resp) => {
       if (!resp.ok) throw new Error(`HTTP ${resp.status} ${urlPath}`);
       return (await resp.json()) as T;
@@ -629,7 +611,7 @@ export class NodeClient {
         ...(reply.data !== undefined ? { data: reply.data } : {}),
       });
     }
-    this.#applyIncomingData(p, value, isPlainObj ? -1 : 0);
+    this.#applyIncomingData(p, value, isPlainObj ? -1 : 0, COPY_DEFAULT);
   }
 
   async pull(
@@ -670,11 +652,7 @@ export class NodeClient {
     }
     const flags = options.flags ?? ((params.insert ? COPY_INSERT : 0)
       | (params.replace ? COPY_REPLACE : 0) | (params.remove ? COPY_REMOVE : 0));
-    batch(() => {
-      const target = p ? this.#mountNode().at(p) : this.#mountNode();
-      const incoming = new Data(target.name()).fromNative(params.tree);
-      syncSnapshotPreservingLocalVe(target, incoming, !this.mountPath && !p, flags);
-    }, this.#origin);
+    this.#applyIncomingData(p, params.tree, -1, flags);
   }
 
   async meta(remotePath: string = "", options: RequestOptions = {}): Promise<{ type: string; count: number } | null> {
@@ -844,6 +822,12 @@ export class NodeClient {
       timeoutMs: options.timeoutMs,
       signal: options.signal,
     });
+    if (typeof resp.code !== "number" || resp.code < 0) {
+      throw Object.assign(new Error(String(resp.message ?? "Batch failed")), {
+        code: typeof resp.code === "number" ? resp.code : -1,
+        data: resp.data,
+      });
+    }
     return Array.isArray(resp.data) ? resp.data : [];
   }
 
@@ -885,7 +869,7 @@ export async function mount(
   try {
     return await client.connect();
   } catch (error) {
-    if (activeClients.get(norm) === client) activeClients.delete(norm);
+    if (activeClients.get(norm) === client) unmount(norm);
     throw error;
   }
 }

@@ -113,6 +113,56 @@
       ]
     },
     {
+      "id": "copy_strict_removes_anonymous_keys_missing_in_object",
+      "description": "Default copy keeps list elements when adding named children. Strict copy drops the anonymous keys and preserves a matching named child.",
+      "steps": [
+        { "op": "from_native", "path": "src", "value": {"key": 3} },
+        { "op": "from_native", "path": "dst", "value": [1, 2] },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_DEFAULT" },
+        { "op": "expect_get", "path": "dst/#0", "expected": 1 },
+        { "op": "expect_get", "path": "dst/#1", "expected": 2 },
+        { "op": "mark_ref", "path": "dst/key", "ref": "key" },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_STRICT" },
+        { "op": "expect_same_ref", "path": "dst/key", "ref": "key" },
+        { "op": "expect_to_native", "path": "dst", "expected": {"key": 3} }
+      ]
+    },
+    {
+      "id": "copy_insert_only_fills_null_values",
+      "description": "Empty strings, lists and dictionaries are non-null. INSERT fills only null targets and adds missing children.",
+      "steps": [
+        { "op": "from_native", "path": "src", "value": {"nil": 1, "str": 2, "list": 3, "dict": 4, "added": 5} },
+        { "op": "from_native", "path": "dst", "value": {"nil": null, "str": "", "list": [], "dict": {}} },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_INSERT" },
+        { "op": "expect_to_native", "path": "dst", "expected": {"nil": 1, "str": "", "list": [], "dict": {}, "added": 5} }
+      ]
+    },
+    {
+      "id": "copy_replace_includes_null_and_empty_values",
+      "description": "REPLACE writes every source value. Only INSERT and REMOVE affect unmatched children.",
+      "steps": [
+        { "op": "from_native", "path": "src", "value": {"nil": null, "list": [], "dict": {}, "str": "", "added": 3} },
+        { "op": "from_native", "path": "dst", "value": {"nil": 42, "list": 42, "dict": 42, "str": 42, "keep": 7} },
+        { "op": "mark_ref", "path": "dst/nil", "ref": "nil" },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_REPLACE" },
+        { "op": "expect_same_ref", "path": "dst/nil", "ref": "nil" },
+        { "op": "expect_to_native", "path": "dst", "expected": {"nil": null, "list": [], "dict": {}, "str": "", "keep": 7} },
+        { "op": "set", "path": "dst/str", "value": "keep" },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_INSERT" },
+        { "op": "expect_get", "path": "dst/str", "expected": "keep" },
+        { "op": "expect_get", "path": "dst/added", "expected": 3 },
+        { "op": "set", "path": "dst/nil", "value": 42 },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_DEFAULT" },
+        { "op": "expect_to_native", "path": "dst", "expected": {"nil": null, "list": [], "dict": {}, "str": "", "keep": 7, "added": 3} },
+        { "op": "asset_from_data_roundtrip_mount", "source": "src", "mount": "snapshot" },
+        { "op": "from_native", "path": "target", "value": {"nil": 1, "list": 2, "dict": 3, "str": 4, "keep": 7} },
+        { "op": "data_from_asset", "asset_path": "snapshot", "data_path": "target" },
+        { "op": "expect_to_native", "path": "target", "expected": {"nil": null, "list": [], "dict": {}, "str": "", "keep": 7, "added": 3} },
+        { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_STRICT" },
+        { "op": "expect_find_null", "path": "dst/keep" }
+      ]
+    },
+    {
       "id": "asset_readonly_binary_and_mount",
       "description": "Asset freezes a Data tree, roundtrips bytes, mounts with longest-prefix lookup, and converts back via fromAsset.",
       "steps": [

@@ -432,6 +432,12 @@ public:
         return _connected.load(std::memory_order_acquire);
     }
 
+    bool isLoopThread()
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        return _thread && _thread->loop() && _thread->loop()->isInLoopThread();
+    }
+
     bool send(std::string data)
     {
         std::shared_ptr<hv::EventLoopThread> thread;

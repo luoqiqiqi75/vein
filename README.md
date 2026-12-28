@@ -100,7 +100,7 @@ int main() {
 
 C++ also provides `ve::Pipeline`, loop scheduling and `ve::Var` storage for pointers and callables. These are local execution features. The wire protocol carries serializable values, command metadata and results.
 
-The C++ source dependencies are bundled. HTTPS upstreams in the static proxy use system OpenSSL when available. Set `VE_ENABLE_SSL=ON` to require it or `OFF` to omit it. The optional MCP bridge builds with `VE_BUILD_MCP=ON`.
+The C++ source dependencies are bundled. HTTPS upstreams in the static proxy use system OpenSSL when available. Set `VE_ENABLE_SSL=ON` to require it or `OFF` to omit it.
 
 ## Optional C++ adapters
 
@@ -110,6 +110,12 @@ The core builds without either adapter. Enable the ones you need when configurin
 | --- | --- | --- | --- |
 | [Qt](adapters/qt) | `-DVE_BUILD_QT=ON` | `Vein::veqt` | Qt Core and Widgets. The QML bridge and WebView example use additional Qt modules. |
 | [ROS 2](adapters/ros/ARCHITECTURE.md) | `-DVE_BUILD_ROS=ON` | `Vein::veros` | yaml-cpp and either rclcpp with ament or Fast DDS 2.3+ with Fast CDR. |
+
+For an installed SDK, use `find_package(Vein CONFIG REQUIRED COMPONENTS veqt)`
+and link `Vein::veqt`. Set `CMAKE_PREFIX_PATH` to include the Vein installation
+and the matching Qt SDK. The target provides Qt Core and, when built, Qml.
+The `veros` component provides yaml-cpp. Applications using only `Vein::ve`
+can load the package without either adapter SDK.
 
 The [Qt browser](adapters/qt/program/browser) loads the same standalone script as a regular web page. The [ROS service examples](adapters/ros/SERVICE_CALL_USAGE.md) show JavaScript, Python and plain HTTP calls.
 

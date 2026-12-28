@@ -9,7 +9,7 @@ Run the commands below from the repository root. Start with a local example to u
 | Browser | [index.html](browser/index.html) | [veservice.html](browser/veservice.html) | [rpc.html](browser/rpc.html) | — |
 | C++17 | [local.cpp](local.cpp) | — | — | [server.cpp](server.cpp) |
 
-The plain clients use native values and callbacks. The RPC clients discover commands, synchronize `system/tick` with a local Data node and call `ve.cmd.run`. The command-line RPC clients also fetch a binary Asset over HTTP. The C++ runtime exposes the server protocol and adds a local Pipeline and callable Var example.
+The plain clients use native values and callbacks. The RPC clients discover commands, synchronize `system/tick` with a local Data node and call `ve.cmd.run`. The command-line RPC clients also fetch a binary Asset over HTTP. The C++ runtime exposes the server protocol and adds a local Pipeline and callable Var example. [data_semantics.py](data_semantics.py) shows when `set` and `update` notify listeners, how `copy` handles missing children, and how to address repeated names.
 
 ## Run locally
 
@@ -74,6 +74,29 @@ For C++, pass the WebSocket URL as the first argument. All four clients use the 
 python examples/service_client.py ws://127.0.0.1:12198/ws
 node examples/client.mjs ws://127.0.0.1:12198/ws http://127.0.0.1:12199
 ```
+
+## Inspect commands and replies
+
+[client.py](client.py) and [client.mjs](client.mjs) read the schema for `job.compute`, submit `[21]`, print the acceptance and wait up to five seconds for `42`. They also send an invalid `x` and print the error code and field. A timeout stops the wait. The server may still complete the command.
+
+The C++ server links [JobModule](plugin/job.cpp) directly. It mounts [job.json](plugin/res/job.json) under `job` so `describe` resolves the local reference in the input schema. To build the same module as a standalone plugin against an installed SDK, run the following commands.
+
+```sh
+cmake -S examples/plugin -B build/job -DCMAKE_PREFIX_PATH=/path/to/vein/install
+cmake --build build/job --config Release
+```
+
+Pass the generated module path to the installed `ve` executable or add it to the [plugins configuration](../docs/entry.md). The example server already contains this module.
+
+## Binary TCP with Python's standard library
+
+Start `ve_example_server --bin` to enable an additional loopback listener on port 11000. Set `PYTHONPATH` to the repository's `py` directory or the installed `lib/python` directory when built with `VE_INSTALL_PYTHON_CLIENT=ON`. Run `python -B -S examples/bin_client.py`. The [client](bin_client.py) reads status, calls a command and inspects a structured error.
+
+## Two endpoints and reconnection
+
+Run `python examples/server.py` and `node examples/server.mjs 12201` in separate terminals. Run `node examples/endpoints.mjs --watch` in a third terminal. The [example](endpoints.mjs) calls the same command on each connection through a separate registry. Restart one server to see its state change and its tick subscription recover. Press Ctrl+C to exit.
+
+While connected, change `config/url` under `link.data()` to switch endpoints. The `httpUrl` (JS) or `http_url` (Python) getter follows the new URL. Set `config/http_url` to pin a separate HTTP address, or clear it to resume automatic derivation.
 
 ## Try the browser clients together
 

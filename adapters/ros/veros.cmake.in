@@ -5,10 +5,20 @@ if(NOT TARGET Vein::veros)
   else()
     get_filename_component(_ve_ros_prefix "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
   endif()
+  # yaml_schema.h exposes YAML::Node. ROS backends are implementation details.
+  find_package(yaml-cpp CONFIG QUIET)
+  if(TARGET yaml-cpp::yaml-cpp)
+    set(_ve_yaml_target yaml-cpp::yaml-cpp)
+  elseif(TARGET yaml-cpp)
+    set(_ve_yaml_target yaml-cpp)
+  else()
+    set(Vein_veros_NOT_FOUND_MESSAGE "veros requires yaml-cpp")
+    return()
+  endif()
   add_library(Vein::veros SHARED IMPORTED GLOBAL)
   set_target_properties(Vein::veros PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${_ve_ros_prefix}/include"
-    INTERFACE_LINK_LIBRARIES "Vein::ve"
+    INTERFACE_LINK_LIBRARIES "Vein::ve;${_ve_yaml_target}"
   )
   if(WIN32)
     set_target_properties(Vein::veros PROPERTIES
@@ -20,5 +30,6 @@ if(NOT TARGET Vein::veros)
       IMPORTED_LOCATION "${_ve_ros_prefix}/lib/@CMAKE_SHARED_LIBRARY_PREFIX@@VE_ROS_LIBRARY@@CMAKE_SHARED_LIBRARY_SUFFIX@"
     )
   endif()
+  unset(_ve_yaml_target)
   unset(_ve_ros_prefix)
 endif()

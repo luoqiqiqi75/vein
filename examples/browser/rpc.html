@@ -32,8 +32,8 @@
 
   try {
     const link = await ve.rpc.connect(demo.url, {reconnect: false});
-    link.onStateChange(connected => {
-      if (!connected) demo.fail(new Error("Disconnected"));
+    link.data().at("runtime/state").onChanged(({value}) => {
+      if (value === "disconnected" || value === "failed") demo.fail(new Error("Disconnected"));
     });
     await link.subscribe("system/tick", {depth: 0});
     const tick = ve.d("system/tick");

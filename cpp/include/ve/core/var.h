@@ -172,7 +172,7 @@ public:
     bool is(const Type t) const { return _type == t; }
 
     bool isNull() const { return _type == NONE; }
-    bool isEmpty() const;
+    bool isEmpty() const; // NONE or a zero-length string, byte buffer, list or dictionary.
 
     bool isBool() const { return _type == BOOL; }
     bool isInt() const { return _type == INT; }

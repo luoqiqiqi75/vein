@@ -5,7 +5,16 @@ import ve from "../js/dist/node.js";
 ve.d("system/status").set("running");
 ve.d("system/tick").set(0);
 ve.asset.mount("catalog", ve.Asset.fromNative({models: {arm6: {dof: 6}}}));
-ve.cmd.reg("job.compute", ({x}) => ({result: x * 2}));
+ve.cmd.reg("job.compute", params => {
+  const x = Array.isArray(params) ? params[0] : params.x;
+  if (!Number.isInteger(x) || x < 0 || x > 100)
+    return ve.Result.fail("x must be between 0 and 100", -2, {field: "x"});
+  return {result: x * 2};
+}, {
+  description: "Double an integer from 0 to 100.",
+  input_schema: {type: "object", properties: {x: {type: "integer", minimum: 0, maximum: 100}}, required: ["x"]},
+  output_schema: {type: "object", properties: {result: {type: "integer"}}},
+});
 ve.cmd.reg("system.advance", () => {
   const tick = ve.d("system/tick");
   tick.set(tick.get() + 1);

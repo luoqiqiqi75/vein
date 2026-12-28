@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import ve, {
   Asset,
   COPY_DEFAULT,
+  COPY_INSERT,
+  COPY_REPLACE,
   COPY_STRICT,
   COPY_UPDATE,
   DATA_ADDED,
@@ -28,6 +30,8 @@ const spec = JSON.parse(fs.readFileSync(specPath, "utf8"));
 
 const FLAG_MAP = {
   COPY_DEFAULT,
+  COPY_INSERT,
+  COPY_REPLACE,
   COPY_STRICT,
   COPY_STRICT_UPDATE: COPY_STRICT | COPY_UPDATE,
 };

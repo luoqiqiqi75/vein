@@ -228,7 +228,7 @@ def attach_to(
             params = json.loads(raw_body) if raw_body else {}
         except Exception:
             return JSONResponse({"code": -2, "message": "bad request"}, status_code=200)
-        if not isinstance(params, dict):
+        if not isinstance(params, (dict, list)):
             params = {"args": params}
         is_async = _flag(req.query_params.get("async"))
         reply = await hub.handle_message(None, {"cmd": name.strip("/"), "params": params, "async": is_async})

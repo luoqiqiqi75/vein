@@ -176,47 +176,29 @@ class AsyncVeClient:
 
     def _post(self, body, timeout):
         headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
-        for attempt in range(2):
-            reused = False
-            conn = None
-            if attempt == 0:
-                with self._http_pool_lock:
-                    if self._http_pool:
-                        conn = self._http_pool.pop()
-                        reused = True
-            if conn is None:
-                conn = self._make_http_conn(timeout)
-            try:
-                if reused:
-                    conn.timeout = timeout
-                    if conn.sock is not None:
-                        conn.sock.settimeout(timeout)
-                conn.request("POST", self._http_target, body=body, headers=headers)
-                resp = conn.getresponse()
-                raw = resp.read()
-            except (http.client.HTTPException, OSError):
-                try:
-                    conn.close()
-                except Exception:
-                    pass
-                if reused and attempt == 0:
-                    continue
-                raise
-            keep = (not resp.will_close) and (not self._closed)
-            if keep:
+        with self._http_pool_lock:
+            conn = self._http_pool.pop() if self._http_pool else None
+        if conn is None or conn.sock is None or conn.sock.fileno() < 0:
+            conn = self._make_http_conn(timeout)
+        try:
+            conn.timeout = timeout
+            if conn.sock is not None:
+                conn.sock.settimeout(timeout)
+            # A lost reply can mean the command already ran. Never replay a POST.
+            conn.request("POST", self._http_target, body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            if not resp.will_close:
                 with self._http_pool_lock:
                     if len(self._http_pool) < 8 and not self._closed:
                         self._http_pool.append(conn)
                         conn = None
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
             if resp.status < 200 or resp.status >= 300:
                 raise ConnectionError(f"HTTP {resp.status} {self._http_target}")
             return raw
-        raise ConnectionError("HTTP request failed")
+        finally:
+            if conn is not None:
+                conn.close()
 
     async def send(self, message, *, wait_async_result=False, on_accepted=None, timeout=None):
         """Send one envelope. Return the reply with code, message and data intact."""

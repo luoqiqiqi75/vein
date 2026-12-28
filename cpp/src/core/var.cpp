@@ -88,8 +88,6 @@ bool Var::isEmpty() const
         case BIN:      return !_storage._bin || _storage._bin->value.empty();
         case LIST:     return !_storage._list || _storage._list->empty();
         case DICT:     return !_storage._dict || _storage._dict->empty();
-        case CALLABLE: return !_storage._callable || !(*_storage._callable);
-        case CUSTOM:   return !_storage._custom || !_storage._custom->value.has_value();
         default:       return false;
     }
 }

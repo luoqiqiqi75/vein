@@ -1,0 +1,16 @@
+{
+  "definitions": {
+    "input": {
+      "type": "object",
+      "properties": {"x": {"type": "integer", "minimum": 0, "maximum": 100}},
+      "required": ["x"]
+    }
+  },
+  "compute": {
+    "instruction": {
+      "description": "Double an integer from 0 to 100.",
+      "input_schema": {"$ref": "#/definitions/input"},
+      "output_schema": {"type": "object", "properties": {"result": {"type": "integer"}}}
+    }
+  }
+}

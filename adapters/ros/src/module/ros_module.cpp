@@ -88,7 +88,6 @@ public:
 protected:
     void init() override
     {
-        loadInstructions();
         registerCommands();
         syncRuntimeState("init");
     }
@@ -120,21 +119,15 @@ protected:
     }
 
 private:
-    void loadInstructions()
-    {
-        auto doc = res::read("ve/service/ros.json");
-        if (doc.empty()) {
-            veLogW << "[ve.ros] embedded ros.json not found";
-            return;
-        }
-        schema::JsonS::toData(command::factory().data(), std::string(doc));
-    }
-
     void registerCommands()
     {
         if (commands_registered_)
             return;
         commands_registered_ = true;
+
+        const auto json = std::string(res::read("ve/service/ros.json"));
+        if (!command::factory().mount("ros", schema::JsonS::toAsset(json)))
+            veLogW << "[ve.ros] failed to mount ve/service/ros.json";
 
         command::reg("ros.info", [this](Data*, Data* out) -> Result {
             buildInfo(out);

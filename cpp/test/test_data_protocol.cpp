@@ -19,36 +19,88 @@ VE_SETUP(node_protocol) {
     service::registerNodeCommands(f);
 }
 
-static bool runEnvelope(service::Session* session, Pipeline& pipe)
+static void runEnvelope(const std::shared_ptr<service::Session>& session, Pipeline& pipe)
 {
-    pipe.contextData()->set("_session", Var::ptr(session));
+    int replies = 0;
+    service::executeNodeRequest(pipe, session, [&](const Data&) { ++replies; });
+    VE_ASSERT_EQ(replies, 1);
+}
 
-    Data* batch_d = pipe.contextData()->find("batch");
-    if (batch_d) {
-        Data* out = pipe.contextData()->at("data");
-        for (auto* item : batch_d->children()) {
-            auto ref = service::resolveCmd(item);
-            if (!ref.factory) {
-                pipe.contextData()->set("code", int64_t(service::ERR_NOT_FOUND));
-                pipe.contextData()->set("message", "unknown: " + ref.key);
-                return true;
-            }
-            Command* c = pipe.add(command::create(*ref.factory, ref.key));
-            c->setContextDatas(pipe.contextData(), item->at("params"), out->append());
-        }
-    } else {
-        auto ref = service::resolveCmd(pipe.contextData());
-        if (!ref.factory) {
-            pipe.contextData()->set("code", int64_t(ref.key.empty() ? service::ERR_INVALID : service::ERR_NOT_FOUND));
-            pipe.contextData()->set("message", ref.key.empty() ? std::string("op or cmd required") : "unknown: " + ref.key);
-            return true;
-        }
-        Command* c = pipe.add(command::create(*ref.factory, ref.key));
-        c->setContextDatas(pipe.contextData(), pipe.contextData()->at("params"), pipe.contextData()->at("data"));
+VE_TEST(node_batch_validation_and_failure_payload)
+{
+    Data root;
+    auto session = std::make_shared<service::Session>(&root, &root);
+    command::reg("_test.batch.fail", [](Data*, Data*, Data* out) {
+        out->set("reason", "busy");
+        return Result::fail(-9, "failed");
+    });
+    auto request = [&](const char* json) {
+        Pipeline pipe;
+        schema::JsonS::toData(pipe.contextData(), json);
+        Var response;
+        service::executeNodeRequest(pipe, session, [&](const Data& reply) {
+            response = schema::VarS::fromNode(&reply);
+        });
+        return response;
+    };
+    for (auto json : {R"({"id":3,"batch":{},"async":true})", R"({"id":3,"batch":null})",
+                      R"({"id":3,"batch":1})", R"({"id":3,"batch":{"a":{"op":"get"}}})"}) {
+        auto reply = request(json).toDict();
+        VE_ASSERT_EQ(reply["id"].toInt(), 3);
+        VE_ASSERT_EQ(reply["code"].toInt(), -2);
+        VE_ASSERT(!reply.has("accepted") && !reply.has("batch") && !reply.has("data"));
     }
+    auto empty = request(R"({"batch":[]})").toDict();
+    VE_ASSERT(empty["data"].isList() && empty["data"].isEmpty());
+    auto invalid = request(R"({"batch":[{"op":"set","params":{"path":"x","value":1}},{"cmd":"missing"}]})").toDict();
+    VE_ASSERT_EQ(invalid["code"].toInt(), -3);
+    VE_ASSERT(!root.find("x") && !invalid.has("data"));
+    auto failed = request(R"({"batch":[{"op":"set","params":{"path":"x","value":2}},{"cmd":"_test.batch.fail"},{"op":"erase","params":{"path":"x"}}]})").toDict();
+    VE_ASSERT_EQ(root.get("x").toInt(), 2);
+    VE_ASSERT_EQ(failed["code"].toInt(), -9);
+    VE_ASSERT_EQ(failed["data"].toDict()["reason"].toString(), std::string("busy"));
+    auto missing = request(R"({"batch":[{"op":"get","params":{"path":"x"}},{"op":"get","params":{"path":"missing"}}]})").toDict();
+    VE_ASSERT_EQ(missing["code"].toInt(), -3);
+    VE_ASSERT(!missing.has("data"));
+}
 
-    pipe.sync();
-    return service::finalizeReply(pipe);
+VE_TEST(data_batch_failure_on_worker_returns_only_failed_output)
+{
+    EventLoop worker("test.batch.fail");
+    VE_ASSERT(worker.start());
+    Data* bound = command::reg("_test.batch.worker_fail", [](Data*, Data* out) {
+        out->set("reason", "busy");
+        return Result::fail(-9, "failed");
+    }, {}, &worker);
+
+    Data root;
+    auto session = std::make_shared<service::Session>(&root, &root);
+    for (bool background : {false, true}) {
+        Pipeline pipe;
+        VE_ASSERT(schema::JsonS::toData(pipe.contextData(), R"({"id":7,"batch":[
+            {"op":"set","params":{"path":"x","value":1}},
+            {"cmd":"_test.batch.worker_fail"},
+            {"op":"erase","params":{"path":"x"}}
+        ]})"));
+        pipe.contextData()->set("async", background);
+        std::promise<Var> done;
+        auto final_reply = done.get_future();
+        int accepted = 0;
+        service::executeNodeRequest(pipe, session, [&](const Data& reply) {
+            if (reply.get("accepted").toBool()) ++accepted;
+            else done.set_value(schema::VarS::fromNode(&reply));
+        });
+        VE_ASSERT(final_reply.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        auto reply = final_reply.get().toDict();
+        session->waitAsync();
+        VE_ASSERT_EQ(accepted, background ? 1 : 0);
+        VE_ASSERT_EQ(reply["id"].toInt(), 7);
+        VE_ASSERT_EQ(reply["code"].toInt(), -9);
+        VE_ASSERT_EQ(reply["data"].toDict().value("reason").toString(), std::string("busy"));
+        VE_ASSERT_EQ(root.get("x").toInt(), 1);
+    }
+    worker.stop();
+    bound->remove("loop");
 }
 
 VE_TEST(data_async_batch_dispatches_registered_and_default_loops)
@@ -136,6 +188,10 @@ VE_TEST(data_foreground_batch_preserves_each_command_loop)
         out->set("value", 2);
         return Result::ok();
     });
+    auto local = command::reg("_test.node.batch_local", [](Data*, Data* out) {
+        out->set("value", 3);
+        return Result::ok();
+    }, {}, &connection);
     Data root;
     auto session = std::make_shared<service::Session>(&root, &root);
     std::promise<std::string> completed;
@@ -144,7 +200,7 @@ VE_TEST(data_foreground_batch_preserves_each_command_loop)
         Pipeline pipe;
         schema::JsonS::toData(pipe.contextData(), R"({"batch":[
             {"cmd":"_test.node.batch_bound"},{"cmd":"_test.node.batch_unbound"},
-            {"cmd":"_test.node.batch_bound"}
+            {"cmd":"_test.node.batch_local"},{"cmd":"_test.node.batch_bound"}
         ]})");
         service::executeNodeRequest(pipe, session, [&](const Data& reply) {
             completed.set_value(schema::fromData<schema::JsonS>(&reply, schema::JsonS::compact()));
@@ -155,15 +211,17 @@ VE_TEST(data_foreground_batch_preserves_each_command_loop)
     connection.stop();
     worker.stop();
     bound->remove("loop");
+    local->remove("loop");
     VE_ASSERT(!wrong_loop.load());
     VE_ASSERT_EQ(reply.get("code").toInt(-1), 0);
-    VE_ASSERT_EQ(reply.find("data")->count(), 3);
+    VE_ASSERT_EQ(reply.find("data")->count(), 4);
     VE_ASSERT_EQ(reply.find("data")->child(1)->get("value").toInt(), 2);
+    VE_ASSERT_EQ(reply.find("data")->child(2)->get("value").toInt(), 3);
 }
 
 VE_TEST(data_dispatch_get_set_and_children) {
     Data root("root");
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     // set
     {
@@ -171,7 +229,7 @@ VE_TEST(data_dispatch_get_set_and_children) {
         pipe.contextData()->set("op", "set");
         pipe.contextData()->at("params")->set("path", "a/value");
         pipe.contextData()->at("params")->at("value")->set(Var(42));
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         VE_ASSERT_EQ(root.find("a/value")->getInt(), 42);
     }
@@ -181,7 +239,7 @@ VE_TEST(data_dispatch_get_set_and_children) {
         Pipeline pipe;
         pipe.contextData()->set("op", "get");
         pipe.contextData()->at("params")->set("path", "a/value");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         VE_ASSERT_EQ(pipe.contextData()->get("data/value").toInt(), 42);
     }
@@ -191,7 +249,7 @@ VE_TEST(data_dispatch_get_set_and_children) {
         Pipeline pipe;
         pipe.contextData()->set("op", "children");
         pipe.contextData()->at("params")->set("path", "a");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         Data* children = pipe.contextData()->find("data/children");
         VE_ASSERT(children != nullptr);
@@ -201,17 +259,62 @@ VE_TEST(data_dispatch_get_set_and_children) {
     }
 }
 
+VE_TEST(data_dispatch_set_replaces_values_and_push_merges_children) {
+    Data root;
+    auto session = std::make_shared<service::Session>(&root, &root);
+    auto execute = [&](const std::string& request) {
+        Pipeline pipe;
+        VE_ASSERT(schema::JsonS::toData(pipe.contextData(), request));
+        Var reply;
+        auto result = service::executeNodeRequest(pipe, session, [&](const Data& response) {
+            reply = schema::VarS::fromNode(&response);
+        });
+        VE_ASSERT(result.isSuccess());
+        return reply;
+    };
+
+    Data* target = root.at("target");
+    for (std::string value : {"null", R"("")", "[]", "{}", "false", "0",
+                              R"([1,2,null,{"_key":"x"},["y"]])"}) {
+        target->set(42);
+        execute(R"({"op":"set","params":{"path":"target","value":)" + value + "}}");
+        const Var expected = impl::json::parse(value);
+        VE_ASSERT(target->empty());
+        VE_ASSERT(target->get() == expected);
+        auto reply = execute(R"({"op":"get","params":{"path":"target"}})");
+        const auto data = reply.toDict().value("data").toDict();
+        VE_ASSERT(data.has("value"));
+        VE_ASSERT(data.value("value") == expected);
+    }
+
+    execute(R"({"op":"push","params":{"path":"target","tree":{"x":42,"keep":7}}})");
+    execute(R"({"op":"set","params":{"path":"target","value":{"x":null,"added":[]}}})");
+    VE_ASSERT(target->find("x") && target->get("x").isNull());
+    VE_ASSERT(target->get("added").isList());
+    VE_ASSERT_EQ(target->get("keep").toInt(), 7);
+    execute(R"({"op":"push","params":{"path":"target","tree":{"x":{}},"remove":true}})");
+    VE_ASSERT(target->get("x").isDict());
+    VE_ASSERT(!target->find("keep") && !target->find("added"));
+    execute(R"({"op":"push","params":{"path":"items","tree":[1,2]}})");
+    VE_ASSERT_EQ(root.find("items")->count(), 2);
+
+    // An object can have anonymous children and still contain named fields.
+    execute(R"({"op":"set","params":{"path":"mixed","value":{"":[1],"a":2}}})");
+    VE_ASSERT_EQ(root.get("mixed/a").toInt(), 2);
+    VE_ASSERT_EQ(root.get("mixed/#0").toInt(), 1);
+}
+
 VE_TEST(data_dispatch_meta) {
     Data root;
     root.at("items")->set(7);
     root.at("items")->append("a");
     root.at("items")->append();
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "meta");
     pipe.contextData()->at("params")->set("path", "items");
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     Data* data = pipe.contextData()->find("data");
     VE_ASSERT_EQ(data->count(), 2);
@@ -226,7 +329,7 @@ VE_TEST(data_dispatch_children_value_meta_match_get_meta) {
     parent->append()->set("anonymous");
     parent->append("item");
     parent->child(2)->append("nested");
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "children");
@@ -234,7 +337,7 @@ VE_TEST(data_dispatch_children_value_meta_match_get_meta) {
     params->set("path", "items");
     params->set("value", true);
     params->set("meta", true);
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
 
     Data* list = pipe.contextData()->find("data/children");
     VE_ASSERT_EQ(list->count(), 3);
@@ -256,7 +359,7 @@ VE_TEST(data_dispatch_children_bounds) {
     root.append("first")->set(1);
     root.append("second")->set(2);
     root.append("third")->set(3);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
     struct Range { int offset, limit, count; const char* key; };
     for (auto range : {Range{0, -1, 3, "first"}, {-1, 1, 1, "third"}, {1, 9, 2, "second"},
                        {0, 0, 0, nullptr}, {3, 1, 0, nullptr}, {-4, 1, 0, nullptr}}) {
@@ -264,7 +367,7 @@ VE_TEST(data_dispatch_children_bounds) {
         pipe.contextData()->set("op", "children");
         pipe.contextData()->at("params")->set("offset", range.offset);
         pipe.contextData()->at("params")->set("limit", range.limit);
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         Data* list = pipe.contextData()->find("data/children");
         VE_ASSERT_EQ(list ? list->count() : 0, range.count);
         if (range.key) VE_ASSERT_EQ(list->child(0)->get("key").toString(), range.key);
@@ -275,7 +378,7 @@ VE_TEST(data_dispatch_children_same_name_window) {
     Data root;
     Data* parent = root.append("items");
     for (int i = 0; i < 1000; ++i) parent->append(i % 2 ? "" : "item")->set(i);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
     struct Range { int offset, limit, count; const char* key; };
     for (auto range : {Range{-2, 2, 2, "item#499"}, {501, 1, 1, "#501"}, {0, 0, 0, nullptr}, {-1001, 1, 0, nullptr}}) {
         Pipeline pipe;
@@ -284,7 +387,7 @@ VE_TEST(data_dispatch_children_same_name_window) {
         params->set("path", "items");
         params->set("offset", range.offset);
         params->set("limit", range.limit);
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         Data* list = pipe.contextData()->find("data/children");
         VE_ASSERT_EQ(list ? list->count() : 0, range.count);
         if (!range.key) continue;
@@ -296,13 +399,13 @@ VE_TEST(data_dispatch_children_same_name_window) {
 
 VE_TEST(data_dispatch_read_options_do_not_create_missing_paths) {
     Data root;
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
     for (const char* op : {"meta", "children", "pull"}) {
         Pipeline pipe;
         pipe.contextData()->set("op", op);
         pipe.contextData()->at("params")->set("path", "missing/#5");
         pipe.contextData()->at("params")->set("format", "xml");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(), service::ERR_NOT_FOUND);
         VE_ASSERT_EQ(root.count(), 0);
     }
@@ -312,7 +415,7 @@ VE_TEST(data_dispatch_batch) {
     Data root("root");
     root.set("one", 1);
     root.set("two", 2);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     Data* batch = pipe.contextData()->at("batch");
@@ -325,7 +428,7 @@ VE_TEST(data_dispatch_batch) {
     item2->set("op", "get");
     item2->at("params")->set("path", "two");
 
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     Data* data = pipe.contextData()->find("data");
     VE_ASSERT(data != nullptr);
@@ -336,12 +439,12 @@ VE_TEST(data_dispatch_batch) {
 
 VE_TEST(data_dispatch_subscribe_unsupported_without_send) {
     Data root("root");
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "subscribe");
     pipe.contextData()->at("params")->set("path", "a");
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT(pipe.contextData()->get("code").toInt(0) < 0);
 }
 
@@ -350,12 +453,12 @@ VE_TEST(data_dispatch_pull_full) {
     root.set("a/x", 1);
     root.set("a/y", 2);
     root.set("a/deep/z", 3);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "pull");
     pipe.contextData()->at("params")->set("path", "a");
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     Data* tree = pipe.contextData()->find("data/tree");
     VE_ASSERT(tree != nullptr);
@@ -368,13 +471,13 @@ VE_TEST(data_dispatch_pull_depth) {
     Data root("root");
     root.set("a/x", 1);
     root.set("a/deep/z", 3);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "pull");
     pipe.contextData()->at("params")->set("path", "a");
     pipe.contextData()->at("params")->set("depth", int64_t(1));
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     Data* tree = pipe.contextData()->find("data/tree");
     VE_ASSERT(tree != nullptr);
@@ -388,14 +491,14 @@ VE_TEST(data_dispatch_pull_native_text) {
     Data* doc = root.append("doc");
     doc->append("item")->set("first");
     doc->child(0)->append("nested")->set(42);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
     Pipeline pipe;
     pipe.contextData()->set("op", "pull");
     Data* params = pipe.contextData()->at("params");
     params->set("path", "doc");
     params->set("format", "xml");
     params->set("depth", 1);
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(), 0);
     VE_ASSERT_EQ(pipe.contextData()->get("data/format").toString(), "xml");
     const std::string text = pipe.contextData()->get("data/text").toString();
@@ -406,26 +509,26 @@ VE_TEST(data_dispatch_pull_native_text) {
 
 VE_TEST(data_dispatch_pull_unknown_and_binary_text_format) {
     Data root;
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
     for (const char* format : {"missing", "bin"}) {
         Pipeline pipe;
         pipe.contextData()->set("op", "pull");
         pipe.contextData()->at("params")->set("format", format);
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT(pipe.contextData()->get("code").toInt() < 0);
     }
 }
 
 VE_TEST(data_dispatch_push) {
     Data root("root");
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "push");
     pipe.contextData()->at("params")->set("path", "b");
     pipe.contextData()->at("params")->at("tree")->set("x", 10);
     pipe.contextData()->at("params")->at("tree")->set("y", 20);
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     VE_ASSERT_EQ(root.get("b/x").toInt(), 10);
     VE_ASSERT_EQ(root.get("b/y").toInt(), 20);
@@ -440,7 +543,7 @@ VE_TEST(data_dispatch_push_flags) {
         target->set(7);
         int changes = 0;
         target->onChanged(&root, [&] { ++changes; });
-        service::Session session(&root, &root);
+        auto session = std::make_shared<service::Session>(&root, &root);
 
         Pipeline pipe;
         pipe.contextData()->set("op", "push");
@@ -455,7 +558,7 @@ VE_TEST(data_dispatch_push_flags) {
         tree->set(7);
         tree->set("existing", 10);
         tree->set("added", 20);
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
 
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         VE_ASSERT_EQ(root.get("b/existing").toInt(), (flags & Data::COPY_REPLACE) ? 10 : 1);
@@ -469,7 +572,7 @@ VE_TEST(data_dispatch_push_boolean_options) {
     Data root("root");
     root.set("b/existing", 1);
     root.set("b/stale", 2);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     Pipeline pipe;
     pipe.contextData()->set("op", "push");
@@ -481,7 +584,7 @@ VE_TEST(data_dispatch_push_boolean_options) {
     params->set("update", true);
     params->at("tree")->set("existing", 10);
     params->at("tree")->set("added", 20);
-    runEnvelope(&session, pipe);
+    runEnvelope(session, pipe);
 
     VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     VE_ASSERT_EQ(root.get("b/existing").toInt(), 1);
@@ -494,7 +597,7 @@ VE_TEST(data_dispatch_watch_with_session_pushes) {
     root.set("watch/me", 1);
 
     std::string lastPush;
-    service::Session session(&root, &root, [&](const Var& msg) {
+    auto session = std::make_shared<service::Session>(&root, &root, [&](const Var& msg) {
         lastPush = impl::json::stringify(msg);
     });
 
@@ -503,7 +606,7 @@ VE_TEST(data_dispatch_watch_with_session_pushes) {
         Pipeline pipe;
         pipe.contextData()->set("op", "subscribe");
         pipe.contextData()->at("params")->set("path", "watch/me");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     }
 
@@ -523,7 +626,7 @@ VE_TEST(data_dispatch_watch_with_session_pushes) {
         Pipeline pipe;
         pipe.contextData()->set("op", "unsubscribe");
         pipe.contextData()->at("params")->set("path", "watch/me");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     }
 
@@ -547,7 +650,7 @@ VE_TEST(data_subscribe_uses_signal_value_for_shallow_or_leaf) {
                 });
 
                 std::vector<std::string> pushes;
-                service::Session session(&root, &root, [&](const Var& msg) {
+                auto session = std::make_shared<service::Session>(&root, &root, [&](const Var& msg) {
                     pushes.push_back(impl::json::stringify(msg));
                 });
                 Pipeline pipe;
@@ -556,7 +659,7 @@ VE_TEST(data_subscribe_uses_signal_value_for_shallow_or_leaf) {
                 params->set("path", "watched");
                 params->set("depth", depth);
                 params->set("once", once);
-                runEnvelope(&session, pipe);
+                runEnvelope(session, pipe);
                 VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
 
                 target->set("snapshot");
@@ -593,13 +696,13 @@ VE_TEST(data_subscribe_preserves_signal_value_types) {
             target->silent(false);
         });
         std::string push;
-        service::Session session(&root, &root, [&](const Var& msg) {
+        auto session = std::make_shared<service::Session>(&root, &root, [&](const Var& msg) {
             push = impl::json::stringify(msg);
         });
         Pipeline pipe;
         pipe.contextData()->set("op", "subscribe");
         pipe.contextData()->at("params")->set("path", "watched");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
 
         target->set(value);
         Var event = impl::json::parse(push);
@@ -618,18 +721,18 @@ VE_TEST(data_subscribe_manual_trigger_keeps_current_value) {
         old_v = ov;
     });
     std::string push;
-    service::Session session(&root, &root, [&](const Var& msg) {
+    auto session = std::make_shared<service::Session>(&root, &root, [&](const Var& msg) {
         push = impl::json::stringify(msg);
     });
     Pipeline subscribe;
     subscribe.contextData()->set("op", "subscribe");
     subscribe.contextData()->at("params")->set("path", "watched");
-    runEnvelope(&session, subscribe);
+    runEnvelope(session, subscribe);
 
     Pipeline trigger;
     trigger.contextData()->set("op", "trigger");
     trigger.contextData()->at("params")->set("path", "watched");
-    runEnvelope(&session, trigger);
+    runEnvelope(session, trigger);
     VE_ASSERT_EQ(trigger.contextData()->get("code").toInt(-1), 0);
     Data event;
     schema::toData<schema::JsonS>(&event, push);
@@ -643,7 +746,7 @@ VE_TEST(data_session_disconnect_isolated_from_subscriber) {
     root.set("watch/me", 1);
 
     std::string subscriberPush;
-    service::Session subscriber(&root, &root, [&](const Var& msg) {
+    auto subscriber = std::make_shared<service::Session>(&root, &root, [&](const Var& msg) {
         subscriberPush = impl::json::stringify(msg);
     });
 
@@ -651,19 +754,19 @@ VE_TEST(data_session_disconnect_isolated_from_subscriber) {
         Pipeline pipe;
         pipe.contextData()->set("op", "subscribe");
         pipe.contextData()->at("params")->set("path", "watch/me");
-        runEnvelope(&subscriber, pipe);
+        runEnvelope(subscriber, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     }
 
     std::string disconnectedPush;
     {
-        service::Session disconnectedClient(&root, &root, [&](const Var& msg) {
+        auto disconnectedClient = std::make_shared<service::Session>(&root, &root, [&](const Var& msg) {
             disconnectedPush = impl::json::stringify(msg);
         });
         Pipeline pipe;
         pipe.contextData()->set("op", "subscribe");
         pipe.contextData()->at("params")->set("path", "watch/me");
-        runEnvelope(&disconnectedClient, pipe);
+        runEnvelope(disconnectedClient, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
     }
 
@@ -690,14 +793,14 @@ VE_TEST(data_protocol_reorder_op) {
     lst->connect<Data::DATA_REMOVED>(lst, [&](const std::string&, int) { ++removed; });
     lst->onReordered(lst, [&]() { ++reordered; });
 
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     // 1. Reorder by keys array (including duplicate keys a#1, a#0)
     {
         Pipeline pipe;
         schema::JsonS::toData(pipe.contextData(),
             R"({"op":"reorder","params":{"path":"list","order":["a#1","a#0","b","c"]}})");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         VE_ASSERT_EQ(pipe.contextData()->get("data/path").toString(), std::string("list"));
         VE_ASSERT(pipe.contextData()->get("data/changed").toBool(false));
@@ -713,7 +816,7 @@ VE_TEST(data_protocol_reorder_op) {
         Pipeline pipe;
         schema::JsonS::toData(pipe.contextData(),
             R"({"op":"reorder","params":{"path":"list","from":0,"to":-1}})");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         VE_ASSERT(pipe.contextData()->get("data/changed").toBool(false));
         VE_ASSERT(lst->ls() == Strings({"a#0", "b", "c", "a#1"}));
@@ -726,7 +829,7 @@ VE_TEST(data_protocol_reorder_op) {
         Pipeline pipe;
         schema::JsonS::toData(pipe.contextData(),
             R"({"op":"reorder","params":{"path":"list","from":1,"to":1}})");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         VE_ASSERT(!pipe.contextData()->get("data/changed").toBool(true));
         VE_ASSERT_EQ(reordered, 2);
@@ -737,14 +840,14 @@ VE_TEST(data_protocol_reorder_op) {
         Pipeline pipe;
         schema::JsonS::toData(pipe.contextData(),
             R"({"op":"reorder","params":{"path":"list","from":0,"to":99}})");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), service::ERR_INVALID);
     }
     {
         Pipeline pipe;
         schema::JsonS::toData(pipe.contextData(),
             R"({"op":"reorder","params":{"path":"nope","from":0,"to":1}})");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), service::ERR_NOT_FOUND);
     }
 }
@@ -752,14 +855,14 @@ VE_TEST(data_protocol_reorder_op) {
 VE_TEST(data_protocol_empty_children_array_and_error_payload_preserved) {
     Data root("root");
     root.set("leaf", 1);
-    service::Session session(&root, &root);
+    auto session = std::make_shared<service::Session>(&root, &root);
 
     // 1. op::children on empty/leaf node serializes children as [] (not null).
     {
         Pipeline pipe;
         pipe.contextData()->set("op", "children");
         pipe.contextData()->at("params")->set("path", "leaf");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         std::string json = schema::fromNode<schema::JsonS>(pipe.contextData(), schema::JsonS::compact());
         VE_ASSERT(json.find("\"children\": []") != std::string::npos);
@@ -778,7 +881,7 @@ VE_TEST(data_protocol_empty_children_array_and_error_payload_preserved) {
     {
         Pipeline pipe;
         pipe.contextData()->set("cmd", "_test.fail_with_data");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), -1);
         VE_ASSERT_EQ(pipe.contextData()->get("message").toString(), std::string("process exited"));
         VE_ASSERT(pipe.contextData()->find("data") != nullptr);
@@ -788,7 +891,7 @@ VE_TEST(data_protocol_empty_children_array_and_error_payload_preserved) {
     {
         Pipeline pipe;
         pipe.contextData()->set("cmd", "_test.fail_empty");
-        runEnvelope(&session, pipe);
+        runEnvelope(session, pipe);
         VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), -1);
         VE_ASSERT(pipe.contextData()->find("data") == nullptr);
     }
@@ -809,7 +912,7 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
     const auto publisherTid = std::this_thread::get_id();
 
     {
-        service::Session session(&root, &root, [&](const Var& ev) {
+        auto session = std::make_shared<service::Session>(&root, &root, [&](const Var& ev) {
             if (loop::current() != &connLoop || std::this_thread::get_id() == publisherTid) {
                 wrongThread.store(true, std::memory_order_relaxed);
             }
@@ -819,14 +922,14 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
             }
             cv.notify_all();
         });
-        session.event_loop = &connLoop;
+        session->event_loop = &connLoop;
 
         // Subscribe to leaf value
         {
             Pipeline pipe;
             pipe.contextData()->set("op", "subscribe");
             pipe.contextData()->at("params")->set("path", "sensor/temp");
-            runEnvelope(&session, pipe);
+            runEnvelope(session, pipe);
             VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         }
         // Subscribe to subtree with depth=1
@@ -835,7 +938,7 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
             pipe.contextData()->set("op", "subscribe");
             pipe.contextData()->at("params")->set("path", "sensor");
             pipe.contextData()->at("params")->set("depth", 1);
-            runEnvelope(&session, pipe);
+            runEnvelope(session, pipe);
             VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
         }
 

@@ -6,13 +6,13 @@
 
 ## Registry & Discovery (`/ve/factory/{name}` + `asset:/ve/factory/{name}`)
 
-- Every command is registered under a dot-separated key (e.g. `robot.arm.move`), projected onto the global `Data` tree at `/ve/factory/cmd/robot/arm/move` (`.` -> `/`) holding only the live `Var::CALLABLE` and optional target `Loop*`.
-- Command **instructions are immutable** and live in the mirrored read-only `Asset` namespace `asset:/ve/factory/{name}` (`Factory::mount(pack)` / `Factory::mount("plugin", pack)`), never mutating `/ve/factory/{name}`:
+- **C++** registers a callable and optional target loop in `Data`. The key `robot.arm.move` maps to `/ve/factory/cmd/robot/arm/move`. Mount an immutable instruction shard in `Asset` with `Factory::mount(pack)` or `Factory::mount("plugin", pack)`. The [plugin example](../examples/plugin/job.cpp) mounts [job.json](../examples/plugin/res/job.json) under `job`.
   - `<key>/instruction/description` — one-line summary
   - `<key>/instruction/usage` — optional CLI usage line (otherwise synthesized from `input_schema`)
   - `<key>/instruction/input_schema` / `output_schema` — JSON Schema (local `$ref` such as `#/definitions/...` resolves strictly against the enclosing `Asset` shard root, isolating plugins from one another)
   - Because registration (`Data`) and documentation (`Asset`) are separated, registering callables and mounting JSON instruction shards work in any order without clobbering `Var::CALLABLE`.
-- HTTP (`/cmd`, `/a/ve/factory/...`), WebSocket, TCP/UDP, Terminal REPL (`help`, `asset`), and remote `NodeClient` peers discover commands uniformly via `command::withInstruction` / `op::describe` without a separate IDL or code generator.
+- **Python and JavaScript** store the handler in the registry and expose live instruction metadata under `ve/factory/cmd/<path>/instruction` in the registry's Data tree.
+- All three servers expose `op: "commands"`, `op: "describe"` and HTTP `GET /cmd/<name>` for discovery. A C++ reader can use `command::withInstruction` to keep the Asset shard alive during a read.
 
 ---
 
@@ -62,5 +62,13 @@ The service layer exposes both Node operations and registered commands uniformly
 | Terminal REPL | `TerminalReplServer`, `TerminalStdioClient`, `TerminalTcpClient` (`terminal_service.h`) | Interactive shell (`ls`, `cd`, `get`, `set`, `run`, ...) over stdio or TCP |
 
 Remote clients choose between two layers:
-- **`veservice`** (lightweight protocol client in JS/Python): stateless request/reply, throws native language errors on `code != 0`.
-- **`ve.rpc` / `NodeClient`**: mirrors remote commands into local `CommandRegistry`, syncs subscribed `Data` subtrees, mounts remote `Asset` shards, and returns `Result` objects without throwing.
+- **`veservice`** (lightweight protocol client in JS/Python): stateless request/reply, throws native language errors on `code < 0`. Use `send` to inspect the complete envelope.
+- **`ve.rpc` / `NodeClient`**: mirrors remote commands into local `CommandRegistry`, syncs subscribed `Data` subtrees, mounts remote `Asset` shards, and returns a `Result` for command replies. Transport errors and timeouts can still raise exceptions.
+
+### Request behavior
+
+- `set` writes a scalar or array as the node value. An object is merged by key with `COPY_DEFAULT`. Use `push` to import an array as child nodes or to select copy flags. In particular, `push` with `remove: true` also removes unmatched children.
+- Use an object for named command parameters or an array for positional arguments. Python expands the array as `fn(*args)`, JavaScript passes it to the handler as one array, and C++ exposes its elements as anonymous children of the input node. This applies to `POST /command/<name>` and to `params` inside a command envelope.
+- A batch must be an array. Servers validate every operation and command name before execution or async acceptance. An empty batch returns `data: []`. Execution stops at the first failure and returns that step's error and optional data. Earlier writes remain in effect. In Python and JavaScript, `NodeClient.batch` returns the results array on success and raises an exception with `code` and `data` on a negative reply.
+- WebSocket clients can wait for the final reply after `accepted: true`. HTTP returns only the acknowledgement for an async request. A timeout or lost connection can leave the outcome unknown. The Python HTTP client does not replay the POST.
+- To call the same C++ `BinTcpClient` synchronously from a callback, pass a running worker loop to `callAsync(request, callback, timeoutMs, &worker)` or `onNotify(callback, &worker)`. The default callback runs on the I/O thread that handles replies and timeouts. On that thread, chain `callAsync`. A synchronous `call` logs a warning and returns `false` before sending.

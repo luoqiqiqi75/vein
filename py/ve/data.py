@@ -1032,8 +1032,7 @@ class Data:
                     assert dst_child is not None
                 dst_child.copy(src_child, copy_flags, next_depth)
 
-        strict = do_replace and do_remove
-        if self._value is None or (do_replace and (strict or _is_empty_value(self._value) or not _is_empty_value(other._value))):
+        if do_replace or self._value is None:
             if do_update:
                 self.update(other._value)
             else:
@@ -1376,14 +1375,6 @@ class Data:
 
     def __str__(self) -> str:
         return self.dump(depth=2)
-
-
-def _is_empty_value(val: Any) -> bool:
-    if val is None:
-        return True
-    if isinstance(val, (str, bytes, bytearray, memoryview, list, dict)):
-        return len(val) == 0
-    return False
 
 
 def _native_to_data(name: str, obj: Any) -> Data:

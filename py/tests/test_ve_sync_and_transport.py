@@ -132,6 +132,7 @@ def test_fastapi_http_and_ws_adapter() -> None:
     assert client.post("/cmd/robot.set_mode", json={"mode": "auto"}).status_code == 405
 
     assert client.get("/command/robot.set_mode").json()["data"]["name"] == "robot.set_mode"
+    assert client.post("/command/robot.set_mode", json=["idle"]).json()["data"] == {"mode": "idle"}
     res = client.post("/command/robot.set_mode", json={"mode": "auto"}).json()
     assert res["code"] == 0
     assert res["data"] == {"mode": "auto"}
@@ -559,7 +560,10 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         unsub = client.data().at("runtime/connected").on_changed(lambda ev: states.append(ev.value))
         unsub_phase = client.data().at("runtime/state").on_changed(lambda ev: phases.append(ev.value))
 
+        opened = []
+
         async def _fake_open(self, _url: str):
+            opened.append(_url)
             return _FakeWs()
 
         monkeypatch.setattr(AsyncVeClient, "_open_socket", _fake_open)
@@ -586,6 +590,22 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
 
         assert await client.push("robot/extra", {"x": 7}) is None
         assert server_root.get("robot/extra/x") == 7
+        await client.set("robot/extra", {"added": [], "value": 42})
+        await client.set("robot/extra", {"value": None})
+        expected = {"x": 7, "added": [], "value": None}
+        assert server_root.at("robot/extra").to_native() == expected
+        assert client_root.at("robot/extra").to_native() == expected
+        await client.push("robot/extra", {"added": {}, "value": ""}, remove=True)
+        expected = {"added": {}, "value": ""}
+        assert server_root.at("robot/extra").to_native() == expected
+        assert client_root.at("robot/extra").to_native() == expected
+        for value in ([1, 2], [], None, "", False, 0):
+            await client.set("sample", value)
+            assert await client.get("sample") == value
+            assert client_root.get("sample") == value
+        await client.push("", 0, replace=False)
+        assert server_root.get() == 0 and client_root.get() == 0
+        assert client.data().get("runtime/connected")
 
         assert await client.trigger("robot/mode") is True
         assert await client.erase("robot/extra") is True
@@ -598,7 +618,112 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         unsub()
         unsub_phase()
 
+        from ve import Result
+        server_cmd.reg("sum", lambda x, y: x + y)
+        server_cmd.reg("busy", lambda: Result.fail("busy", -9, {"retry": 2}))
+        await client.connect()
+        assert (await client.registry.run("sum", [2, 3])).data == 5
+        assert await client.batch([]) == []
+        with pytest.raises(RuntimeError, match="busy") as failed:
+            await client.batch([{"cmd": "sum", "params": [2, 3]}, {"cmd": "busy"}])
+        assert failed.value.code == -9 and failed.value.data == {"retry": 2}
+        cfg = client.data().at("config")
+        cfg.update("url", "ws://intermediate/ws")
+        cfg.update("url", "wss://second/ws")
+        assert client.http_url == "https://second"
+        for _ in range(100):
+            await asyncio.sleep(0.001)
+            if opened[-1] == "wss://second/ws" and client.connected:
+                break
+        assert opened[-1] == "wss://second/ws"
+        assert "ws://intermediate/ws" not in opened
+        assert client.connected and client.data().get("runtime/connected")
+
+        requests = []
+        def capture(method, path, *_args):
+            requests.append((method, path))
+            return b"10"
+
+        monkeypatch.setattr(client, "_http_request_sync", capture)
+        assert await client.fetch_data("items/#1/v") == 10
+        await client.unmount_remote_asset("catalog/q?#2")
+        assert requests == [("GET", "/d/items/%231/v"), ("DELETE", "/asset/catalog/q%3F%232")]
+        # Even an override matching the current default must stay fixed.
+        cfg.update("http_url", "https://second")
+        cfg.update("url", "ws://third/ws")
+        assert client.http_url == "https://second"
+        cfg.update("http_url", "")
+        assert client.http_url == "http://third"
+        # Closing before the queued URL switch runs must not resurrect it.
+        await client.close()
+        await asyncio.sleep(0.01)
+        assert opened[-1] == "wss://second/ws"
+        assert not client.connected and not client.data().get("runtime/connected")
+
     asyncio.run(_run())
+
+
+def test_url_switch_respects_retry_limit_and_manual_connect_resets_it():
+    import asyncio
+    from ve import NodeClient
+
+    async def run():
+        attempts = []
+        exhausted = asyncio.Event()
+        online = False
+
+        async def transport(url, body, timeout):
+            if url == "http://second/ve":
+                attempts.append(runtime.get("reconnect_attempts"))
+                if not online:
+                    raise ConnectionError("offline")
+            return b'{"code":0,"data":{"commands":[]}}'
+
+        root = Data("")
+        client = NodeClient("http://first", "test", root_getter=lambda: root,
+                            http_transport=transport, reconnect_ms=10, max_reconnect_attempts=2)
+        runtime = client.data().at("runtime")
+
+        def changed(ev):
+            if ev.value == "failed" and runtime.get("reconnect_attempts") == 2:
+                exhausted.set()
+
+        stop = runtime.at("state").on_changed(changed)
+        try:
+            await client.connect()
+            client.data().at("config").update("url", "http://second")
+            await asyncio.wait_for(exhausted.wait(), timeout=2)
+            assert attempts == [0, 1, 2] and not client.connected
+            online = True
+            await asyncio.gather(client.connect(), client.connect())
+            assert attempts == [0, 1, 2, 0] and client.connected
+        finally:
+            stop()
+            await client.close()
+
+    asyncio.run(run())
+
+
+def test_failed_mount_detaches_config_watcher(monkeypatch):
+    import asyncio
+    import ve
+    from veservice import AsyncVeClient
+
+    opened = []
+
+    async def fail(self, url):
+        opened.append(url)
+        raise ConnectionError("offline")
+
+    async def run():
+        monkeypatch.setattr(AsyncVeClient, "_open_socket", fail)
+        with pytest.raises(ConnectionError):
+            await ve.rpc.mount("broken", "ws://offline", reconnect=False)
+        ve.d("ve/client/node/broken/config/url").update("ws://other")
+        await asyncio.sleep(0.01)
+        assert opened == ["ws://offline"]
+
+    asyncio.run(run())
 
 
 def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> None:

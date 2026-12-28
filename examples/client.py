@@ -9,6 +9,17 @@ async def main():
     http_url = sys.argv[2] if len(sys.argv) > 2 else "http://127.0.0.1:12199"
     link = await ve.rpc.connect(ws_url, http_url=http_url, reconnect=False)
     try:
+        info = await link.describe("job.compute")
+        print("command", info["description"], info["input_schema"]["properties"]["x"])
+        result = await link.call("job.compute", [21], async_exec=True, timeout=5,
+                                 on_accepted=lambda: print("accepted"))
+        if not result.is_success():
+            raise RuntimeError(result.message)
+        print("computed", result.data["result"])
+        invalid = await link.call("job.compute", {"x": -1})
+        if invalid.is_error():
+            print("invalid input", invalid.code, invalid.data["field"])
+
         await link.pull("system")
         print("status", ve.d("system/status").get())
         await link.subscribe("system/tick", depth=0)

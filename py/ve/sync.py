@@ -131,12 +131,11 @@ class SyncHub:
 
     async def _execute_item(self, peer_id: Optional[str], item: Dict[str, Any]) -> Dict[str, Any]:
         params = item.get("params")
-        eff_params = params if isinstance(params, dict) else {}
         op = item.get("op")
         if isinstance(op, str) and op:
-            return self._handle_op(peer_id, op, eff_params)
+            return self._handle_op(peer_id, op, params if isinstance(params, dict) else {})
         cmd_name = str(item.get("cmd", ""))
-        result = await self._cmd.run_local(cmd_name, eff_params)
+        result = await self._cmd.run_local(cmd_name, params if isinstance(params, (dict, list)) else {})
         return result.to_dict()
 
     async def _execute_envelope(self, peer_id: Optional[str], msg: Dict[str, Any]) -> Dict[str, Any]:

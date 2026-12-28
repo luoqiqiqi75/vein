@@ -5,6 +5,7 @@
 #include "ve/core/asset.h"
 #include "ve/core/data.h"
 #include "ve/core/log.h"
+#include "export_children.h"
 
 #include <sstream>
 #include <algorithm>
@@ -109,7 +110,7 @@ static void exportNodeRecursive(const NodeT* d, std::ostringstream& oss, int par
 
     // Export children
     if (depth == 0) return;
-    for (const NodeT* child : *d) {
+    for (const NodeT* child : impl::exportChildren(d)) {
         if (!child) {
             continue;
         }
@@ -147,7 +148,7 @@ static std::string exportTreeImpl(const NodeT* d, bool auto_ignore, int depth)
 
     // Export children as headings
     if (depth == 0) return oss.str();
-    for (const NodeT* child : *d) {
+    for (const NodeT* child : impl::exportChildren(d)) {
         if (!child) {
             continue;
         }

@@ -50,11 +50,21 @@ Reading missing paths (`find`, `get`, `const at`) never mutates the tree; writin
 - **Copy / Merge semantics (`copy`)**: Syncs one subtree into another using bitflags:
   - `COPY_INSERT` — create missing keys
   - `COPY_REMOVE` — delete keys absent from source
-  - `COPY_REPLACE` — overwrite existing non-null values (otherwise fill nulls only)
+  - `COPY_REPLACE` — write the source value at every visited node, including the root. This includes null, empty strings, byte buffers, lists and dictionaries. Without this flag, only null targets are filled.
   - `COPY_UPDATE` — suppress `DATA_CHANGED` when value is unchanged
-  - Presets: `COPY_DEFAULT = INSERT | REPLACE`, `COPY_STRICT = DEFAULT | REMOVE`.
+  - `COPY_DEFAULT = INSERT | REPLACE` adds missing children and preserves unmatched destination children. `COPY_STRICT = COPY_DEFAULT | REMOVE` also deletes unmatched children.
+
+For example, copying `{"x": null, "new": []}` onto `{"x": 42, "keep": 7}` produces `{"x": null, "keep": 7, "new": []}` by default. Strict copy drops `keep`. Replacing a node's own value with null preserves its children unless removal is enabled. The same rules apply to `fromAsset` and `from_asset`.
+
+In C++, `Var::isNull()` is true only for `NONE`. `Var::isEmpty()` also recognizes an empty string, byte buffer, list or dictionary. Neither `0` nor `false` is empty. `Data::empty()` checks the child count independently of the node's value.
+
+For repeated named children, use `tag#1` to select the second occurrence. In a literal HTTP URL, write `/d/items/tag%231`. Pass the original path `items/tag#1` to `fetchData` or `fetch_data`. The SDK encodes each segment.
+
+In C++, range iteration over `Data` requires a stable child list. `children()` takes a snapshot of that list under a shared lock. The pointers remain non-owning, so synchronize removal or destruction separately. See [data_semantics.py](../examples/data_semantics.py) for change notifications and the two merge modes.
 
 ### Serialization Formats
+
+JSON and Var imports preserve the distinction between `null`, `[]` and `{}`. A container node stores an empty list or dictionary as its own value and its contents as children. This preserves the container type if its last child is removed. For objects, an explicit `_value` supplies the node's own value. When copying onto a node that holds a local callable, omit `COPY_REPLACE` if the callable should survive.
 
 `Data` converts bidirectionally with multiple formats through `schema` (`schema::fromData<F>` / `schema::toData<F>` in C++, `schema` modules in JS/Python) and a runtime format registry (`registerSchemaFormat` for plugin formats like YAML / QJson):
 

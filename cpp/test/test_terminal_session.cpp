@@ -258,6 +258,35 @@ VE_TEST(terminal_reorder_builtin_single_signal)
     VE_ASSERT_EQ(reordered, 2);
 }
 
+VE_TEST(terminal_navigation_boundaries_preserve_cursor)
+{
+    Data root;
+    root.set("a", 1);
+    root.set("b", 2);
+    VE_ASSERT(asset::mount("nav", Asset::fromData(&root)));
+    service::TerminalSession::Options options;
+    options.prompt_color = false;
+    service::TerminalSession session(&root, options);
+
+    for (const std::string prefix : {"", "asset:/nav"}) {
+        if (!prefix.empty()) {
+            session.execute("asset");
+            VE_ASSERT_EQ(session.execute("first"), std::string("not inside a mounted asset\n"));
+            VE_ASSERT_EQ(session.execute("cd nav"), std::string(""));
+        }
+        VE_ASSERT_EQ(session.execute("first"), std::string("-> a\n"));
+        VE_ASSERT_EQ(session.execute("prev"), std::string("  (no prev sibling)\n"));
+        VE_ASSERT_EQ(session.execute("last"), std::string("  (no children)\n"));
+        VE_ASSERT_EQ(session.execute("sibling -1"), std::string("no sibling at offset -1\n"));
+        VE_ASSERT_EQ(session.prompt(), prefix + "/a> ");
+        VE_ASSERT_EQ(session.execute("sibling 1"), std::string("-> b\n"));
+        VE_ASSERT_EQ(session.execute("next"), std::string("  (no next sibling)\n"));
+        VE_ASSERT_EQ(session.execute("first"), std::string("  (no children)\n"));
+        VE_ASSERT_EQ(session.prompt(), prefix + "/b> ");
+    }
+    asset::unmount("nav");
+}
+
 VE_TEST(terminal_asset_mode_switch_navigate_and_schema)
 {
     Data root("root");

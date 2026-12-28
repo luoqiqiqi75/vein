@@ -1464,7 +1464,7 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
                 const auto& nm = c->name();
                 const int overlap = nm.empty() ? 0 : seen[nm]++;
                 const Asset* match = nm.empty() ? src->child(i) : src->child(nm, overlap);
-                if (!match) remove(c);
+                if (!match || (nm.empty() && !match->name().empty())) remove(c);
             }
         }
 
@@ -1498,16 +1498,11 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
     }
 
     // 3. Own value (mirror Data::copy semantics)
-    const Var src_val = src->get();
-    const bool replace = flags::get(copy_flags, COPY_REPLACE);
-    const bool strict  = replace && flags::get(copy_flags, COPY_REMOVE);
-    const bool should_write = get().isNull()
-        || (replace && (strict || get().isEmpty() || !src_val.isEmpty()));
-    if (should_write) {
+    if (flags::get(copy_flags, COPY_REPLACE) || get().isNull()) {
         if (flags::get(copy_flags, COPY_UPDATE)) {
-            update(src_val);
+            update(src->get());
         } else {
-            set(src_val);
+            set(src->get());
         }
     }
     return this;

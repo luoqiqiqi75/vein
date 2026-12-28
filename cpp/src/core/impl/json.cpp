@@ -4,6 +4,7 @@
 #include "ve/core/impl/json.h"
 #include "ve/core/asset.h"
 #include "ve/core/data.h"
+#include "export_children.h"
 
 #include <simdjson.h>
 
@@ -122,17 +123,7 @@ static void varToJson(const Var& v, std::string& out, const JsonOpts& options)
     }
 }
 
-template<typename NodeT>
-static bool isIgnoredChild(const NodeT* child, const JsonOpts& options)
-{
-    return options.auto_ignore
-        && child
-        && !child->name().empty()
-        && child->name()[0] == '_';
-}
-
-// Emits `nl` between lines and indent-based padding only when `nl` is non-empty
-// (padding without line breaks would just bloat single-line output).
+// Emits a newline and padding only for multi-line output.
 template<typename NodeT>
 static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& options, int depth, int currentDepth)
 {
@@ -159,13 +150,7 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
         return;
     }
 
-    Vector<const NodeT*> visible_children;
-    visible_children.reserve(static_cast<std::size_t>(d->count()));
-    for (auto* child : *d) {
-        if (!isIgnoredChild(child, options))
-            visible_children.push_back(child);
-    }
-
+    const auto visible_children = impl::visibleChildren(d, options.auto_ignore);
     const int nch = visible_children.sizeAsInt();
 
     if (nch == 0) {
@@ -278,7 +263,10 @@ std::string exportTree(const Asset* a, const ExportOpts& opts)
 // Parse helpers (simdjson on-demand)
 // ============================================================================
 
-static Var domToVar(simdjson::ondemand::value val)
+// A scalar JSON document cannot be converted to ondemand::value. Read root
+// documents and nested values through their shared typed accessors instead.
+template<typename JsonValue>
+static Var domToVar(JsonValue&& val)
 {
     auto t = val.type().value();
     switch (t) {
@@ -315,7 +303,8 @@ static Var domToVar(simdjson::ondemand::value val)
     }
 }
 
-static void domToData(simdjson::ondemand::value val, Data* d);
+template<typename JsonValue>
+static void domToData(JsonValue&& val, Data* d);
 
 static void resetDataContent(Data* d)
 {
@@ -370,20 +359,11 @@ static void importObjectField(Data* d, const std::string& key, simdjson::ondeman
     auto* c = ensureSchemaChild(d, key);
     if (!c) return;
 
-    auto ct = child_val.type().value();
-    if (ct == simdjson::ondemand::json_type::array) {
-        c->set(Var(Var::ListV{}));
-        for (auto elem : child_val.get_array()) {
-            auto* slot = c->append();
-            domToData(elem.value(), slot);
-        }
-        return;
-    }
-
     domToData(child_val, c);
 }
 
-static void domToData(simdjson::ondemand::value val, Data* d)
+template<typename JsonValue>
+static void domToData(JsonValue&& val, Data* d)
 {
     auto t = val.type().value();
     if (t == simdjson::ondemand::json_type::object) {
@@ -414,30 +394,9 @@ Var parse(const std::string& json)
         simdjson::ondemand::parser parser;
         simdjson::padded_string padded(json);
         auto doc = parser.iterate(padded);
-        if (doc.error()) return Var();
-
-        simdjson::ondemand::value val;
-        auto err = doc.get_value().get(val);
-        if (!err) return domToVar(val);
-
-        // Fallback: simdjson ondemand may not support bare values
-        std::string s = json;
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.erase(s.begin());
-        while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
-        if (s.empty()) return Var();
-        if (s == "null") return Var();
-        if (s == "true") return Var(true);
-        if (s == "false") return Var(false);
-        if (s.front() == '"' && s.back() == '"' && s.size() >= 2) {
-            return Var(s.substr(1, s.size() - 2));
-        }
-        try {
-            if (s.find('.') != std::string::npos || s.find('e') != std::string::npos || s.find('E') != std::string::npos) {
-                return Var(std::stod(s));
-            }
-            return Var(static_cast<int64_t>(std::stoll(s)));
-        } catch (...) {}
-        return Var();
+        auto result = domToVar(doc.value());
+        if (!doc.at_end()) return Var{};
+        return result;
     } catch (...) {
         // simdjson's on-demand API may report malformed trailing structure via
         // exceptions from value()/iteration. Never let a third-party parser
@@ -448,26 +407,7 @@ Var parse(const std::string& json)
 
 bool importTree(Data* d, const std::string& json)
 {
-    if (!d || json.empty()) return false;
-
-    try {
-        simdjson::ondemand::parser parser;
-        simdjson::padded_string padded(json);
-        auto doc = parser.iterate(padded);
-        if (doc.error()) return false;
-
-        simdjson::ondemand::value val;
-        auto err = doc.get_value().get(val);
-        if (err) return false;
-
-        Data parsed("json_import");
-        parsed.silent(true);
-        domToData(val, &parsed);
-        d->copy(&parsed);
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return importTree(d, json, Data::COPY_DEFAULT);
 }
 
 bool importTree(Data* d, const std::string& json, int copy_flags)
@@ -478,15 +418,10 @@ bool importTree(Data* d, const std::string& json, int copy_flags)
         simdjson::ondemand::parser parser;
         simdjson::padded_string padded(json);
         auto doc = parser.iterate(padded);
-        if (doc.error()) return false;
-
-        simdjson::ondemand::value val;
-        auto err = doc.get_value().get(val);
-        if (err) return false;
-
         Data parsed("json_import");
         parsed.silent(true);
-        domToData(val, &parsed);
+        domToData(doc.value(), &parsed);
+        if (!doc.at_end()) return false;
         d->copy(&parsed, copy_flags);
         return true;
     } catch (...) {

@@ -1,6 +1,7 @@
 // test_data_management.cpp — insert, append, take, remove, clear, reserve, slices
 #include "ve_test.h"
 #include "ve/core/data.h"
+#include "ve/core/schema.h"
 
 #include <atomic>
 #include <thread>
@@ -487,6 +488,34 @@ VE_TEST(data_copy_auto_remove_judges_keys_strictly) {
     VE_ASSERT_EQ(dst.child(1)->getInt(), 5);
 }
 
+VE_TEST(data_copy_and_from_asset_remove_anonymous_keys_missing_in_object) {
+    Data src;
+    src.set("key", 3);
+    auto pack = Asset::fromData(&src);
+    VE_ASSERT(pack.valid());
+
+    for (bool from_asset : {false, true}) {
+        Data dst;
+        dst.append()->set(1);
+        dst.append()->set(2);
+        auto copy = [&](int flags) {
+            if (from_asset) dst.fromAsset(pack.root(), flags);
+            else dst.copy(&src, flags);
+        };
+
+        copy(Data::COPY_DEFAULT);
+        VE_ASSERT_EQ(dst.count(), 3);
+        VE_ASSERT_EQ(dst.child(0)->getInt(), 1);
+        VE_ASSERT_EQ(dst.child(1)->getInt(), 2);
+        auto* key = dst.child("key");
+        VE_ASSERT(key && key->getInt() == 3);
+
+        copy(Data::COPY_STRICT);
+        VE_ASSERT_EQ(dst.count(), 1);
+        VE_ASSERT_EQ(dst.child(0), key);
+    }
+}
+
 VE_TEST(data_copy_preserves_extra_children_when_auto_remove_false) {
     Data src("src");
     src.append("keep")->set(7);
@@ -704,50 +733,82 @@ VE_TEST(data_copy_without_replace_only_fills_null_values) {
     src.append("filled")->set(1);
     src.append("blank")->set(2);
     src.append("added")->set(3);
+    for (auto name : {"str", "bin", "list", "dict"}) src.set(name, 4);
+    auto pack = Asset::fromData(&src);
+    VE_ASSERT(pack.valid());
 
-    Data dst("dst");
-    dst.set(9);                     // non-null, survives
-    dst.append("filled")->set(-1);  // non-null, survives
-    dst.append("blank");            // null, gets filled
+    for (bool from_asset : {false, true}) {
+        Data dst("dst");
+        dst.set(9);
+        dst.set("filled", -1);
+        dst.append("blank");
+        dst.set("str", "");
+        dst.set("bin", Bytes{});
+        dst.set("list", Var::ListV{});
+        dst.set("dict", Var::DictV{});
 
-    dst.copy(&src, Data::COPY_INSERT);
+        if (from_asset) dst.fromAsset(pack.root(), Data::COPY_INSERT);
+        else dst.copy(&src, Data::COPY_INSERT);
 
-    VE_ASSERT_EQ(dst.getInt(), 9);
-    VE_ASSERT_EQ(dst.child("filled")->getInt(), -1);
-    VE_ASSERT_EQ(dst.child("blank")->getInt(), 2);
-    VE_ASSERT_EQ(dst.child("added")->getInt(), 3);  // inserted nodes start null, get filled
+        VE_ASSERT_EQ(dst.getInt(), 9);
+        VE_ASSERT_EQ(dst.get("filled").toInt(), -1);
+        VE_ASSERT_EQ(dst.get("blank").toInt(), 2);
+        VE_ASSERT_EQ(dst.get("added").toInt(), 3);
+        for (auto name : {"str", "bin", "list", "dict"}) {
+            const auto value = dst.get(name);
+            VE_ASSERT(!value.isNull() && value.isEmpty());
+        }
+    }
 }
 
-VE_TEST(data_copy_skips_empty_source_unless_strict) {
-    // Non-strict merge (COPY_DEFAULT) fills null/empty targets, overwrites with non-empty values
-    // (including 0/false), and skips empty source values (NONE / {} / [] / "") on non-empty targets.
-    Data dst("dst");
-    dst.set(Var::callable([]() -> int { return 7; }));
-    dst.at("keep_scalar")->set(42);
-    dst.at("to_zero")->set(5);
-    dst.at("empty_dict")->set(Var(Var::DictV{}));
-    dst.at("was_null");
+VE_TEST(data_copy_and_from_asset_replace_independently_of_child_flags) {
+    Data src;
+    src.set(Var::DictV{});
+    src.set("nil", Var{});
+    src.set("str", "");
+    src.set("bin", Bytes{});
+    src.set("list", Var::ListV{});
+    src.set("dict", Var::DictV{});
+    src.set("zero", 0);
+    src.set("flag", false);
+    src.set("added", 3);
+    auto pack = Asset::fromData(&src);
+    VE_ASSERT(pack.valid());
 
-    Data src("src");
-    src.set(Var(Var::DictV{}));
-    src.at("keep_scalar")->set(Var());
-    src.at("to_zero")->set(0);
-    src.at("empty_dict")->set(Var(Var::ListV{}));
-    src.at("was_null")->set(Var(Var::DictV{}));
-    src.at("new_arr")->set(Var(Var::ListV{}));
+    for (bool from_asset : {false, true}) {
+        for (int flags : {int(Data::COPY_REPLACE), int(Data::COPY_DEFAULT),
+                          int(Data::COPY_REPLACE | Data::COPY_REMOVE), int(Data::COPY_STRICT)}) {
+            Data dst;
+            dst.set(Var::callable([] { return 7; }));
+            for (auto name : {"nil", "str", "bin", "list", "dict", "zero", "flag"})
+                dst.set(name, 42);
+            dst.set("extra", 9);
+            auto* nil = dst.find("nil");
+            nil->set("extra", 7);
 
-    dst.copy(&src, Data::COPY_DEFAULT);
-    VE_ASSERT(dst.get().isCallable());                  // empty DictV skipped on non-empty target
-    VE_ASSERT_EQ(dst.get("keep_scalar").toInt(), 42);   // NONE skipped on non-empty target
-    VE_ASSERT_EQ(dst.get("to_zero").toInt(), 0);        // 0 is non-empty, overwrites
-    VE_ASSERT(dst.get("empty_dict").isList());          // empty target replaced by []
-    VE_ASSERT(dst.get("was_null").isDict());            // null target filled with {}
-    VE_ASSERT(dst.get("new_arr").isList());             // newly inserted node filled with []
+            if (from_asset) dst.fromAsset(pack.root(), flags);
+            else dst.copy(&src, flags);
 
-    // COPY_STRICT overwrites verbatim, including empty values.
-    dst.copy(&src, Data::COPY_STRICT);
-    VE_ASSERT(dst.get().isDict() && dst.get().isEmpty());
-    VE_ASSERT(dst.get("keep_scalar").isNull());
+            VE_ASSERT(dst.get().isDict() && dst.get().isEmpty());
+            VE_ASSERT(dst.find("nil") == nil && nil->get().isNull());
+            for (auto name : {"str", "bin", "list", "dict", "zero", "flag"})
+                VE_ASSERT(dst.get(name) == src.get(name));
+            VE_ASSERT((dst.find("added") != nullptr) == bool(flags & Data::COPY_INSERT));
+            VE_ASSERT((dst.find("extra") == nullptr) == bool(flags & Data::COPY_REMOVE));
+            VE_ASSERT((nil->find("extra") == nullptr) == bool(flags & Data::COPY_REMOVE));
+        }
+    }
+}
+
+VE_TEST(data_copy_null_at_depth_zero_preserves_children) {
+    Data src, dst;
+    src.set("new_child", 1);
+    dst.set(42);
+    dst.set("keep", 7);
+    dst.copy(&src, Data::COPY_DEFAULT, 0);
+    VE_ASSERT(dst.get().isNull());
+    VE_ASSERT_EQ(dst.get("keep").toInt(), 7);
+    VE_ASSERT(!dst.find("new_child"));
 }
 
 // ============================================================================
@@ -808,6 +869,26 @@ VE_TEST(data_reserve_and_bounded_slices) {
     VE_ASSERT_EQ(root.children(300, 10).size(), 0u);
     VE_ASSERT_EQ(root.children(0, 0).size(), 0u);
     VE_ASSERT_EQ(root.childEntries(-999, 5).size(), 0u);
+}
+
+VE_TEST(data_export_while_appending_children) {
+    Data root;
+    root.append();
+    std::atomic<bool> start{false};
+    std::thread writer([&] {
+        while (!start.load()) std::this_thread::yield();
+        for (int i = 0; i < 1024; ++i) root.append();
+    });
+    start = true;
+    bool valid = true;
+    for (int i = 0; i < 32; ++i) {
+        auto json = schema::JsonS::fromNode(&root, schema::JsonS::compact());
+        auto list = schema::VarS::fromNode(&root);
+        valid = valid && !json.empty() && json.front() == '[' && json.back() == ']' && list.isList();
+    }
+    writer.join();
+    VE_ASSERT(valid);
+    VE_ASSERT_EQ(root.count(), 1025);
 }
 
 VE_TEST(data_concurrent_shared_reads) {

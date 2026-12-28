@@ -579,6 +579,36 @@ VE_TEST(data_serialize_custom_convert_chain) {
     VE_ASSERT_EQ(restored.y, 4);
 }
 
+VE_TEST(data_serialize_json_root_values_and_copy_flags) {
+    for (const auto& value : {Var{}, Var(false), Var(0), Var(-12.5), Var(""), Var("a\n\"b\\c"),
+                              Var(Var::ListV{}), Var(Var::DictV{})}) {
+        const std::string json = " \n" + impl::json::stringify(value) + "\t";
+        Data dst;
+        dst.set(42);
+        dst.set("keep", 7);
+        VE_ASSERT(schema::JsonS::toData(&dst, json));
+        VE_ASSERT(dst.get() == value);
+        VE_ASSERT_EQ(dst.get("keep").toInt(), 7);
+        VE_ASSERT(impl::json::parse(json) == value);
+        auto pack = schema::JsonS::toAsset(json);
+        VE_ASSERT(pack.valid() && pack.root()->get() == value);
+
+        dst.set(42);
+        VE_ASSERT(schema::JsonS::toData(&dst, json, Data::COPY_INSERT));
+        VE_ASSERT_EQ(dst.getInt(), 42);
+        VE_ASSERT(schema::JsonS::toData(&dst, json, Data::COPY_STRICT));
+        VE_ASSERT(dst.get() == value && dst.empty());
+    }
+    for (auto bad : {"", "nul", "0oops", "true false", "null 1", R"("bad\q")", R"({"a":1} {})"}) {
+        Data dst;
+        dst.set(42);
+        dst.set("keep", 7);
+        VE_ASSERT(!schema::JsonS::toData(&dst, bad, Data::COPY_STRICT));
+        VE_ASSERT_EQ(dst.getInt(), 42);
+        VE_ASSERT_EQ(dst.get("keep").toInt(), 7);
+    }
+}
+
 VE_TEST(data_serialize_empty_containers_distinguished) {
     const std::string raw = R"({"obj":{},"arr":[],"nil":null,"nonempty":{"a":1},"nums":[1,2]})";
 

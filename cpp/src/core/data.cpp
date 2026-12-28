@@ -649,7 +649,9 @@ void Data::copy(const Data* other, int copy_flags, int depth)
         // 1. remove children whose key does not exist in other
         if (flags::get(copy_flags, COPY_REMOVE))
             forEachKeyed(children(), [&](Data* d, const std::string& name, int overlap, int index) {
-                if (!(name.empty() ? other->child(index) : other->child(name, overlap))) remove(d);
+                // A named child at position i does not own the anonymous key #i.
+                const auto* match = name.empty() ? other->child(index) : other->child(name, overlap);
+                if (!match || (name.empty() && !match->name().empty())) remove(d);
             });
 
         // 2. each child of other lands on the data at its key — named n#k → the k-th
@@ -670,18 +672,12 @@ void Data::copy(const Data* other, int copy_flags, int depth)
         });
     }
 
-    // 3. own value — empty/null targets always fill; COPY_STRICT overwrites verbatim;
-    //    non-strict COPY_REPLACE skips empty source values (NONE / empty container / empty string).
-    const Var src_val = other->get();
-    const bool replace = flags::get(copy_flags, COPY_REPLACE);
-    const bool strict  = replace && flags::get(copy_flags, COPY_REMOVE);
-    const bool should_write = get().isNull()
-        || (replace && (strict || get().isEmpty() || !src_val.isEmpty()));
-    if (should_write) {
+    // 3. Replace the node's own value independently of child insertion/removal.
+    if (flags::get(copy_flags, COPY_REPLACE) || get().isNull()) {
         if (flags::get(copy_flags, COPY_UPDATE)) {
-            update(src_val);
+            update(other->get());
         } else {
-            set(src_val);
+            set(other->get());
         }
     }
 }

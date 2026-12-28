@@ -19,8 +19,7 @@
 #include <iomanip>
 #include <fstream>
 #include <algorithm>
-#include <functional>
-#include <future>
+#include <optional>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
@@ -510,105 +509,70 @@ static Result up(Data* ctx, Data* in, Data* out)
     return Result::ok();
 }
 
-static Result assetStepNav(TerminalSession* s, const C& c, Data* out,
-                           const std::function<Asset*(Asset*)>& nav,
-                           const char* emptyMsg, bool failOnEmpty = false)
+// A missing neighbor leaves the cursor in place. The command decides how to report it.
+template<typename Navigate>
+static std::optional<Result> tryStep(Data* ctx, Data* out, Navigate navigate)
 {
-    std::string nextPath, summary;
-    bool found = false;
-    bool moved = false;
-    found = asset::with(s->assetPath(), [&](Asset* cur) {
-        if (Asset* target = nav(cur)) {
-            std::string mp = assetMountPrefix(s->assetPath(), cur);
-            nextPath = assetFullPath(mp, target);
-            summary = detail::anyNodeSummary(target);
-            moved = true;
-        }
-    });
-    if (!found) return Result::fail("not inside a mounted asset");
-    if (!moved) {
-        if (failOnEmpty) return Result::fail(emptyMsg);
-        setTextOut(out, std::string("  ") + emptyMsg + "\n");
-        return Result::ok();
+    auto* s = sess(ctx);
+    const auto c = C::from(ctx);
+    std::string summary;
+    if (s->isAssetMode()) {
+        std::optional<std::string> nextPath;
+        const bool found = asset::with(s->assetPath(), [&](Asset* cur) {
+            if (auto* target = navigate(cur)) {
+                nextPath = assetFullPath(assetMountPrefix(s->assetPath(), cur), target);
+                summary = detail::anyNodeSummary(target);
+            }
+        });
+        if (!found) return Result::fail("not inside a mounted asset");
+        if (!nextPath) return std::nullopt;
+        s->setAssetPath(std::move(*nextPath));
+    } else {
+        auto* target = navigate(s->current);
+        if (!target) return std::nullopt;
+        s->current = target;
+        summary = nodeSummary(target);
+        setCurrentOut(out, target, s->root);
     }
-    s->setAssetPath(std::move(nextPath));
     setTextOut(out, "-> " + c.cyan + summary + c.reset + "\n");
     return Result::ok();
 }
 
 static Result first(Data* ctx, Data*, Data* out)
 {
-    auto* s = sess(ctx);
-    auto c = C::from(ctx);
-    if (s->isAssetMode())
-        return assetStepNav(s, c, out, [](Asset* a) { return a->first(); }, "(no children)");
-    auto* f = s->current->first();
-    if (!f) { setTextOut(out, "  (no children)\n"); return Result::ok(); }
-    s->current = f;
-    setTextOut(out, "-> " + c.cyan + nodeSummary(f) + c.reset + "\n");
-    setCurrentOut(out, s->current, s->root);
+    if (auto result = tryStep(ctx, out, [](auto* n) { return n->first(); })) return *result;
+    setTextOut(out, "  (no children)\n");
     return Result::ok();
 }
 
 static Result last(Data* ctx, Data*, Data* out)
 {
-    auto* s = sess(ctx);
-    auto c = C::from(ctx);
-    if (s->isAssetMode())
-        return assetStepNav(s, c, out, [](Asset* a) { return a->last(); }, "(no children)");
-    auto* l = s->current->last();
-    if (!l) { setTextOut(out, "  (no children)\n"); return Result::ok(); }
-    s->current = l;
-    setTextOut(out, "-> " + c.cyan + nodeSummary(l) + c.reset + "\n");
-    setCurrentOut(out, s->current, s->root);
+    if (auto result = tryStep(ctx, out, [](auto* n) { return n->last(); })) return *result;
+    setTextOut(out, "  (no children)\n");
     return Result::ok();
 }
 
 static Result prev(Data* ctx, Data*, Data* out)
 {
-    auto* s = sess(ctx);
-    auto c = C::from(ctx);
-    if (s->isAssetMode())
-        return assetStepNav(s, c, out, [](Asset* a) { return a->prev(); }, "(no prev sibling)");
-    auto* p = s->current->prev();
-    if (!p) { setTextOut(out, "  (no prev sibling)\n"); return Result::ok(); }
-    s->current = p;
-    setTextOut(out, "-> " + c.cyan + nodeSummary(p) + c.reset + "\n");
-    setCurrentOut(out, s->current, s->root);
+    if (auto result = tryStep(ctx, out, [](auto* n) { return n->prev(); })) return *result;
+    setTextOut(out, "  (no prev sibling)\n");
     return Result::ok();
 }
 
 static Result next(Data* ctx, Data*, Data* out)
 {
-    auto* s = sess(ctx);
-    auto c = C::from(ctx);
-    if (s->isAssetMode())
-        return assetStepNav(s, c, out, [](Asset* a) { return a->next(); }, "(no next sibling)");
-    auto* n = s->current->next();
-    if (!n) { setTextOut(out, "  (no next sibling)\n"); return Result::ok(); }
-    s->current = n;
-    setTextOut(out, "-> " + c.cyan + nodeSummary(n) + c.reset + "\n");
-    setCurrentOut(out, s->current, s->root);
+    if (auto result = tryStep(ctx, out, [](auto* n) { return n->next(); })) return *result;
+    setTextOut(out, "  (no next sibling)\n");
     return Result::ok();
 }
 
-static Result sibling(Data* ctx, Data* in, Data* out)
+static Result sibling(Data* ctx, Data*, Data* out)
 {
-    auto* s = sess(ctx);
-    auto c = C::from(ctx);
     auto args = argvFromContext(ctx);
     if (args.size() < 2) return Result::fail("usage: sibling <offset>");
-    int off = std::stoi(args[1]);
-    if (s->isAssetMode()) {
-        std::string msg = "no sibling at offset " + std::to_string(off);
-        return assetStepNav(s, c, out, [off](Asset* a) { return a->sibling(off); }, msg.c_str(), true);
-    }
-    auto* sib = s->current->sibling(off);
-    if (!sib) return Result::fail("no sibling at offset " + std::to_string(off));
-    s->current = sib;
-    setTextOut(out, "-> " + c.cyan + nodeSummary(sib) + c.reset + "\n");
-    setCurrentOut(out, s->current, s->root);
-    return Result::ok();
+    const int off = std::stoi(args[1]);
+    if (auto result = tryStep(ctx, out, [off](auto* n) { return n->sibling(off); })) return *result;
+    return Result::fail("no sibling at offset " + std::to_string(off));
 }
 
 static Result ls(Data* ctx, Data* in, Data* out)
@@ -1718,23 +1682,9 @@ std::string TerminalSession::execute(const std::string& line)
             return render(nullptr, bindResult);
         }
 
-        std::promise<Command> completed;
-        auto finished = completed.get_future();
-        auto finish = [&completed](Command& command) { completed.set_value(command); };
-
-        // Posting to the loop currently executing this session would deadlock
-        // while execute() waits. All other commands go through call() so their
-        // registered loop affinity is honored.
-        if (command.loop() && command.loop() == loop::current()) {
-            command.run();
-            finish(command);
-        } else {
-            command.call(finish);
-        }
-
-        Command finished_command = finished.get();
-        updateCurrentFromOut(this->current, finished_command.outputData());
-        return render(finished_command.outputData(), finished_command.result());
+        runForeground(command);
+        updateCurrentFromOut(this->current, command.outputData());
+        return render(command.outputData(), command.result());
     }
 
     return "unknown: " + cmd + "  (type 'help')\n";

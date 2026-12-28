@@ -10,8 +10,15 @@ def register_example():
     ve.d("system/tick").set(0)
     ve.asset.mount("catalog", ve.Asset.from_native({"models": {"arm6": {"dof": 6}}}))
 
-    @ve.cmd.reg("job.compute")
-    def compute(x: int) -> dict:
+    @ve.cmd.reg(
+        "job.compute", description="Double an integer from 0 to 100.",
+        input_schema={"type": "object", "properties": {"x": {"type": "integer", "minimum": 0, "maximum": 100}},
+                      "required": ["x"]},
+        output_schema={"type": "object", "properties": {"result": {"type": "integer"}}},
+    )
+    def compute(x: int = -1):
+        if type(x) is not int or not 0 <= x <= 100:
+            return ve.Result.fail("x must be between 0 and 100", -2, {"field": "x"})
         return {"result": x * 2}
 
     @ve.cmd.reg("system.advance")

@@ -41,6 +41,7 @@ export {
   type BatchCommandItem,
   type CommandHandler,
   type CommandMeta,
+  type CommandParams,
   type CommandRegOptions,
   type RawCommandHandler,
 } from "./command.js";

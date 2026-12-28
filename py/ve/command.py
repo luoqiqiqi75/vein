@@ -155,7 +155,8 @@ class _CommandEntry:
         return out
 
 
-_RemoteRunner = Callable[[str, Dict[str, Any]], Awaitable[Result]]
+CommandParams = Union[Dict[str, Any], List[Any]]
+_RemoteRunner = Callable[[str, CommandParams], Awaitable[Result]]
 
 
 class CommandRegistry:
@@ -455,26 +456,24 @@ class CommandRegistry:
 
     # --- execution ---
 
-    async def run_local(self, key: str, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Result:
+    async def run_local(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
         """Execute only local commands or built-in search (never forward to remote peers)."""
-        merged: Dict[str, Any] = {}
-        if params:
-            merged.update(params)
-        if kwargs:
-            merged.update(kwargs)
+        if isinstance(params, list) and kwargs:
+            return Result.fail("cannot mix positional and named params", -2)
+        merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
         if key in self._local:
             return await self._run_local(self._local[key], merged)
         if key == "search":
+            if isinstance(merged, list):
+                return Result.fail("search requires named params", -2)
             return self._run_builtin_search(merged)
         return Result.fail(f"command not found: {key}", -3)
 
-    async def run(self, key: str, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Result:
-        merged: Dict[str, Any] = {}
-        if params:
-            merged.update(params)
-        if kwargs:
-            merged.update(kwargs)
+    async def run(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
+        if isinstance(params, list) and kwargs:
+            return Result.fail("cannot mix positional and named params", -2)
+        merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
         if key in self._local:
             return await self._run_local(self._local[key], merged)
@@ -488,7 +487,7 @@ class CommandRegistry:
 
     async def batch(
         self,
-        items: List[Union[Dict[str, Any], Tuple[str, Optional[Dict[str, Any]]]]],
+        items: List[Union[Dict[str, Any], Tuple[str, Optional[CommandParams]]]],
     ) -> List[Result]:
         results: List[Result] = []
         for item in items:
@@ -497,7 +496,7 @@ class CommandRegistry:
                 p = item[1] if len(item) > 1 and item[1] is not None else {}
             else:
                 k = str(item.get("cmd", ""))
-                p = item.get("params") or {}
+                p = item.get("params", {})
             results.append(await self.run(k, p))
         return results
 
@@ -520,7 +519,7 @@ class CommandRegistry:
         except ValueError as exc:
             return Result.fail(str(exc), -2)
 
-    async def _run_local(self, entry: _CommandEntry, params: Dict[str, Any]) -> Result:
+    async def _run_local(self, entry: _CommandEntry, params: CommandParams) -> Result:
         fn = entry.fn
         if fn is None:
             return Result.fail(f"command has no handler: {entry.name}")
@@ -540,7 +539,9 @@ class CommandRegistry:
                 return Result.ok(out_d.to_native() if ret is None else ret)
 
             pnames = entry.param_names
-            if pnames is None or not params:
+            if isinstance(params, list):
+                ret = fn(*params)
+            elif pnames is None or not params:
                 ret = fn(**params) if params else fn()
             else:
                 if pnames.issuperset(params):

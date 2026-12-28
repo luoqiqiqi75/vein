@@ -743,6 +743,20 @@ void checkBinTcpClient(uint16_t port, Gate& gate)
     service::BinTcpClient client;
     require(client.connect("127.0.0.1", port), "BinTcpClient failed to connect");
 
+    // A synchronous call from a default callback would block its own reply and timer.
+    {
+        Var::DictV req;
+        req["cmd"] = Var("_test.bin.echo_seq");
+        std::promise<bool> rejected;
+        auto result = rejected.get_future();
+        require(client.callAsync(Var(req), [&](const Var& resp) {
+            Var nested;
+            rejected.set_value(resp.isDict() && !client.call(Var(req), nested, 2000));
+        }, 2000), "async reentry probe failed");
+        require(result.wait_for(std::chrono::seconds(1)) == std::future_status::ready && result.get(),
+                "synchronous call on BinTcpClient IO thread should fail immediately");
+    }
+
     // 1. Multi-threaded concurrent call() on one BinTcpClient connection
     {
         constexpr int kWorkers = 4;
@@ -774,6 +788,24 @@ void checkBinTcpClient(uint16_t port, Gate& gate)
     // 2. callAsync + cbLoop thread affinity + unpackReply on error with data
     EventLoop cbLoop("test.bin.client.cb");
     require(cbLoop.start(), "cbLoop failed to start");
+
+    // On a separate callback loop, a nested call can wait for the same connection.
+    {
+        Var::DictV req;
+        req["cmd"] = Var("_test.bin.echo_seq");
+        std::promise<bool> completed;
+        auto result = completed.get_future();
+        require(client.callAsync(Var(req), [&](const Var& first) {
+            Var reply;
+            const bool ok = loop::current() == &cbLoop && first.isDict()
+                         && client.call(Var(req), reply, 2000)
+                         && service::BinTcpClient::unpackReply(reply).isSuccess()
+                         && first.toDict().value("id") != reply.toDict().value("id");
+            completed.set_value(ok);
+        }, 2000, &cbLoop), "callback loop probe failed");
+        require(result.wait_for(3s) == std::future_status::ready && result.get(),
+                "nested call on a separate callback loop failed");
+    }
 
     {
         Var::DictV d;

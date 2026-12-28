@@ -729,13 +729,15 @@ VE_TEST(convert_enum_stream_adl_and_fallback) {
 VE_TEST(var_is_empty_and_dict_empty) {
     Var::DictV d;
     VE_ASSERT(d.empty());
-    VE_ASSERT(Var().isEmpty());
-    VE_ASSERT(Var("").isEmpty());
+    VE_ASSERT(Var().isNull() && Var().isEmpty());
+    for (const auto& value : {Var(""), Var(Bytes{}), Var(Var::ListV{}), Var(Var::DictV{})}) {
+        VE_ASSERT(!value.isNull());
+        VE_ASSERT(value.isEmpty());
+    }
+    VE_ASSERT(!Var(Var::CallableV{}).isEmpty());
+    VE_ASSERT(!Var::custom(std::any{}).isEmpty());
     VE_ASSERT(!Var("a").isEmpty());
-    VE_ASSERT(Var(Bytes{}).isEmpty());
-    VE_ASSERT(Var(Var::ListV{}).isEmpty());
     VE_ASSERT(!Var(Var::ListV{Var(1)}).isEmpty());
-    VE_ASSERT(Var(Var::DictV{}).isEmpty());
     d["k"] = Var(1);
     VE_ASSERT(!d.empty());
     VE_ASSERT(!Var(d).isEmpty());

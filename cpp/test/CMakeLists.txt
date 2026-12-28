@@ -63,3 +63,6 @@ message(STATUS "")
 
 add_test(NAME core COMMAND ve_test)
 add_test(NAME runtime_config COMMAND ve_runtime_config_test)
+add_test(NAME service COMMAND ve_service_test)
+add_test(NAME static_proxy COMMAND ve_static_proxy_test)
+set_tests_properties(service static_proxy PROPERTIES TIMEOUT 90)

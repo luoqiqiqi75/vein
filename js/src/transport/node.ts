@@ -180,7 +180,7 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
       return empty(res);
     }
     if (command) {
-      const params = payload && typeof payload === "object" && !Array.isArray(payload) ? payload : {args: payload};
+      const params = payload && typeof payload === "object" ? payload : {args: payload};
       payload = {cmd: path, params, async: flag("async")};
     }
     const reply = await hub.handleMessage(payload);

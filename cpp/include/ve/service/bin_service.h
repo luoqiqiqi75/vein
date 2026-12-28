@@ -67,6 +67,7 @@ public:
     void onNotify(Callback cb, Loop* loop = nullptr);
 
     // Synchronous RPC (thread-safe; supports concurrent in-flight requests routed by `id`).
+    // Returns false without sending on this client's IO thread. Use callAsync there.
     bool call(Var request, Var& outResponse, int timeoutMs = 30000);
 
     // Non-blocking async RPC: routes reply by `id` and dispatches cb on loop (or IO thread if null).
