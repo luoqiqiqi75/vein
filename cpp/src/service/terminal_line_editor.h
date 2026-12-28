@@ -100,8 +100,11 @@ public:
         history_draft_.clear();
     }
 
+    static constexpr std::size_t MAX_LINE_BYTES = 64u * 1024u;
+
     void appendCooked(char ch)
     {
+        if (line_.size() >= MAX_LINE_BYTES) return;
         line_.push_back(ch);
         cursor_ = line_.size();
     }
@@ -120,7 +123,7 @@ public:
                     input = std::string(1, ev.ch);
                 }
 
-                if (!input.empty()) {
+                if (!input.empty() && line_.size() + input.size() <= MAX_LINE_BYTES) {
                     resetHistoryBrowse();
                     line_.insert(cursor_, input);
                     cursor_ += input.size();

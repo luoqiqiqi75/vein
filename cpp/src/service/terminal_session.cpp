@@ -837,7 +837,14 @@ static Result rm(Data* ctx, Data* in, Data* out)
     auto args = argvFromContext(ctx);
     auto f = parseFlags(args);
     auto* t = targetFromArgs(s->root, s->current, args);
+    auto resetCurrentIfDeleted = [&](Data* victim) {
+        if (!victim) return;
+        if (s->current == victim || victim->isAncestorOf(s->current)) {
+            s->current = victim->parent() ? victim->parent() : s->root;
+        }
+    };
     if (f.has("clear", 'c')) {
+        if (t->isAncestorOf(s->current)) s->current = t;
         int n = t->count();
         t->clear();
         setTextOut(out, "cleared " + std::to_string(n) + " children\n");
@@ -846,8 +853,11 @@ static Result rm(Data* ctx, Data* in, Data* out)
     if (f.has("index", 'i')) {
         auto idxStr = f.get("index", 'i');
         if (!isInt(idxStr)) return Result::fail("usage: rm -i <index>");
-        int idx = std::stoi(idxStr);
-        if (t->remove(idx)) setTextOut(out, "removed " + c.dim + std::string("[") + std::to_string(idx) + "]" + c.reset + "\n");
+        int idx = 0;
+        if (!Convert<int>::fromString(idxStr, idx)) return Result::fail("usage: rm -i <index>");
+        Data* victim = t->child(idx);
+        resetCurrentIfDeleted(victim);
+        if (t->remove(victim)) setTextOut(out, "removed " + c.dim + std::string("[") + std::to_string(idx) + "]" + c.reset + "\n");
         else return Result::fail("no child at index " + std::to_string(idx));
         return Result::ok();
     }
@@ -855,14 +865,18 @@ static Result rm(Data* ctx, Data* in, Data* out)
         auto nm = f.get("name", 'n');
         if (nm.empty()) return Result::fail("usage: rm -n <name> [-o N]");
         auto ovStr = f.get("overlap", 'o', "0");
-        int overlap = isInt(ovStr) ? std::stoi(ovStr) : 0;
-        if (t->remove(nm, overlap)) setTextOut(out, "removed " + c.cyan + std::string("'") + nm + "'" + c.reset + "\n");
+        int overlap = 0;
+        if (isInt(ovStr)) Convert<int>::fromString(ovStr, overlap);
+        Data* victim = t->child(nm, overlap);
+        resetCurrentIfDeleted(victim);
+        if (t->remove(victim)) setTextOut(out, "removed " + c.cyan + std::string("'") + nm + "'" + c.reset + "\n");
         else return Result::fail("no child '" + nm + "' overlap " + std::to_string(overlap));
         return Result::ok();
     }
     if (f.has("all")) {
         auto nm = f.get("all");
         if (nm.empty()) return Result::fail("usage: rm --all <name>");
+        for (Data* victim : t->children(nm)) resetCurrentIfDeleted(victim);
         int n = t->remove(nm);
         setTextOut(out, "removed " + std::to_string(n) + " children named " + c.cyan + "'" + nm + "'" + c.reset + "\n");
         return Result::ok();
@@ -872,6 +886,8 @@ static Result rm(Data* ctx, Data* in, Data* out)
         bool absolute = childPath[0] == '/';
         Data* base = absolute ? s->root : s->current;
         std::string relPath = absolute ? childPath.substr(1) : childPath;
+        Data* victim = base->find(relPath);
+        if (victim && victim != base) resetCurrentIfDeleted(victim);
         if (base->erase(relPath)) setTextOut(out, "removed\n");
         else return Result::fail("not found or is root");
         return Result::ok();
@@ -893,15 +909,16 @@ static Result mv(Data* ctx, Data* in, Data* out)
     auto destPath = f.pos(1);
     auto* dest = destPath.empty() ? s->current : resolveNode(s->root, s->current, destPath);
     if (!dest) return Result::fail("dest not found: " + destPath);
-    if (src == dest) return Result::fail("cannot move node into itself");
+    if (src == dest || src->isAncestorOf(dest)) return Result::fail("cannot move node into itself or its descendant");
     auto atStr = f.get("at");
     if (f.has("at") && isInt(atStr)) {
-        int idx = std::stoi(atStr);
+        int idx = 0;
+        if (!Convert<int>::fromString(atStr, idx)) return Result::fail("invalid index");
         if (dest->insert(src, idx)) setTextOut(out, "moved to [" + std::to_string(idx) + "] " + c.cyan + src->path(s->root) + c.reset + "\n");
         else return Result::fail("insert failed");
         return Result::ok();
     }
-    dest->insert(src);
+    if (!dest->insert(src)) return Result::fail("insert failed");
     setTextOut(out, "moved to " + c.cyan + src->path(s->root) + c.reset + "\n");
     return Result::ok();
 }

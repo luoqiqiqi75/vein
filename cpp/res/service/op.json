@@ -131,7 +131,7 @@
         "properties": {
           "children": {
             "type": "array",
-            "description": "entries in range; null when empty",
+            "description": "entries in range; empty array when empty",
             "items": {
               "type": "object",
               "properties": {

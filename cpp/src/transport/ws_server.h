@@ -39,6 +39,7 @@ public:
 
     std::vector<std::string> allowed_origins;
     int                      ping_interval_ms = 0;
+    std::size_t              max_payload = 16u * 1024u * 1024u;
 
     const hv::EventLoopPtr& loop() const noexcept { return _tcp.loop(); }
 
@@ -165,6 +166,10 @@ private:
                 switch (opcode) {
                 case WS_OPCODE_TEXT:
                 case WS_OPCODE_BINARY:
+                    if (owner->max_payload > 0 && msg.size() > owner->max_payload) {
+                        ch->close(false);
+                        return;
+                    }
                     if (owner->onMessage) owner->onMessage(ch, msg);
                     break;
                 case WS_OPCODE_PING: {
@@ -272,13 +277,17 @@ private:
                         const char* rem = data.data() + nparsed;
                         const size_t rlen = data.size() - nparsed;
                         int fed = wsParser.FeedRecvData(rem, rlen);
-                        return fed == static_cast<int>(rlen);
+                        if (fed != static_cast<int>(rlen)) return false;
+                        if (owner->max_payload > 0 && wsParser.message.size() > owner->max_payload) return false;
+                        return true;
                     }
                 }
                 return true;
             }
             int fed = wsParser.FeedRecvData(data.data(), data.size());
-            return fed == static_cast<int>(data.size());
+            if (fed != static_cast<int>(data.size())) return false;
+            if (owner->max_payload > 0 && wsParser.message.size() > owner->max_payload) return false;
+            return true;
         }
     };
 

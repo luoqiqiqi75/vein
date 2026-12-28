@@ -13,7 +13,8 @@ class JobModule : public ve::Module {
             throw std::runtime_error("Cannot mount job instructions");
 
         ve::command::reg("job.compute", [](ve::Data*, ve::Data* in, ve::Data* out) {
-            auto* arg = in->get().isList() ? in->child(0) : in->find("x");
+            auto* arg = in->find("x");
+            if (!arg && in->first() && in->first()->name().empty()) arg = in->first();
             const auto x = arg && arg->get().isInt() ? arg->get().toInt64() : -1;
             if (x < 0 || x > 100) {
                 out->set("field", "x");

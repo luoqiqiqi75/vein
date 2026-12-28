@@ -23,23 +23,29 @@ template<typename SendMessageFn>
 inline void processNodeJson(const std::shared_ptr<NodeConnection>& state,
                             SendMessageFn sendMsg,
                             const std::string& data,
-                            const std::string& delimiter = {})
+                            const std::string& delimiter = {},
+                            bool enable_reply = true)
 {
     std::weak_ptr<NodeConnection> weak_state = state;
-    auto reply = [weak_state, sendMsg = std::move(sendMsg), delimiter](const Data& out) {
-        sendIfConnected(weak_state, [&] {
-            sendMsg(schema::fromData<schema::JsonS>(&out, schema::JsonS::compact()) + delimiter);
-        });
+    auto make_reply = [&]() -> NodeReply {
+        return [weak_state, sendMsg = std::move(sendMsg), delimiter](const Data& out) {
+            sendIfConnected(weak_state, [&] {
+                sendMsg(schema::fromData<schema::JsonS>(&out, schema::JsonS::compact()) + delimiter);
+            });
+        };
     };
     Pipeline pipe;
     if (!schema::toData<schema::JsonS>(pipe.contextData(), data)) {
-        Data error;
-        error.set("code", int64_t(ERR_INVALID));
-        error.set("message", "invalid JSON");
-        reply(error);
+        if (enable_reply) {
+            Data error;
+            error.set("code", int64_t(ERR_INVALID));
+            error.set("message", "invalid JSON");
+            make_reply()(error);
+        }
         return;
     }
-    executeNodeRequest(std::move(pipe), state->session, std::move(reply));
+    const bool want_reply = enable_reply && pipe.contextData()->get("reply").toBool(true);
+    executeNodeRequest(std::move(pipe), state->session, want_reply ? make_reply() : NodeReply{});
 }
 
 } // namespace service

@@ -32,10 +32,10 @@ namespace convert {
 
 // plain overload; const Data* — the config passed in is const
 static bool parse(const Data* n, ve::service::TerminalReplServer::Options& opt) {
-    opt.banner = n->get("banner").toBool();
-    opt.title = n->get("title").toBool();
-    opt.prompt_color = n->get("prompt_color").toBool();
-    opt.use_current = n->get("use_current").toBool();
+    opt.banner = n->get("banner").toBool(opt.banner);
+    opt.title = n->get("title").toBool(opt.title);
+    opt.prompt_color = n->get("prompt_color").toBool(opt.prompt_color);
+    opt.use_current = n->get("use_current").toBool(opt.use_current);
     return true;
 }
 
@@ -120,7 +120,7 @@ static void writeEditorResult(std::ostream& os, const TerminalLineEditor& editor
             os << renderEditorLine(editor, true);
         } else {
             os << '\n' << editor.renderedLine() << "\x1b[K";
-            size_t back = editor.line().size() - editor.cursor();
+            size_t back = editor.cursorColsToEnd();
             if (back > 0) {
                 os << "\x1b[" << back << 'D';
             }
@@ -130,7 +130,7 @@ static void writeEditorResult(std::ostream& os, const TerminalLineEditor& editor
             os << renderEditorLine(editor, false);
         } else {
             os << '\r' << editor.renderedLine() << "\x1b[K";
-            size_t back = editor.line().size() - editor.cursor();
+            size_t back = editor.cursorColsToEnd();
             if (back > 0) {
                 os << "\x1b[" << back << 'D';
             }
@@ -180,7 +180,7 @@ static bool decodeEscapedTcpKey(TcpDecodeState& state, uint8_t ch, TerminalKeyEv
     state.esc_seq.push_back(static_cast<char>(ch));
     const std::string& seq = state.esc_seq;
 
-    if (seq == "\x1b[" || seq == "\x1bO") {
+    if (seq == "\x1b[" || seq == "\x1bO" || seq == "\x1b[3") {
         return true;
     }
 
@@ -407,7 +407,7 @@ bool TerminalReplServer::start()
         cs->session = std::make_unique<TerminalSession>(_p->root, session_opts);
         cs->use_ansi = _p->opts.prompt_color;  // AI mode: no ANSI escape codes
 
-        if (Data* tcp_cfg = _p->root->find("ve/server/terminal/repl/config/tcp")) {
+        if (Data* tcp_cfg = _p->node ? _p->node->find("config/tcp") : nullptr) {
             cs->server_controls_input = tcp_cfg->get("server_line_echo").toBool(false);
         }
         cs->editor = std::make_unique<TerminalLineEditor>(
@@ -1006,8 +1006,8 @@ int TerminalStdioClient::run()
 
     _p->editor->setMode(TerminalLineEditor::Mode::CONTROLLED);
     while (!_p->stop_requested.load(std::memory_order_relaxed)) {
-        TerminalKeyEvent ev = readStdioKey();
-        if (ev.key == TerminalKey::NONE) {
+        TerminalKeyEvent ev;
+        if (!pollStdioKey(ev, 50) || ev.key == TerminalKey::NONE) {
             continue;
         }
 

@@ -139,7 +139,7 @@ static Result children(Data* ctx, Data* params, Data* out)
 static Result erase(Data* ctx, Data* params, Data* data)
 {
     Data* r = root(ctx);
-    std::string path = params->get("path").toString();
+    std::string path = normalizePath(params->get("path").toString());
     if (path.empty()) return Result::fail(ERR_INVALID, "cannot erase root");
     if (!r->erase(path)) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     data->set("path", path);
@@ -192,8 +192,7 @@ static Result reorder(Data* ctx, Data* params, Data* data)
                     return Result::fail(ERR_INVALID, "order items must be keys or indices");
                 }
             }
-        } else if (orderNode->get().isList() && !orderNode->get().toList().empty()) {
-            const auto& list = orderNode->get().toList();
+        } else if (const auto list = orderNode->get().toList(); !list.empty()) {
             picked.reserve(list.size());
             for (const auto& v : list) {
                 if (v.isInt()) {
@@ -247,13 +246,15 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
     std::weak_ptr<Loop> notify_loop = s->event_loop;
     auto send_fn = s->send;
 
-    auto deliver = [r, target_path, depth, alive, send_fn = std::move(send_fn)](const Var& new_v) {
+    auto deliver = [r, target, target_path, depth, alive, send_fn = std::move(send_fn)](const Var& new_v) {
         if (!alive->load(std::memory_order_acquire)) return;
         Data* cur = target_path.empty() ? r : r->find(target_path);
+        // A queued signal from a moved node cannot describe the new occupant of this path.
+        if (cur != target) return;
         Var::DictV ev;
         ev["event"] = Var("data.changed");
         ev["path"]  = Var(target_path);
-        if (depth == 0 || !cur || cur->empty()) {
+        if (depth == 0 || cur->capacity().first < 0) {
             ev["data"] = new_v;
         } else {
             ev["data"] = schema::fromNode<schema::VarS>(cur, schema::VarS::ExportOptions{true, depth});
@@ -404,7 +405,7 @@ static Result stepResult(const Command& step)
         if (out) {
             std::unique_ptr<Data> detail(out->take(step.outputData()));
             out->clear();
-            if (detail) out->copy(detail.get());
+            if (detail) out->copy(detail.get(), Data::COPY_STRICT);
         }
     }
     return result;
@@ -417,11 +418,12 @@ static void formatReply(Data* ctx, const Result& result)
     ctx->erase("batch");
     ctx->erase("params");
     ctx->erase("async");
+    ctx->erase("reply");
     ctx->set("code", static_cast<std::int64_t>(result.code()));
     if (result.isError()) {
-        if (Data* d = ctx->find("data"); d && d->empty() && d->get().isNull()) {
+        // The dispatcher preallocates data even when the failed command writes nothing.
+        if (Data* d = ctx->find("data"); d && d->capacity().first < 0 && d->get().isNull())
             ctx->erase("data");
-        }
     }
     if (!result.message().empty()) ctx->set("message", result.message());
 }
@@ -434,11 +436,13 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
     const bool background = ctx->get("async").toBool(false);
     std::vector<Command> commands;
     auto reject = [&](Result error) {
-        Data response;
-        if (auto id = ctx->find("id")) response.at("id")->copy(id);
-        response.set("code", error.code());
-        response.set("message", error.message());
-        reply(response);
+        if (reply) {
+            Data response;
+            if (auto id = ctx->find("id")) response.at("id")->copy(id);
+            response.set("code", error.code());
+            response.set("message", error.message());
+            reply(response);
+        }
         return error;
     };
     auto add = [&](Data* item, Data* out) {
@@ -491,14 +495,16 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
             result = stepResult(command);
             if (!result.isSuccess()) break;
         }
-        formatReply(ctx, result);
-        reply(*ctx);
+        if (reply) {
+            formatReply(ctx, result);
+            reply(*ctx);
+        }
         return result;
     }
 
     // HTTP has a single acknowledgement response. Its response callback must
     // not be retained by the background command after the handler returns.
-    NodeReply result_reply = push_async_result ? reply : NodeReply{};
+    NodeReply result_reply = (push_async_result && reply) ? reply : NodeReply{};
     auto token = session->beginAsync();
     pipe.onFinished(nullptr, [session, token, result_reply](Pipeline& pipe) {
         if (result_reply) {
@@ -506,11 +512,13 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
             result_reply(*pipe.contextData());
         }
     });
-    Data accepted;
-    if (auto id = ctx->find("id")) accepted.at("id")->copy(id);
-    accepted.set("code", 0);
-    accepted.set("accepted", true);
-    reply(accepted);
+    if (reply) {
+        Data accepted;
+        if (auto id = ctx->find("id")) accepted.at("id")->copy(id);
+        accepted.set("code", 0);
+        accepted.set("accepted", true);
+        reply(accepted);
+    }
     pipe.async();
     return Result::accept();
 }

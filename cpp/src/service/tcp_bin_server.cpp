@@ -52,7 +52,8 @@ struct BinTcpServer::Private
             reply(error);
             return;
         }
-        executeNodeRequest(std::move(pipe), state->session, reply);
+        const bool want_reply = pipe.contextData()->get("reply").toBool(true);
+        executeNodeRequest(std::move(pipe), state->session, want_reply ? reply : NodeReply{});
     }
 };
 

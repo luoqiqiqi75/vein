@@ -189,6 +189,37 @@ static void fileOutput(Data* out, const std::string& file, const std::string& pa
     out->set("size", static_cast<int64_t>(size));
 }
 
+static Result resolveDataFile(const std::string& raw_file, bool create_root, std::filesystem::path& out_path)
+{
+    namespace fs = std::filesystem;
+    const Data* dr = data::root()->find("ve/server/file_io/data_root");
+    const std::string data_root_str = dr ? dr->getString() : std::string{};
+    if (data_root_str.empty()) {
+        out_path = fs::u8path(raw_file);
+        return Result::ok();
+    }
+    const fs::path root_path = fs::u8path(platform::expandHome(data_root_str));
+    std::error_code ec;
+    if (create_root) fs::create_directories(root_path, ec);
+    const fs::path root_canon = fs::weakly_canonical(root_path, ec);
+    if (ec) return Result::fail("invalid data_root: " + data_root_str);
+
+    const fs::path req = fs::u8path(raw_file);
+    const fs::path full = req.is_absolute() ? req : (root_canon / req);
+    const fs::path canon = fs::weakly_canonical(full, ec);
+    if (ec) return Result::fail(ERR_INVALID, "invalid file path: " + raw_file);
+
+    auto r_it = root_canon.begin(), r_end = root_canon.end();
+    auto c_it = canon.begin(),      c_end = canon.end();
+    for (; r_it != r_end; ++r_it, ++c_it) {
+        if (c_it == c_end || *r_it != *c_it) {
+            return Result::fail(ERR_INVALID, "file path outside data_root");
+        }
+    }
+    out_path = canon;
+    return Result::ok();
+}
+
 static Result save(Data* ctx, Data* in, Data* out)
 {
     auto* s = ctx->get("_session").as<Session*>();
@@ -201,9 +232,10 @@ static Result save(Data* ctx, Data* in, Data* out)
 
     std::string file, format;
     if (auto r = fileFormat(in, target->name(), file, format); r.isError()) return r;
-    const std::string data = schema::schemaFromData(format, target);
+    std::filesystem::path dst;
+    if (auto r = resolveDataFile(file, true, dst); r.isError()) return r;
 
-    const std::filesystem::path dst(file);
+    const std::string data = schema::schemaFromData(format, target);
     auto parent = dst.parent_path();
     std::error_code ec;
     if (!parent.empty()) std::filesystem::create_directories(parent, ec);
@@ -238,8 +270,10 @@ static Result load(Data* ctx, Data* in, Data* out)
     }
     std::string file, format;
     if (auto r = fileFormat(in, name, file, format); r.isError()) return r;
+    std::filesystem::path src;
+    if (auto r = resolveDataFile(file, false, src); r.isError()) return r;
 
-    std::ifstream ifs(file, std::ios::binary);
+    std::ifstream ifs(src, std::ios::binary);
     if (!ifs) return Result::fail("cannot read: " + file);
     std::string data((std::istreambuf_iterator<char>(ifs)),
                       std::istreambuf_iterator<char>());

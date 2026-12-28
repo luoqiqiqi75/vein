@@ -128,6 +128,7 @@ public:
             if (!ch) return;
             if (ch->isConnected()) {
                 ve::platform::setCloseOnExec(ch->fd());
+                tcp_nodelay(ch->fd(), 1);
                 if (onConnect) onConnect(ch);
             } else {
                 if (onClose) onClose(ch);
@@ -292,11 +293,11 @@ public:
 
     void sendTo(sockaddr_u peer, std::string data)
     {
-        if (!_loop || !_loop->isRunning() || data.empty()) return;
-        _loop->queueInLoop([this, peer, data = std::move(data)]() mutable {
-            if (!_running.load(std::memory_order_acquire)) return;
-            if (_server.channel && _server.channel->isOpened()) {
-                hio_sendto(_server.channel->io(), data.data(), data.size(), &peer.sa);
+        if (!_loop || !_loop->isRunning() || data.empty() || !_running.load(std::memory_order_acquire)) return;
+        std::weak_ptr<hv::SocketChannel> weak_ch = _server.channel;
+        _loop->queueInLoop([weak_ch, peer, data = std::move(data)]() mutable {
+            if (auto ch = weak_ch.lock(); ch && ch->isOpened()) {
+                hio_sendto(ch->io(), data.data(), data.size(), &peer.sa);
             }
         });
     }
@@ -347,6 +348,7 @@ public:
         client->onConnection = [this, connectPromise, settled](const hv::SocketChannelPtr& ch) {
             if (!ch) return;
             if (ch->isConnected()) {
+                tcp_nodelay(ch->fd(), 1);
                 _connected.store(true, std::memory_order_release);
                 if (!settled->exchange(true, std::memory_order_acq_rel)) {
                     connectPromise->set_value(0);
@@ -405,14 +407,20 @@ public:
 
     void stop()
     {
-        std::shared_ptr<hv::EventLoopThread> thread;
         std::shared_ptr<hv::TcpClientEventLoopTmpl<hv::SocketChannel>> client;
+        std::shared_ptr<hv::EventLoopThread> thread;
         {
             std::lock_guard<std::mutex> lk(_mtx);
             _stopping.store(true, std::memory_order_release);
             _connected.store(false, std::memory_order_release);
-            thread = std::move(_thread);
-            client = std::move(_client);
+            thread = _thread;
+            client = _client;
+            // Like EventLoop::stop, leave a self-stopped worker for the owner
+            // to join on the next disconnect, reconnect or destruction.
+            if (thread && !thread->loop()->isInLoopThread()) {
+                _thread.reset();
+                _client.reset();
+            }
         }
         if (thread && client) {
             auto loop = thread->loop();

@@ -20,6 +20,7 @@ struct NodeUdpServer::Private
     Data* root = nullptr;
     std::string host = "0.0.0.0";
     uint16_t port = 12300;
+    bool reply = true;
     transport::UdpServer server{serverRuntime().nextLoop()};
     ConnectionLoops<DatagramWorker> workers{"node.udp"};
 
@@ -55,22 +56,24 @@ NodeUdpServer::NodeUdpServer(Data* node) : _p(std::make_unique<Private>())
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
     _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
+    _p->reply = node->get("config/reply").toBool(true);
 }
 
 NodeUdpServer::~NodeUdpServer() { stop(); }
 
 bool NodeUdpServer::start()
 {
-    _p->server.onDatagram = [this](const sockaddr_u& peer, std::string_view data) {
+    const bool enable_reply = _p->reply;
+    _p->server.onDatagram = [this, enable_reply](const sockaddr_u& peer, std::string_view data) {
         if (data.empty()) return;
         auto state = _p->workerFor(peer);
         if (!state || state->pending.load() >= 64) return;
         ++state->pending;
-        state->loop->post([this, state, peer, message = std::string(data)] {
+        state->loop->post([this, state, peer, enable_reply, message = std::string(data)] {
             if (state->connected.load(std::memory_order_acquire)) {
                 processNodeJson(state, [this, peer](std::string msg) {
                     _p->server.sendTo(peer, std::move(msg));
-                }, message);
+                }, message, {}, enable_reply);
             }
             --state->pending;
         });

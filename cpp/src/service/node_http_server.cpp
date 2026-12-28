@@ -59,7 +59,7 @@ static bool matchPrefix(std::string_view path, std::string_view prefix)
 static std::string_view subPath(std::string_view full, std::size_t prefixLen)
 {
     full.remove_prefix((std::min)(prefixLen, full.size()));
-    if (!full.empty() && full.front() == '/') full.remove_prefix(1);
+    while (!full.empty() && full.front() == '/') full.remove_prefix(1);
     return full;
 }
 
@@ -189,6 +189,10 @@ struct NodeHttpServer::Private
                 return;
             }
             Data* tar = root->find(sv, VE_NODE_PATH_SEP, VE_NODE_KEY_SEP);
+            if (tar == root) {
+                rep.fillJson("{\"error\":\"cannot delete root\"}", HTTP_STATUS_FORBIDDEN);
+                return;
+            }
             if (!tar || !tar->parent() || !tar->parent()->remove(tar)) {
                 rep.fillJson("{\"error\":\"data not found\"}", HTTP_STATUS_NOT_FOUND);
                 return;

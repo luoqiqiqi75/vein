@@ -25,12 +25,14 @@ NodeWsServer::NodeWsServer(Data* node) : _p(std::make_unique<Private>())
     if (_p->host.empty()) _p->host = "0.0.0.0";
     _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
     _p->server.ping_interval_ms = node->get("config/ping_interval_ms").toInt(0);
+    const int64_t limit = node->get("config/max_payload").toInt64(0);
+    if (limit > 0) _p->server.max_payload = static_cast<std::size_t>(limit);
     if (const Data* origins = node->find("config/allowed_origins")) {
         for (const Data* item : origins->children()) {
             std::string s = item->getString();
             if (!s.empty()) _p->server.allowed_origins.push_back(std::move(s));
         }
-        if (origins->empty() && origins->get().isList()) {
+        if (origins->empty()) {
             for (const Var& v : origins->get().toList()) {
                 std::string s = v.toString();
                 if (!s.empty()) _p->server.allowed_origins.push_back(std::move(s));

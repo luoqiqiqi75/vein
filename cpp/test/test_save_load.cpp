@@ -285,3 +285,40 @@ VE_TEST(save_load_atomic_overwrite_leaves_no_temp_files)
     std::error_code ec;
     fs::remove_all(dir, ec);
 }
+
+VE_TEST(save_load_enforces_data_root_sandbox)
+{
+    namespace fs = std::filesystem;
+    fs::path sandbox = fs::temp_directory_path() / ("ve_sandbox_" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(sandbox);
+
+    Data* root_cfg = data::root()->at("ve/server/file_io/data_root");
+    const Var prev = root_cfg->get();
+    root_cfg->set(sandbox.generic_string());
+
+    Data tree;
+    tree.set("ok", 1);
+    service::Session session(&tree, &tree);
+
+    // Inside sandbox (relative path) succeeds
+    VE_ASSERT(fileCommand("save", &session, "sub/ok.json").result().isSuccess());
+    VE_ASSERT(fs::exists(sandbox / "sub" / "ok.json"));
+
+    // Traversal outside sandbox fails
+    Command escape_rel = fileCommand("save", &session, "../escape.json");
+    VE_ASSERT(escape_rel.result().isError());
+    VE_ASSERT(!fs::exists(sandbox.parent_path() / "escape.json"));
+
+    // Absolute path outside sandbox fails
+    fs::path outside = sandbox.parent_path() / "outside_sandbox.json";
+    Command escape_abs = fileCommand("save", &session, outside.generic_string());
+    VE_ASSERT(escape_abs.result().isError());
+    VE_ASSERT(!fs::exists(outside));
+
+    if (prev.isNull()) data::root()->erase("ve/server/file_io/data_root");
+    else root_cfg->set(prev);
+
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+}

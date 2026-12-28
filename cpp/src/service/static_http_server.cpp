@@ -193,6 +193,12 @@ struct StaticServer::Private
                           bool keep_alive, bool head_only);
 };
 
+static std::string normalizePrefix(std::string p)
+{
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    return p;
+}
+
 StaticServer::Private::Mount* StaticServer::Private::findMount(const std::string& reqPath)
 {
     for (auto& m : mounts) {
@@ -220,14 +226,24 @@ std::optional<transport::ProxyTarget> StaticServer::Private::resolveProxy(std::s
     if (mount->prefix != "/" && !mount->prefix.empty())
         relPath = reqPath.substr(mount->prefix.size());
     for (const auto& rule : mount->proxyRules) {
-        if (relPath.size() < rule.prefix.size()) continue;
-        if (relPath.substr(0, rule.prefix.size()) != rule.prefix) continue;
-        if (relPath.size() > rule.prefix.size() && relPath[rule.prefix.size()] != '/') continue;
+        if (rule.prefix != "/") {
+            if (relPath.size() < rule.prefix.size()) continue;
+            if (relPath.substr(0, rule.prefix.size()) != rule.prefix) continue;
+            if (relPath.size() > rule.prefix.size() && relPath[rule.prefix.size()] != '/') continue;
+        }
 
         if (rule.targetHost.empty()) continue;
 
         std::string afterMount = reqTarget.substr(mount->prefix == "/" ? 0 : mount->prefix.size());
-        std::string remaining = afterMount.substr(rule.prefix.size());
+        std::string remaining;
+        if (rule.prefix == "/") {
+            if (!rule.targetPath.empty() && rule.targetPath.back() == '/' && !afterMount.empty() && afterMount[0] == '/')
+                remaining = afterMount.substr(1);
+            else
+                remaining = afterMount;
+        } else {
+            remaining = afterMount.substr(rule.prefix.size());
+        }
         std::string upstreamTarget = rule.targetPath + remaining;
         if (upstreamTarget.empty() || upstreamTarget[0] != '/') upstreamTarget = "/" + upstreamTarget;
 
@@ -256,10 +272,10 @@ bool StaticServer::Private::resolveStaticFile(const Mount& mount, const std::str
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path root_canon = fs::canonical(fs::path(mount.root), ec);
+    const fs::path root_canon = fs::canonical(fs::u8path(mount.root), ec);
     if (ec) return false;
 
-    const fs::path full_canon = fs::canonical(root_canon / rel, ec);
+    const fs::path full_canon = fs::canonical(root_canon / fs::u8path(rel), ec);
     if (ec || !isWithinRoot(root_canon, full_canon) || !fs::is_regular_file(full_canon, ec)) {
         if (!isBrowserOptionalProbe(rel)) {
             veLogWs("[static] file missing or blocked:", (root_canon / rel).string(),
@@ -387,7 +403,7 @@ void StaticServer::addMount(const std::string& prefix, const std::string& root,
 {
     std::lock_guard<std::mutex> lock(_p->mountsMutex);
     Private::Mount m;
-    m.prefix      = prefix;
+    m.prefix      = normalizePrefix(prefix);
     m.root        = root;
     m.defaultFile = defaultFile.empty() ? "index.html" : defaultFile;
     m.spaFallback = spaFallback;
@@ -413,17 +429,19 @@ void StaticServer::Private::addMountProxy(const std::string& mountPrefix,
                                           const std::string& target, uint32_t timeoutMs)
 {
     std::lock_guard<std::mutex> lock(mountsMutex);
+    const std::string normMount = normalizePrefix(mountPrefix);
+    const std::string normProxy = normalizePrefix(proxyPrefix);
     for (auto& m : mounts) {
-        if (m.prefix != mountPrefix) continue;
+        if (m.prefix != normMount) continue;
         Private::ProxyRule rule;
-        rule.prefix    = proxyPrefix;
+        rule.prefix    = normProxy;
         rule.timeoutMs = (std::max)(uint32_t{1}, timeoutMs);
         fillRuleFromUrl(rule, target);
-        veLogDs("[static proxy] mount", mountPrefix, ":", proxyPrefix, "->", target);
+        veLogDs("[static proxy] mount", normMount, ":", normProxy, "->", target);
         m.proxyRules.push_back(std::move(rule));
         return;
     }
-    veLogWs("[static proxy] mount not found:", mountPrefix);
+    veLogWs("[static proxy] mount not found:", normMount);
 }
 
 bool StaticServer::updateMountProxy(const std::string& mountPrefix,

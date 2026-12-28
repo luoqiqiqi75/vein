@@ -761,16 +761,19 @@ private:
             hdr += "\r\n";
 
             hio_write(upstreamIo, hdr.data(), hdr.size());
+            if (!upstreamIo || proxyFinished) return;
 
             // Flush any body bytes already received in the first downstream packet
             if (!pendingUpstreamBody.empty()) {
                 writeUpstreamBodyChunk(pendingUpstreamBody.data(), pendingUpstreamBody.size());
                 pendingUpstreamBody.clear();
+                if (!upstreamIo || proxyFinished) return;
             }
 
             if (reqComplete) {
                 if (reqChunked) {
                     hio_write(upstreamIo, "0\r\n\r\n", 5);
+                    if (!upstreamIo || proxyFinished) return;
                 }
             } else {
                 if (reqExpect100) {
@@ -784,6 +787,7 @@ private:
                 }
             }
 
+            if (!upstreamIo || proxyFinished) return;
             hio_read_start(upstreamIo);
         }
 

@@ -30,6 +30,9 @@
         "config": {
           "rescue": {
             "enabled": true
+          },
+          "plugin": {
+            "fixed": true
           }
         }
       },
@@ -108,7 +111,8 @@
             "config": {
               "port": 12100,
               "max_retry": -1,
-              "root": "/"
+              "root": "/",
+              "max_payload": 16777216
             }
           },
           "tcp": {
@@ -124,7 +128,8 @@
             "config": {
               "port": 12300,
               "max_retry": -1,
-              "root": "/"
+              "root": "/",
+              "reply": true
             }
           }
         },

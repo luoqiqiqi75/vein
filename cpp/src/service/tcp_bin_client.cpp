@@ -2,6 +2,7 @@
 #include "ve/core/loop.h"
 #include "ve/core/log.h"
 #include "src/transport/runtime.h"
+#include <optional>
 
 namespace ve {
 namespace service {
@@ -13,6 +14,7 @@ struct BinTcpClient::Private
         Callback    cb;
         Loop*       cb_loop  = nullptr;
         hv::TimerID timer_id = INVALID_TIMER_ID;
+        std::shared_ptr<std::promise<Var>> sync;
     };
 
     transport::TcpClient client;
@@ -27,6 +29,8 @@ struct BinTcpClient::Private
     Loop*      notify_loop = nullptr;
 
     std::atomic<int64_t> next_id{1};
+
+    std::optional<int64_t> send(Var request, Pending entry, int timeoutMs);
 
     static void dispatch(Callback cb, Loop* cb_loop, Var payload)
     {
@@ -49,8 +53,14 @@ struct BinTcpClient::Private
         }
         for (auto& kv : drained) {
             client.cancelTimer(kv.second.timer_id);
-            dispatch(std::move(kv.second.cb), kv.second.cb_loop, Var{});
+            complete(std::move(kv.second), Var{});
         }
+    }
+
+    static void complete(Pending entry, Var payload)
+    {
+        if (entry.sync) entry.sync->set_value(std::move(payload));
+        else dispatch(std::move(entry.cb), entry.cb_loop, std::move(payload));
     }
 
     void onTimeout(int64_t id)
@@ -63,7 +73,7 @@ struct BinTcpClient::Private
             entry = std::move(it->second);
             pending.erase(it);
         }
-        dispatch(std::move(entry.cb), entry.cb_loop, Var{});
+        complete(std::move(entry), Var{});
     }
 
     void onRecv(std::string_view data)
@@ -117,7 +127,7 @@ struct BinTcpClient::Private
             }
             if (found) {
                 client.cancelTimer(entry.timer_id);
-                dispatch(std::move(entry.cb), entry.cb_loop, std::move(msg));
+                complete(std::move(entry), std::move(msg));
             }
         }
     }
@@ -167,19 +177,16 @@ void BinTcpClient::onNotify(Callback cb, Loop* loop)
     _p->notify_loop = loop;
 }
 
-bool BinTcpClient::callAsync(Var request, Callback cb, int timeoutMs, Loop* loop)
+std::optional<int64_t> BinTcpClient::Private::send(Var req, Pending entry, int timeoutMs)
 {
-    if (!isConnected() || !request.isDict()) {
-        return false;
-    }
+    if (!client.isConnected() || !req.isDict()) return std::nullopt;
 
-    Var req = std::move(request);
     auto& dict = req.toDict();
     int64_t id = 0;
     if (dict.has("id")) {
         id = dict["id"].toInt64();
     } else {
-        id = _p->next_id.fetch_add(1, std::memory_order_relaxed);
+        id = next_id.fetch_add(1, std::memory_order_relaxed);
         dict["id"] = Var(id);
     }
 
@@ -188,15 +195,18 @@ bool BinTcpClient::callAsync(Var request, Callback cb, int timeoutMs, Loop* loop
 
     // Reply, timeout and disconnect all acquire this mutex to claim completion.
     // Publish the entry only for a request accepted by the transport.
-    std::lock_guard<std::mutex> lk(_p->pending_mtx);
-    if (_p->pending.count(id) || !_p->client.send(std::move(packet))) return false;
-    auto& pending = _p->pending[id];
-    pending.cb = std::move(cb);
-    pending.cb_loop = loop;
+    std::lock_guard<std::mutex> lk(pending_mtx);
+    if (pending.count(id) || !client.send(std::move(packet))) return std::nullopt;
     if (timeoutMs > 0) {
-        pending.timer_id = _p->client.setTimeout(timeoutMs, [this, id]() { _p->onTimeout(id); });
+        entry.timer_id = client.setTimeout(timeoutMs, [this, id]() { onTimeout(id); });
     }
-    return true;
+    pending.emplace(id, std::move(entry));
+    return id;
+}
+
+bool BinTcpClient::callAsync(Var request, Callback cb, int timeoutMs, Loop* loop)
+{
+    return _p->send(std::move(request), {std::move(cb), loop}, timeoutMs).has_value();
 }
 
 bool BinTcpClient::call(Var request, Var& outResponse, int timeoutMs)
@@ -207,33 +217,23 @@ bool BinTcpClient::call(Var request, Var& outResponse, int timeoutMs)
         return false;
     }
 
-    struct SyncWaiter
-    {
-        std::mutex              mtx;
-        std::condition_variable cv;
-        bool                    done = false;
-        Var                     resp;
-    };
-
-    auto waiter = std::make_shared<SyncWaiter>();
-    const int eff_timeout = timeoutMs > 0 ? timeoutMs : 1;
-    bool sent = callAsync(std::move(request), [waiter](const Var& resp) {
-        {
-            std::lock_guard<std::mutex> lk(waiter->mtx);
-            waiter->resp = resp;
-            waiter->done = true;
-        }
-        waiter->cv.notify_one();
-    }, eff_timeout, nullptr);
-
-    if (!sent) return false;
-
-    std::unique_lock<std::mutex> lk(waiter->mtx);
-    waiter->cv.wait(lk, [&] { return waiter->done; });
-    if (!waiter->resp.isDict()) {
+    // The caller owns the deadline even when the I/O thread is busy in a callback.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs > 0 ? timeoutMs : 1);
+    auto waiter = std::make_shared<std::promise<Var>>();
+    auto response = waiter->get_future();
+    Private::Pending entry;
+    entry.sync = waiter;
+    auto id = _p->send(std::move(request), std::move(entry), 0);
+    if (!id) return false;
+    if (response.wait_until(deadline) != std::future_status::ready) {
+        std::lock_guard<std::mutex> lk(_p->pending_mtx);
+        auto it = _p->pending.find(*id);
+        if (it != _p->pending.end() && it->second.sync == waiter) _p->pending.erase(it);
         return false;
     }
-    outResponse = std::move(waiter->resp);
+    Var reply = response.get();
+    if (!reply.isDict()) return false;
+    outResponse = std::move(reply);
     return true;
 }
 
