@@ -66,7 +66,7 @@ ApplicationWindow {
                 onAccepted: {
                     var u = text.trim()
                     if (u.length > 0) {
-                        if (u.indexOf("://") < 0 && u.indexOf("localhost") < 0) {
+                        if (u.indexOf("://") < 0) {
                             u = "http://" + u
                         }
                         browserView.loadUrl(u)

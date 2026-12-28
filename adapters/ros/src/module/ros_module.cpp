@@ -75,12 +75,16 @@ class RosModule : public Module
 public:
     RosModule()
     {
-        data()->set("config/domain_id", Var(0));
-        data()->set("config/service_prefix", Var("ve"));
-        data()->set("config/backend", Var(""));
-        data()->set("config/note", Var(
-            "ve.ros exposes official ROS integration surfaces. "
-            "Project-specific adapters should live outside ve/ros core."));
+        if (!data()->find("config/domain_id"))
+            data()->set("config/domain_id", Var(0));
+        if (!data()->find("config/service_prefix"))
+            data()->set("config/service_prefix", Var("ve"));
+        if (!data()->find("config/backend"))
+            data()->set("config/backend", Var(""));
+        if (!data()->find("config/note"))
+            data()->set("config/note", Var(
+                "ve.ros exposes official ROS integration surfaces. "
+                "Project-specific adapters should live outside ve/ros core."));
 
         syncRuntimeState("created");
     }
@@ -165,9 +169,12 @@ private:
         });
 
         command::reg("ros.node.list", [](Data* in, Data* out) -> Result {
-            auto result = ros::listNodes(in->get("filter").toString());
-            auto* mirror = d("ve/ros/nodes");
-            schema::VarS::toData(mirror, Var(result), Data::COPY_STRICT);
+            const std::string filter = in->get("filter").toString();
+            auto result = ros::listNodes(filter);
+            if (filter.empty()) {
+                auto* mirror = d("ve/ros/nodes");
+                schema::VarS::toData(mirror, Var(result), Data::COPY_STRICT);
+            }
             Var::ListV names;
             for (const auto& item : result) {
                 if (item.isDict())
@@ -180,9 +187,12 @@ private:
         });
 
         command::reg("ros.topic.list", [](Data* in, Data* out) -> Result {
-            auto result = ros::listTopics(in->get("filter").toString());
-            auto* mirror = d("ve/ros/topics");
-            schema::VarS::toData(mirror, Var(result), Data::COPY_STRICT);
+            const std::string filter = in->get("filter").toString();
+            auto result = ros::listTopics(filter);
+            if (filter.empty()) {
+                auto* mirror = d("ve/ros/topics");
+                schema::VarS::toData(mirror, Var(result), Data::COPY_STRICT);
+            }
             Var::ListV names;
             for (const auto& item : result) {
                 if (item.isDict())
@@ -279,9 +289,12 @@ private:
         });
 
         command::reg("ros.service.list", [](Data* in, Data* out) -> Result {
-            auto result = ros::listServices(in->get("filter").toString());
-            auto* mirror = d("ve/ros/services");
-            schema::VarS::toData(mirror, Var(result), Data::COPY_STRICT);
+            const std::string filter = in->get("filter").toString();
+            auto result = ros::listServices(filter);
+            if (filter.empty()) {
+                auto* mirror = d("ve/ros/services");
+                schema::VarS::toData(mirror, Var(result), Data::COPY_STRICT);
+            }
             Var::ListV names;
             for (const auto& item : result) {
                 if (item.isDict())

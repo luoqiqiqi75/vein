@@ -5,7 +5,11 @@
 #include "ve/qt/qml/quick_data.h"
 
 #ifndef QT_QML_LIB
+#ifdef _MSC_VER
+#pragma message("QuickData compiled without Qt::Qml - QJSValue unwrapping disabled, QML integration may not work correctly")
+#else
 #warning "QuickData compiled without Qt::Qml - QJSValue unwrapping disabled, QML integration may not work correctly"
+#endif
 #endif
 
 #include "ve/qt/data_signal_bridge.h"
@@ -160,7 +164,7 @@ void QuickData::fromProperties(QObject* obj)
         return;
     }
     QVariantMap map;
-    for (auto* child = _p->bridge.data()->first(); child; child = child->next()) {
+    for (Data* child : _p->bridge.data()->children()) {
         const std::string& nm = child->name();
         if (nm.empty()) {
             continue;
@@ -178,7 +182,7 @@ void QuickData::toProperties(QObject* obj) const
     if (!obj || !_p->bridge.data()) {
         return;
     }
-    for (auto* child = _p->bridge.data()->first(); child; child = child->next()) {
+    for (Data* child : _p->bridge.data()->children()) {
         const std::string& nm = child->name();
         if (nm.empty()) {
             continue;
@@ -215,16 +219,16 @@ bool QuickRootData::valid() const { return _p->d != nullptr; }
 
 QuickData* QuickRootData::data() const
 {
-    return new QuickData(_p->d, const_cast<QuickRootData*>(this));
+    return new QuickData(_p->d, nullptr);
 }
 
 QuickRootData* QuickRootData::at(const QString& path) const
 {
     if (!_p->d) {
-        return new QuickRootData(const_cast<QuickRootData*>(this));
+        return new QuickRootData(nullptr);
     }
     Data* child = _p->d->at(qt::qStringToUtf8(path));
-    auto* sub = new QuickRootData(const_cast<QuickRootData*>(this));
+    auto* sub = new QuickRootData(nullptr);
     sub->_p->d = child;
     return sub;
 }
@@ -258,7 +262,7 @@ void QuickRootData::set(const QString& path, const QVariant& var) const
     if (!_p->d) {
         return;
     }
-    _p->d->at(qt::qStringToUtf8(path))->set(qt::qVariantToVar(var));
+    _p->d->at(qt::qStringToUtf8(path))->set(qt::qVariantToVar(unwrapJsValue(var)));
 }
 
 void QuickRootData::trigger(const QString& path) const
@@ -290,7 +294,7 @@ void QuickRootData::fromVar(const QString& path, const QVariant& var) const
         return;
     }
     Data* child = _p->d->at(qt::qStringToUtf8(path));
-    schema::toData<schema::QVariantS>(child, var);
+    schema::toData<schema::QVariantS>(child, unwrapJsValue(var));
 }
 
 } // namespace ve

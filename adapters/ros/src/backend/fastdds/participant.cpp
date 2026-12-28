@@ -100,12 +100,10 @@ void Participant::createTopicGroup(TopicGroupInfo&& info)
         _p->participant->register_type(info.reader.ts);
         auto* topic = _p->participant->create_topic(
             info.reader.name, info.reader.ts.get_type_name(), fdds::TOPIC_QOS_DEFAULT);
-        if (info.func) {
+        reader = _p->sub->create_datareader(topic, _p->reader_qos);
+        if (reader && info.func) {
             listener = new ReaderListener;
             listener->func = info.func;
-            reader = _p->sub->create_datareader(topic, _p->reader_qos, listener);
-        } else {
-            reader = _p->sub->create_datareader(topic, _p->reader_qos);
         }
     }
 
@@ -120,6 +118,7 @@ void Participant::createTopicGroup(TopicGroupInfo&& info)
         listener->reader = reader;
         listener->writer = writer;
         _p->listeners.push_back(listener);
+        reader->set_listener(listener);
     }
 
     if (reader)

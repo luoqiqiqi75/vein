@@ -160,16 +160,64 @@ bool assignPrimitive(uint8_t type_id, void * target_ptr, const Var& value, std::
     }
 }
 
+const rosidl_typesupport_introspection_c__MessageMembers * cNestedMembers(
+    const rosidl_typesupport_introspection_c__MessageMember & member)
+{
+    if (!member.members_ || !member.members_->data)
+        return nullptr;
+    return static_cast<const rosidl_typesupport_introspection_c__MessageMembers *>(member.members_->data);
+}
+
+size_t cElementSize(const rosidl_typesupport_introspection_c__MessageMember & member)
+{
+    switch (member.type_id_) {
+    case rosidl_typesupport_introspection_c__ROS_TYPE_FLOAT:       return sizeof(float);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_DOUBLE:      return sizeof(double);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_LONG_DOUBLE: return sizeof(long double);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_CHAR:        return sizeof(char);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_WCHAR:       return sizeof(char16_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_BOOLEAN:     return sizeof(bool);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_OCTET:
+    case rosidl_typesupport_introspection_c__ROS_TYPE_UINT8:       return sizeof(uint8_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_INT8:        return sizeof(int8_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_UINT16:      return sizeof(uint16_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_INT16:       return sizeof(int16_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_UINT32:      return sizeof(uint32_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_INT32:       return sizeof(int32_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_UINT64:      return sizeof(uint64_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_INT64:       return sizeof(int64_t);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_STRING:      return sizeof(rosidl_runtime_c__String);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_WSTRING:     return sizeof(rosidl_runtime_c__U16String);
+    case rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE: {
+        const auto * nested = cNestedMembers(member);
+        return nested ? nested->size_of_ : 0;
+    }
+    default: return 0;
+    }
+}
+
 bool assignString(uint8_t type_id, void * target_ptr, const Var& value, std::string& error)
 {
     if (type_id == rosidl_typesupport_introspection_c__ROS_TYPE_STRING)
         return rosidl_runtime_c__String__assign(reinterpret_cast<rosidl_runtime_c__String *>(target_ptr),
                                                 value.toString().c_str());
-    if (type_id == rosidl_typesupport_introspection_c__ROS_TYPE_WSTRING)
-        return rosidl_runtime_c__U16String__assignn_from_char(
+    if (type_id == rosidl_typesupport_introspection_c__ROS_TYPE_WSTRING) {
+        std::vector<uint16_t> u16;
+        if (value.isList()) {
+            u16.reserve(value.toList().size());
+            for (const auto& item : value.toList())
+                u16.push_back(static_cast<uint16_t>(item.toInt64()));
+        } else {
+            const auto narrow = value.toString();
+            u16.reserve(narrow.size());
+            for (unsigned char ch : narrow)
+                u16.push_back(static_cast<uint16_t>(ch));
+        }
+        return rosidl_runtime_c__U16String__assignn(
             reinterpret_cast<rosidl_runtime_c__U16String *>(target_ptr),
-            value.toString().c_str(),
-            value.toString().size());
+            u16.empty() ? nullptr : u16.data(),
+            u16.size());
+    }
     error = "unsupported string field type";
     return false;
 }
@@ -185,16 +233,21 @@ bool assignArrayElement(void * member_data,
                         const Var& value,
                         std::string& error)
 {
-    void * item_ptr = member.get_function ? member.get_function(member_data, index) : nullptr;
+    void * item_ptr = nullptr;
+    if (member.get_function) {
+        item_ptr = member.get_function(member_data, index);
+    } else if (!member.resize_function) {
+        const size_t stride = cElementSize(member);
+        if (stride > 0 && index < member.array_size_)
+            item_ptr = static_cast<uint8_t *>(member_data) + index * stride;
+    }
     if (!item_ptr) {
         error = "array element access failed";
         return false;
     }
 
     if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE) {
-        const auto * nested =
-            static_cast<const rosidl_typesupport_introspection_c__MessageMembers *>(member.members_->data);
-        return varToMessage(value, item_ptr, nested, error);
+        return varToMessage(value, item_ptr, cNestedMembers(member), error);
     }
     if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_STRING ||
         member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_WSTRING)
@@ -240,9 +293,7 @@ bool assignField(const Var::DictV& dict,
     }
 
     if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE) {
-        const auto * nested =
-            static_cast<const rosidl_typesupport_introspection_c__MessageMembers *>(member.members_->data);
-        return varToMessage(value, member_ptr, nested, error);
+        return varToMessage(value, member_ptr, cNestedMembers(member), error);
     }
     if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_STRING ||
         member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_WSTRING)
@@ -281,24 +332,25 @@ Var arrayToVar(const void * member_data,
                const rosidl_typesupport_introspection_c__MessageMember & member)
 {
     Var::ListV list;
-    if (!member.size_function)
+    const size_t size = member.size_function
+        ? member.size_function(member_data)
+        : member.array_size_;
+    const size_t stride = member.get_const_function ? 0 : cElementSize(member);
+    if (!member.get_const_function && stride == 0)
         return Var(std::move(list));
 
-    const size_t size = member.size_function(member_data);
     list.reserve(size);
     for (size_t i = 0; i < size; ++i) {
         const void * item_ptr = member.get_const_function
             ? member.get_const_function(member_data, i)
-            : nullptr;
+            : (static_cast<const uint8_t *>(member_data) + i * stride);
         if (!item_ptr) {
             list.push_back(Var());
             continue;
         }
 
         if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE) {
-            const auto * nested =
-                static_cast<const rosidl_typesupport_introspection_c__MessageMembers *>(member.members_->data);
-            list.push_back(messageToVar(item_ptr, nested));
+            list.push_back(messageToVar(item_ptr, cNestedMembers(member)));
         } else if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_STRING ||
                    member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_WSTRING) {
             list.push_back(stringToVar(member.type_id_, item_ptr));
@@ -318,9 +370,7 @@ Var fieldToVar(const void * message,
         return arrayToVar(member_ptr, member);
 
     if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_MESSAGE) {
-        const auto * nested =
-            static_cast<const rosidl_typesupport_introspection_c__MessageMembers *>(member.members_->data);
-        return messageToVar(member_ptr, nested);
+        return messageToVar(member_ptr, cNestedMembers(member));
     }
 
     if (member.type_id_ == rosidl_typesupport_introspection_c__ROS_TYPE_STRING ||

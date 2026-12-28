@@ -2,10 +2,9 @@
 
 #include <QJsonArray>
 #include <QtGlobal>
+#include <cmath>
 #include <limits>
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
-#  include <QMetaType>
-#endif
+#include <QMetaType>
 
 namespace ve::qt {
 
@@ -75,11 +74,20 @@ Var qVariantToVar(const QVariant& q)
             return Var(std::move(dict));
         }
         switch (tid) {
+            case QMetaType::Nullptr: return Var();
             case QMetaType::Bool: return Var(q.toBool());
+            case QMetaType::Char:
+            case QMetaType::SChar:
+            case QMetaType::Short:
             case QMetaType::Int: return Var(q.toInt());
+            case QMetaType::UChar:
+            case QMetaType::UShort:
             case QMetaType::UInt: return Var(static_cast<std::int64_t>(q.toUInt()));
+            case QMetaType::Long:
             case QMetaType::LongLong: return Var(static_cast<std::int64_t>(q.toLongLong()));
+            case QMetaType::ULong:
             case QMetaType::ULongLong: return Var(static_cast<std::int64_t>(q.toULongLong()));
+            case QMetaType::Float:
             case QMetaType::Double: return Var(q.toDouble());
             case QMetaType::QString: return Var(qStringToUtf8(q.toString()));
             case QMetaType::QByteArray: {
@@ -98,34 +106,43 @@ Var qVariantToVar(const QVariant& q)
         }
     }
 #else
-    switch (static_cast<int>(q.type())) {
-        case QVariant::Bool: return Var(q.toBool());
-        case QVariant::Int: return Var(q.toInt());
-        case QVariant::UInt: return Var(static_cast<std::int64_t>(q.toUInt()));
-        case QVariant::LongLong: return Var(static_cast<std::int64_t>(q.toLongLong()));
-        case QVariant::ULongLong: return Var(static_cast<std::int64_t>(q.toULongLong()));
-        case QVariant::Double: return Var(q.toDouble());
-        case QVariant::String: return Var(qStringToUtf8(q.toString()));
-        case QVariant::ByteArray: {
+    switch (q.userType()) {
+        case QMetaType::Nullptr: return Var();
+        case QMetaType::Bool: return Var(q.toBool());
+        case QMetaType::Char:
+        case QMetaType::SChar:
+        case QMetaType::Short:
+        case QMetaType::Int: return Var(q.toInt());
+        case QMetaType::UChar:
+        case QMetaType::UShort:
+        case QMetaType::UInt: return Var(static_cast<std::int64_t>(q.toUInt()));
+        case QMetaType::Long:
+        case QMetaType::LongLong: return Var(static_cast<std::int64_t>(q.toLongLong()));
+        case QMetaType::ULong:
+        case QMetaType::ULongLong: return Var(static_cast<std::int64_t>(q.toULongLong()));
+        case QMetaType::Float:
+        case QMetaType::Double: return Var(q.toDouble());
+        case QMetaType::QString: return Var(qStringToUtf8(q.toString()));
+        case QMetaType::QByteArray: {
             QByteArray b = q.toByteArray();
             Bytes bytes(b.begin(), b.end());
             return Var(std::move(bytes));
         }
-        case QVariant::StringList: {
+        case QMetaType::QStringList: {
             Var::ListV list;
             for (const QString& s : q.toStringList()) {
                 list.push_back(Var(qStringToUtf8(s)));
             }
             return Var(std::move(list));
         }
-        case QVariant::List: {
+        case QMetaType::QVariantList: {
             Var::ListV list;
             for (const QVariant& it : q.toList()) {
                 list.push_back(qVariantToVar(it));
             }
             return Var(std::move(list));
         }
-        case QVariant::Map: {
+        case QMetaType::QVariantMap: {
             Var::DictV dict;
             const QVariantMap m = q.toMap();
             for (auto it = m.begin(); it != m.end(); ++it) {
@@ -133,7 +150,7 @@ Var qVariantToVar(const QVariant& q)
             }
             return Var(std::move(dict));
         }
-        case QVariant::Hash: {
+        case QMetaType::QVariantHash: {
             Var::DictV dict;
             const QVariantHash h = q.toHash();
             for (auto it = h.begin(); it != h.end(); ++it) {
@@ -151,7 +168,7 @@ QJsonValue varToQJsonValue(const Var& v)
     switch (v.type()) {
         case Var::NONE: return QJsonValue(QJsonValue::Null);
         case Var::BOOL: return QJsonValue(v.toBool());
-        case Var::INT: return QJsonValue(static_cast<double>(v.toInt64(0)));
+        case Var::INT: return QJsonValue(static_cast<qint64>(v.toInt64(0)));
         case Var::DOUBLE: return QJsonValue(v.toDouble(0.0));
         case Var::STRING: return QJsonValue(utf8ToQString(v.toString()));
         case Var::BIN: {
@@ -189,11 +206,13 @@ Var qJsonValueToVar(const QJsonValue& j)
         return Var(j.toBool());
     }
     if (j.isDouble()) {
-        double d = j.toDouble();
-        std::int64_t i = static_cast<std::int64_t>(d);
-        if (static_cast<double>(i) == d && d >= static_cast<double>(std::numeric_limits<int>::min())
-            && d <= static_cast<double>(std::numeric_limits<int>::max())) {
-            return Var(static_cast<int>(i));
+        const double d = j.toDouble();
+        constexpr double kMaxExactInt = 9007199254740992.0; // 2^53
+        if (std::isfinite(d) && d >= -kMaxExactInt && d <= kMaxExactInt) {
+            const auto i = static_cast<std::int64_t>(d);
+            if (static_cast<double>(i) == d) {
+                return Var(i);
+            }
         }
         return Var(d);
     }

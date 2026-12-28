@@ -292,6 +292,8 @@ Result decodedMessageResult(const rclcpp::SerializedMessage& message,
 class RclcppBackend : public Backend
 {
 public:
+    ~RclcppBackend() override { stop(); }
+
     std::string key() const override { return "rclcpp"; }
     std::string displayName() const override { return "ROS2 rclcpp"; }
     std::string transport() const override { return "rmw"; }
@@ -309,6 +311,7 @@ public:
 
     Var::DictV details() const override
     {
+        std::lock_guard<std::mutex> lock(mu_);
         Var::DictV dict;
         dict["rmw_implementation"] = Var(env("RMW_IMPLEMENTATION"));
         dict["domain_id"] = Var(env("ROS_DOMAIN_ID", "0"));
@@ -345,17 +348,21 @@ public:
             exec_options.context = context_;
             executor_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>(exec_options);
             executor_->add_node(node_);
-            spinning_.store(true);
-            spin_thread_ = std::thread([this]() {
-                while (spinning_.load()) {
-                    executor_->spin_some();
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
+            auto exec = executor_;
+            spin_thread_ = std::thread([exec]() {
+                exec->spin();
             });
         } catch (const std::exception& e) {
             error = e.what();
+            if (executor_ && node_) {
+                executor_->remove_node(node_);
+            }
+            executor_.reset();
             node_.reset();
-            context_.reset();
+            if (context_) {
+                context_->shutdown("ve.ros start failure");
+                context_.reset();
+            }
             return false;
         }
 
@@ -364,11 +371,25 @@ public:
 
     void stop() override
     {
+        std::thread spin_thread;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (executor_) {
+                executor_->cancel();
+            }
+            spin_thread = std::move(spin_thread_);
+        }
+        if (spin_thread.joinable()) {
+            spin_thread.join();
+        }
         {
             std::lock_guard<std::mutex> lock(param_clients_mu_);
             param_clients_.clear();
         }
         std::lock_guard<std::mutex> lock(mu_);
+        if (executor_ && node_) {
+            executor_->remove_node(node_);
+        }
         subscriptions_.clear();
 #ifdef VE_ROS_HAS_GENERIC_PUBSUB
         publishers_.clear();
@@ -376,14 +397,6 @@ public:
         publisher_bridges_.clear();
 #endif
 #endif
-        spinning_.store(false);
-        if (executor_) {
-            executor_->cancel();
-            if (node_)
-                executor_->remove_node(node_);
-        }
-        if (spin_thread_.joinable())
-            spin_thread_.join();
         executor_.reset();
         node_.reset();
         if (context_) {
@@ -596,27 +609,30 @@ public:
                 : request.type;
             if (topic_type.empty()) return Result::fail("topic type is required");
 
+            const std::string pub_key = request.topic + "|" + topic_type + "|"
+                + request.qos.reliability + "|" + request.qos.durability + "|"
+                + request.qos.history + "|" + std::to_string(request.qos.depth);
             publisher = publishers_.value(
-                request.topic, rclcpp::GenericPublisher::SharedPtr{});
+                pub_key, rclcpp::GenericPublisher::SharedPtr{});
             if (!publisher) {
                 publisher = node_->create_generic_publisher(
                     request.topic, topic_type, makeQos(request.qos));
-                publishers_.insertOne(request.topic, publisher);
+                publishers_.insertOne(pub_key, publisher);
             }
 
 #ifdef VE_ROS_HAS_DYNAMIC_TYPESUPPORT
             if (payload_format != "cdr_hex") {
                 bridge = publisher_bridges_.value(
-                    request.topic,
+                    topic_type,
                     std::shared_ptr<ve::ros::rclcpp_backend::DynamicTypesupportBridge>{});
-                if (!bridge || bridge->type() != topic_type) {
+                if (!bridge) {
                     bridge = std::make_shared<
                         ve::ros::rclcpp_backend::DynamicTypesupportBridge>();
                     std::string error;
                     if (!bridge->initialize(topic_type, error))
                         return Result::fail(
                             "failed to initialize dynamic bridge: " + error);
-                    publisher_bridges_.insertOne(request.topic, bridge);
+                    publisher_bridges_.insertOne(topic_type, bridge);
                 }
             }
 #endif
@@ -629,7 +645,8 @@ public:
                 return Result::fail("invalid cdr_hex payload");
             message.reserve(bytes.size());
             auto& raw = message.get_rcl_serialized_message();
-            std::memcpy(raw.buffer, bytes.data(), bytes.size());
+            if (!bytes.empty())
+                std::memcpy(raw.buffer, bytes.data(), bytes.size());
             raw.buffer_length = bytes.size();
         } else {
 #ifdef VE_ROS_HAS_DYNAMIC_TYPESUPPORT
@@ -1004,7 +1021,6 @@ private:
     rclcpp::Node::SharedPtr node_;
     rclcpp::Executor::SharedPtr executor_;
     std::thread spin_thread_;
-    std::atomic<bool> spinning_{false};
     std::string node_name_;
     std::string node_namespace_;
     std::string node_full_name_;

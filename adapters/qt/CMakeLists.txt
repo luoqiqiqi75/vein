@@ -39,6 +39,11 @@ add_library(${VE_QT_LIBRARY})
 
 add_library(Vein::veqt ALIAS ${VE_QT_LIBRARY})
 target_compile_definitions(${VE_QT_LIBRARY} PRIVATE VE_QT_LIBRARY)
+if(APPLE)
+    set_target_properties(${VE_QT_LIBRARY} PROPERTIES INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+    set_target_properties(${VE_QT_LIBRARY} PROPERTIES INSTALL_RPATH "\$ORIGIN")
+endif()
 target_link_libraries(${VE_QT_LIBRARY}
     PUBLIC Vein::ve Qt${QT_VERSION_MAJOR}::Core
     PRIVATE Qt${QT_VERSION_MAJOR}::Widgets
@@ -119,7 +124,13 @@ endif()
 
 if(VE_INSTALL)
     install(TARGETS ${VE_QT_LIBRARY} RUNTIME DESTINATION bin LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
-    install(DIRECTORY include/ DESTINATION include)
+    if(_VE_QT_HAS_QML)
+        install(DIRECTORY include/ DESTINATION include)
+    else()
+        install(DIRECTORY include/ DESTINATION include
+            REGEX "qml/qml_register\\.h$" EXCLUDE
+        )
+    endif()
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/veqt.cmake.in" "${CMAKE_CURRENT_BINARY_DIR}/veqt.cmake" @ONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/veqt.cmake" DESTINATION lib/cmake/Vein/adapters)
 endif()

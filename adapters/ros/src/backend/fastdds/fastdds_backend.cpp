@@ -62,9 +62,7 @@ public:
         participant_->raw()->get_discovered_participants(handles);
         auto names = participant_->raw()->get_participant_names();
 
-        int idx = 0;
-        for (const auto& handle : handles) {
-            (void)handle;
+        for (int idx = 0; idx < static_cast<int>(handles.size()); ++idx) {
             std::string name = idx < static_cast<int>(names.size()) ? names[static_cast<std::size_t>(idx)] : "";
             if (name.empty())
                 name = "(anonymous)";
@@ -77,7 +75,6 @@ public:
             item["namespace"] = Var("");
             item["full_name"] = Var(name);
             items.push_back(Var(std::move(item)));
-            ++idx;
         }
         return items;
     }

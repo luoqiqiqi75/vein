@@ -36,6 +36,8 @@ Var yamlToVar(const YAML::Node& yn)
 
     if (yn.IsScalar()) {
         const std::string scalar = yn.Scalar();
+        if (yn.Tag() == "!")
+            return Var(scalar);
         if (scalar == "true" || scalar == "false")
             return Var(yn.as<bool>());
         try {

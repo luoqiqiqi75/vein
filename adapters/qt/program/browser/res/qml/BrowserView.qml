@@ -1,5 +1,5 @@
 import QtQuick 2.15
-import QtWebView
+import QtWebView 1.1
 import VEQuickNode 1.0
 
 Item {

@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -37,24 +38,28 @@ Data* qtConfigNode()
     if (!r) {
         return nullptr;
     }
-    return r->find("ve/qt/config");
+    if (Data* cfg = r->find("ve/qt/config")) {
+        return cfg;
+    }
+    return r->find("ve/entry/modules/ve/qt/config");
 }
 
 class QtOperationRecorder : public QObject
 {
+    bool event_lock_ = false;
+
 public:
-    explicit QtOperationRecorder(QObject* parent) : QObject(parent) {}
+    explicit QtOperationRecorder(QObject* parent = nullptr) : QObject(parent) {}
 
 protected:
     bool eventFilter(QObject* o, QEvent* e) override
     {
-        static bool event_lock = false;
-        auto lock_f = [] {
-            if (event_lock) {
+        auto lock_f = [this] {
+            if (event_lock_) {
                 return false;
             }
-            event_lock = true;
-            QTimer::singleShot(0, [] { event_lock = false; });
+            event_lock_ = true;
+            QTimer::singleShot(0, this, [this] { event_lock_ = false; });
             return true;
         };
         switch (e->type()) {
@@ -84,7 +89,7 @@ protected:
     }
 };
 
-static void installQtMessageHandlerIfNeeded(Data* cfg)
+static bool installQtMessageHandlerIfNeeded(Data* cfg, QtMessageHandler& prev_out)
 {
     bool on = true;
     if (cfg) {
@@ -93,31 +98,34 @@ static void installQtMessageHandlerIfNeeded(Data* cfg)
         }
     }
     if (!on) {
-        return;
+        return false;
     }
 
-    qInstallMessageHandler([](QtMsgType type, const QMessageLogContext&, const QString& msg) {
-        QString thread_info = (QThread::currentThread() == QCoreApplication::instance()->thread())
+    prev_out = qInstallMessageHandler([](QtMsgType type, const QMessageLogContext&, const QString& msg) {
+        auto* app = QCoreApplication::instance();
+        QString thread_info = (app && QThread::currentThread() == app->thread())
             ? QStringLiteral("M")
             : QString::number(reinterpret_cast<unsigned long long>(QThread::currentThreadId()) & 0xffffffff, 16);
+        const std::string text = msg.toStdString();
         switch (type) {
             case QtDebugMsg:
-                veLogD << thread_info.toStdString() << ") " << msg.toLocal8Bit().constData();
+                veLogD << thread_info.toStdString() << ") " << text;
                 break;
             case QtInfoMsg:
-                veLogI << thread_info.toStdString() << ") " << msg.toStdString();
+                veLogI << thread_info.toStdString() << ") " << text;
                 break;
             case QtWarningMsg:
-                veLogW << thread_info.toStdString() << ") " << msg.toStdString();
+                veLogW << thread_info.toStdString() << ") " << text;
                 break;
             case QtCriticalMsg:
-                veLogE << thread_info.toStdString() << ") " << msg.toStdString();
+                veLogE << thread_info.toStdString() << ") " << text;
                 break;
             case QtFatalMsg:
-                veLogS << thread_info.toStdString() << ") " << msg.toStdString();
+                veLogS << thread_info.toStdString() << ") " << text;
                 break;
         }
     });
+    return true;
 }
 
 } // namespace
@@ -158,24 +166,36 @@ void applyEarlySettings()
 #if defined(Q_OS_WIN)
         const char* env_key = "PATH";
         const char sep = ';';
+#elif defined(Q_OS_MACOS)
+        const char* env_key = "DYLD_LIBRARY_PATH";
+        const char sep = ':';
 #else
         const char* env_key = "LD_LIBRARY_PATH";
         const char sep = ':';
 #endif
-        QString full = QString::fromLocal8Bit(qgetenv(env_key));
+        QString existing = QString::fromLocal8Bit(qgetenv(env_key));
         QString current_dir = QDir().absolutePath();
+        QString prefix;
         for (Data* path_d : *prep_root) {
             QString env_path = QString::fromStdString(path_d->getString(""));
-            if (env_path.startsWith('.')) {
+            if (env_path.isEmpty()) {
+                continue;
+            }
+            if (env_path == QLatin1String(".")) {
+                env_path = current_dir;
+            } else if (env_path.startsWith(QLatin1String("./")) || env_path.startsWith(QLatin1String(".\\"))) {
                 env_path.replace(0, 1, current_dir);
             }
             env_path.replace('/', QDir::separator());
-            if (!full.isEmpty()) {
-                full.append(sep);
+            if (!prefix.isEmpty()) {
+                prefix.append(sep);
             }
-            full.append(env_path);
+            prefix.append(env_path);
         }
-        qputenv(env_key, full.toLocal8Bit());
+        if (!prefix.isEmpty()) {
+            QString full = existing.isEmpty() ? prefix : (prefix + sep + existing);
+            qputenv(env_key, full.toLocal8Bit());
+        }
     }
 }
 
@@ -286,6 +306,23 @@ public:
         }
     }
 
+    void runTask(Task& task)
+    {
+        // Keep QtTimerState pinned for the duration of the check; if QtTimers
+        // has already been torn down, owner_ is gone and the queued task drops.
+        if (state_.expired()) return;
+        Loop* prev = loop::current();
+        loop::setCurrent(owner_);
+        try {
+            task();
+        } catch (const std::exception& e) {
+            veLogE << "qt loop task threw:" << e.what();
+        } catch (...) {
+            veLogE << "qt loop task threw";
+        }
+        loop::setCurrent(prev);
+    }
+
     void stop(const QtTimerRecPtr& rec)
     {
         if (!rec->qt_id) return;
@@ -351,6 +388,7 @@ public:
         // host stops its native timers as it dies; cross-thread QObject
         // destruction is deferred to its owning event loop.
         state_->cancelAll();
+        state_.reset();
         if (!host_) return;
         if (host_->thread() == QThread::currentThread()) delete host_;
         else host_->deleteLater();
@@ -364,7 +402,8 @@ public:
         auto rec = std::make_shared<QtTimerRec>();
         rec->tick     = std::move(tick);
         rec->handle   = ++seq_;
-        rec->interval = static_cast<int>(ms);
+        constexpr uint64_t kMaxInt = static_cast<uint64_t>(std::numeric_limits<int>::max());
+        rec->interval = static_cast<int>(ms > kMaxInt ? kMaxInt : ms);
         rec->repeat   = repeat;
 
         state_->add(rec);
@@ -381,6 +420,19 @@ public:
         if (rec->dead()) return false;   // a single shot already retired it
         kill(rec);
         return true;
+    }
+
+    void post(Task task)
+    {
+        if (!task || !host_) return;
+        QMetaObject::invokeMethod(host_, [host = host_, task = std::move(task)]() mutable {
+            host->runTask(task);
+        }, Qt::QueuedConnection);
+    }
+
+    void cancelAll()
+    {
+        state_->cancelAll();
     }
 
 private:
@@ -407,10 +459,7 @@ QtLoop::~QtLoop() = default;
 
 void QtLoop::post(Task task)
 {
-    if (!task || !loop_) return;
-    QMetaObject::invokeMethod(loop_, [task = std::move(task)]() mutable {
-        task();
-    }, Qt::QueuedConnection);
+    timers_->post(std::move(task));
 }
 
 size_t QtLoop::processEvents()
@@ -440,10 +489,7 @@ QtMainLoop::~QtMainLoop() = default;
 
 void QtMainLoop::post(Task task)
 {
-    if (!task || !app_) return;
-    QMetaObject::invokeMethod(app_, [task = std::move(task)]() mutable {
-        task();
-    }, Qt::QueuedConnection);
+    timers_->post(std::move(task));
 }
 
 size_t QtMainLoop::processEvents()
@@ -466,10 +512,12 @@ int QtMainLoop::exec()
 void QtMainLoop::quit(int exit_code)
 {
     if (this == loop::main()) {
-        post([this, exit_code] {
-            _exit_code.store(exit_code);
-            QCoreApplication::exit(exit_code);
-        });
+        _exit_code.store(exit_code);
+        if (app_) {
+            QMetaObject::invokeMethod(app_, [exit_code] {
+                QCoreApplication::exit(exit_code);
+            }, Qt::QueuedConnection);
+        }
     } else {
         Loop::quit(exit_code);
         QCoreApplication::exit(exit_code);
@@ -478,6 +526,7 @@ void QtMainLoop::quit(int exit_code)
 
 bool QtMainLoop::stop()
 {
+    timers_->cancelAll();
     const bool active = _running.exchange(false);
     if (active) QCoreApplication::exit(_exit_code.load());
     return active;
@@ -499,19 +548,42 @@ class QtModule : public Module
     QtMainLoop* main_loop_ = nullptr;
     Loop* previous_main_loop_ = nullptr;
     bool owns_app_ = false;
+    bool installed_msg_handler_ = false;
+    QtMessageHandler prev_msg_handler_ = nullptr;
+    std::unique_ptr<QtOperationRecorder> recorder_;
     // Qt keeps a reference to the argument count for the life of the app.
     std::pair<int, char**> args_{};
+
+    void cleanup()
+    {
+        if (recorder_) {
+            if (app_) app_->removeEventFilter(recorder_.get());
+            recorder_.reset();
+        }
+        if (installed_msg_handler_) {
+            qInstallMessageHandler(prev_msg_handler_);
+            installed_msg_handler_ = false;
+            prev_msg_handler_ = nullptr;
+        }
+        if (main_loop_) {
+            loop::setMain(previous_main_loop_);
+            if (loop::current() == main_loop_) loop::setCurrent(previous_main_loop_);
+            delete main_loop_;
+            main_loop_ = nullptr;
+        }
+        if (owns_app_) {
+            delete app_;
+            owns_app_ = false;
+        }
+        app_ = nullptr;
+    }
 
 public:
     QtModule() = default;
 
     ~QtModule() override
     {
-        if (!main_loop_) return;
-        loop::setMain(previous_main_loop_);
-        if (loop::current() == main_loop_) loop::setCurrent(previous_main_loop_);
-        delete main_loop_;
-        if (owns_app_) delete app_;
+        cleanup();
     }
 
 protected:
@@ -549,16 +621,23 @@ protected:
     {
         Data* cfg = data()->find("config");
 
-        installQtMessageHandlerIfNeeded(cfg);
+        if (!installed_msg_handler_) {
+            installed_msg_handler_ = installQtMessageHandlerIfNeeded(cfg, prev_msg_handler_);
+        }
 
-        if (cfg && qApp) {
+        if (cfg && app_ && !recorder_) {
             if (Data* n = cfg->find("rescue/record_ui_events")) {
                 if (n->getBool(false)) {
-                    static QtOperationRecorder recorder(nullptr);
-                    qApp->installEventFilter(&recorder);
+                    recorder_ = std::make_unique<QtOperationRecorder>();
+                    app_->installEventFilter(recorder_.get());
                 }
             }
         }
+    }
+
+    void deinit() override
+    {
+        cleanup();
     }
 };
 
