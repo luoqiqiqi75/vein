@@ -29,6 +29,9 @@ BIN_ENDIAN_LE = 1
 BIN_RECORD_SIZE = 40
 BIN_FLAG_CHECKSUM = 0x0001
 BIN_INVALID_IDX = 0xFFFFFFFF
+# Only structural leaves use BIN_INVALID_IDX. Empty values have a MessagePack payload.
+EMPTY_LIST = object()
+EMPTY_DICT = object()
 BIN_HASH_THRESHOLD = 12
 
 BIN_NONE = 0
@@ -107,6 +110,10 @@ def encode_bin_tree(
     def encode_val(v: Any) -> Tuple[int, int]:
         if v is None:
             return BIN_NONE, 0
+        if v is EMPTY_LIST:
+            return BIN_LIST, BIN_INVALID_IDX
+        if v is EMPTY_DICT:
+            return BIN_DICT, BIN_INVALID_IDX
         if type(v) is bool:
             return BIN_BOOL, (1 if v else 0)
         if isinstance(v, int):
@@ -425,7 +432,7 @@ def decode_bin_records(
             val = bytes(pay_pool[b_start : b_start + blen])
         elif val_type in (BIN_LIST, BIN_DICT):
             if val_payload == BIN_INVALID_IDX:
-                val = {} if val_type == BIN_DICT else []
+                val = EMPTY_DICT if val_type == BIN_DICT else EMPTY_LIST
             else:
                 if val_payload + 4 > pay_size:
                     raise ValueError("Corrupt VEBN container payload")

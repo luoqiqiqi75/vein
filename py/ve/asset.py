@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, overload
 
-from .bin_format import BIN_HASH_THRESHOLD, decode_bin_records, encode_bin_tree
+from .bin_format import BIN_HASH_THRESHOLD, EMPTY_DICT, EMPTY_LIST, decode_bin_records, encode_bin_tree
 from .data import Data, KEY_SEP, PATH_SEP, parse_key, split_path, to_key
 from .tree_util import (
     format_tree_dump,
@@ -87,9 +87,9 @@ class Asset:
             if not ch and val is None:
                 cc, nc = node.capacity()
                 if nc >= 0:
-                    val = {}
+                    val = EMPTY_DICT
                 elif cc >= 0:
-                    val = []
+                    val = EMPTY_LIST
             return cls(node.name(), val, ch)
 
         return _build(root)
@@ -122,11 +122,11 @@ class Asset:
                 else:
                     ch_list.append(cls.from_native(v, ks))
             if not ch_list and own_val is None:
-                own_val = {}
+                own_val = EMPTY_DICT
             return cls(name, own_val, tuple(ch_list))
         if isinstance(obj, list):
             ch_list = [cls.from_native(elem, "") for elem in obj]
-            return cls(name, [] if not ch_list else None, tuple(ch_list))
+            return cls(name, EMPTY_LIST if not ch_list else None, tuple(ch_list))
         return cls(name, obj, ())
 
     @classmethod
@@ -239,6 +239,13 @@ class Asset:
                     rank = total
                 total += 1
         return nm if total <= 1 else to_key(nm, rank, key_sep)
+
+    def capacity(self) -> Tuple[int, int]:
+        if self._value is EMPTY_DICT:
+            return 0, 0
+        if self._value is EMPTY_LIST:
+            return 0, -1
+        return len(self._children) or -1, len(self._named) if self._named is not None else -1
 
     def count(self, name: Optional[str] = None) -> int:
         children = self._children
@@ -456,6 +463,10 @@ class Asset:
         overlap: int = 0,
     ) -> Any:
         if path is None:
+            if self._value is EMPTY_LIST:
+                return []
+            if self._value is EMPTY_DICT:
+                return {}
             return default if self._value is None else self._value
         if isinstance(path, int) and not isinstance(path, bool):
             ch = self.child(path)
@@ -465,7 +476,7 @@ class Asset:
             ch = self.find(path)
         if ch is None or ch._value is None:
             return default
-        return ch._value
+        return ch.get()
 
     def to_native(self, depth: int = -1, auto_ignore: bool = True) -> Any:
         return node_to_native(self, depth, auto_ignore)
@@ -484,7 +495,7 @@ class Asset:
         return search_node_tree(
             self,
             lambda n: n._name,
-            lambda n: n._value,
+            lambda n: n.get(),
             lambda n: n.child_entries(),
             pattern,
             mode=mode,
@@ -498,7 +509,7 @@ class Asset:
         return format_tree_dump(
             self,
             root_label,
-            lambda n: n._value,
+            lambda n: n.get(),
             lambda n: n.count(),
             lambda n: n.child_entries(),
             depth,

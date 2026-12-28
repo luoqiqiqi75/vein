@@ -43,7 +43,9 @@ def _http_norm(raw_path: str) -> str:
 
 
 def _origins(node: Data) -> list[str]:
-    config = node.find("config/allowed_origins") or node.find("config/cors_origins")
+    config = node.find("config/allowed_origins")
+    if config is None:
+        config = node.find("config/cors_origins")
     value = config.to_native() if config is not None else node.get("config/cors_origin")
     if isinstance(value, list):
         return [str(o) for o in value if o]
@@ -208,7 +210,10 @@ def attach_to(
             return JSONResponse({"error": "invalid json"}, status_code=400)
         root = root_getter()
         norm = _http_norm(path)
-        node = root if not norm else root.at(norm, key_sep="#")
+        try:
+            node = root if not norm else root.at(norm, key_sep="#")
+        except (ValueError, IndexError):
+            return JSONResponse({"error": "invalid path"}, status_code=400)
         node.from_native(body, COPY_STRICT if req.method == "POST" else COPY_DEFAULT)
         return Response(status_code=200)
 
@@ -384,6 +389,9 @@ async def serve(
     port: Optional[int] = None,
     hub: Optional[SyncHub] = None,
     log_level: str = "warning",
+    *,
+    cors: Optional[bool] = None,
+    cors_origins: Optional[Sequence[str]] = None,
 ) -> None:
     """Start standalone VE Node server (FastAPI + Uvicorn)."""
     import uvicorn
@@ -403,7 +411,7 @@ async def serve(
         http_d.at("runtime").update("port", eff_port)
         http_d.at("runtime").update("listening", True)
 
-    app = create_app(hub)
+    app = create_app(hub, cors=cors, cors_origins=cors_origins)
     ws_ping = (ping_ms / 1000.0) if ping_ms > 0 else None
     config = uvicorn.Config(
         app,

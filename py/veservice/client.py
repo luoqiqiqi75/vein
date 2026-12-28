@@ -123,8 +123,12 @@ class AsyncVeClient:
                 self._reader.cancel()
             await asyncio.gather(self._reader, return_exceptions=True)
         if self._stream is not None:
-            await self._stream.close()
+            stream = self._stream
             self._stream = None
+            try:
+                await stream.close()
+            except Exception:
+                pass
 
     def subscription_key(self, path):
         """Resolve a canonical event path to the key supplied by the subscriber."""
@@ -168,8 +172,19 @@ class AsyncVeClient:
                     if wait:
                         continue
                 # The next event may be buffered and ready before send() resumes.
-                if subscription is not None and msg["code"] == 0 and isinstance(msg.get("path"), str):
-                    self._aliases[msg["path"]] = subscription
+                if subscription is not None and msg["code"] == 0:
+                    op_name, sub_key = subscription
+                    if op_name == "subscribe":
+                        self._aliases = {
+                            p: k for p, k in self._aliases.items() if k != sub_key and p != sub_key
+                        }
+                        if isinstance(msg.get("path"), str):
+                            self._aliases[msg["path"]] = sub_key
+                    elif op_name == "unsubscribe":
+                        resolved = self.subscription_key(sub_key)
+                        self._aliases = {
+                            p: k for p, k in self._aliases.items() if k != resolved and p != sub_key
+                        }
                 future.set_result(msg)
         except (EOFError, StopAsyncIteration):
             pass
@@ -178,8 +193,12 @@ class AsyncVeClient:
         finally:
             if not self._closed:
                 self._disconnect(error)
-                await stream.close()
+            if self._stream is stream:
                 self._stream = None
+            try:
+                await stream.close()
+            except Exception:
+                pass
 
     def _make_http_conn(self, timeout):
         cls = http.client.HTTPSConnection if self._http_scheme == "https" else http.client.HTTPConnection
@@ -238,17 +257,23 @@ class AsyncVeClient:
                 on_accepted()
             return reply
 
+        stream = self._stream
+        if stream is None or self._closed:
+            raise ConnectionError("Closed")
         future = asyncio.get_running_loop().create_future()
         subscription = None
-        if message.get("op") == "subscribe" and isinstance(message.get("params"), dict):
-            subscription = _path(message["params"].get("path", ""))
+        op_name = message.get("op")
+        if op_name in ("subscribe", "unsubscribe") and isinstance(message.get("params"), dict):
+            raw_path = message["params"].get("path", "")
+            if isinstance(raw_path, str):
+                subscription = (op_name, _path(raw_path))
         self._pending[request_id] = (future, wait_async_result, on_accepted, subscription)
         try:
-            if isinstance(self._stream, TcpChannel):
-                size = await self._stream.send_envelope(payload)
+            if isinstance(stream, TcpChannel):
+                size = await stream.send_envelope(payload)
             else:
                 text = json.dumps(payload, ensure_ascii=False)
-                await self._stream.send(text)
+                await stream.send(text)
                 size = len(text.encode())
             if self.on_traffic:
                 self.on_traffic(size, 0)

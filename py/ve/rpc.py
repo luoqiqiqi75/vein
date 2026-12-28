@@ -51,9 +51,13 @@ def _derive_http_url(ws_url: str) -> str:
 def _sync_global_root(target: Data, incoming: Data, flags: int) -> None:
     """Mirror remote children while preserving the local ve/ subtree."""
     if flags & COPY_REMOVE:
-        for child, match in _pair_children(target, incoming):
-            if child.name() != "ve" and (match is None or child.name() != match.name()):
-                target.take(child)
+        to_remove = [
+            child
+            for child, match in _pair_children(target, incoming)
+            if child.name() != "ve" and (match is None or child.name() != match.name())
+        ]
+        for child in reversed(to_remove):
+            target.take(child)
     for src_ch, dst in _pair_children(incoming, target):
         if src_ch.name() == "ve" or (dst is not None and dst.name() == "ve"):
             continue
@@ -110,6 +114,7 @@ class NodeClient:
         self._generation = 0
         self._connecting_task: Optional[asyncio.Task[NodeClient]] = None
         self._reconnect_task: Optional[asyncio.Task[None]] = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._reconnect_attempts = 0
         self._url_unsub: Optional[Callable[[], None]] = None
         self._subscriptions: Dict[str, tuple[int, bool]] = {}
@@ -261,7 +266,9 @@ class NodeClient:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
                 return
-            loop.create_task(self._switch_url())
+            task = loop.create_task(self._switch_url())
+            self._bg_tasks.add(task)
+            task.add_done_callback(self._bg_tasks.discard)
 
         self._url_unsub = self._config_node().at("url").on_changed(_on_url_change)
 
@@ -279,11 +286,14 @@ class NodeClient:
         self._connecting_task = None
         self._set_status("connecting")
         if old is not None:
-            await old.close()
+            try:
+                await old.close()
+            except Exception:
+                pass
         if self._closed or generation != self._generation or next_url != self.url:
             return
         self._cmd._clear_remote_origin(self._origin)
-        connecting = self._start_connect()
+        connecting = self._start_connect(auto_reconnect=True)
         generation = self._generation
         try:
             await connecting
@@ -321,7 +331,7 @@ class NodeClient:
         self._set_status("connecting")
         return await self._start_connect()
 
-    def _start_connect(self) -> "asyncio.Task[NodeClient]":
+    def _start_connect(self, *, auto_reconnect: bool = False) -> "asyncio.Task[NodeClient]":
         self._generation += 1
         gen = self._generation
 
@@ -387,7 +397,7 @@ class NodeClient:
                 if gen == self._generation:
                     self._cmd._clear_remote_origin(self._origin)
                     self._runtime_node().update("last_error", str(exc))
-                    if self._status == "connecting":
+                    if self._status == "connecting" and not (auto_reconnect and self._reconnect_enabled()):
                         self._set_status("failed")
                 raise
             service.on_disconnect = _on_disconnect
@@ -429,18 +439,32 @@ class NodeClient:
     async def close(self) -> None:
         self._closed = True
         self._generation += 1
+        cur_task = asyncio.current_task()
+        connecting = self._connecting_task
         self._connecting_task = None
+        if connecting is not None and connecting is not cur_task:
+            connecting.cancel()
+            try:
+                await connecting
+            except BaseException:
+                pass
         if self._url_unsub is not None:
             self._url_unsub()
             self._url_unsub = None
         self._active_url = ""
-        if self._reconnect_task is not None and self._reconnect_task is not asyncio.current_task():
+        if self._reconnect_task is not None and self._reconnect_task is not cur_task:
             self._reconnect_task.cancel()
             try:
                 await self._reconnect_task
             except BaseException:
                 pass
             self._reconnect_task = None
+        bg_tasks = [t for t in self._bg_tasks if t is not cur_task and not t.done()]
+        for task in bg_tasks:
+            task.cancel()
+        if bg_tasks:
+            await asyncio.gather(*bg_tasks, return_exceptions=True)
+        self._bg_tasks.clear()
         self._subscriptions.clear()
         if self.service is not None:
             await self.service.close()

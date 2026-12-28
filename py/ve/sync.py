@@ -95,6 +95,13 @@ class SyncHub:
         self._cmd = registry
         self._peers: Dict[str, _PeerSession] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._tasks: set[asyncio.Task[Any]] = set()
+
+    def _spawn(self, loop: asyncio.AbstractEventLoop, coro: Any) -> asyncio.Task[Any]:
+        task = loop.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+        return task
 
     async def on_connect(self, conn: PeerConnection) -> None:
         loop = asyncio.get_running_loop()
@@ -141,7 +148,7 @@ class SyncHub:
                 return {"code": -2, "message": "command params must be an object or array"}
             result = await self._cmd.run_local(item["cmd"], params)
             return result.to_dict()
-        except (TypeError, ValueError, OverflowError) as exc:
+        except (TypeError, ValueError, IndexError, OverflowError) as exc:
             return {"code": -2, "message": str(exc)}
         except Exception as exc:
             return {"code": -1, "message": str(exc)}
@@ -213,7 +220,7 @@ class SyncHub:
                 if peer_id and peer_id in self._peers:
                     await self._safe_send(self._peers[peer_id].conn, final_reply)
 
-            asyncio.create_task(_run_background())
+            self._spawn(asyncio.get_running_loop(), _run_background())
             accepted: Dict[str, Any] = {"code": 0, "accepted": True}
             if req_id is not None:
                 accepted["id"] = req_id
@@ -370,8 +377,7 @@ class SyncHub:
             def _emit(ev: DataEvent) -> None:
                 if once:
                     session.unsubs.pop(target_path, None)
-                val_only = depth == 0 or target.empty()
-                payload_data = ev.value if val_only else target.to_native(depth, auto_ignore=True)
+                payload_data = target.get() if depth == 0 else target.to_native(depth, auto_ignore=True)
                 event_msg = {"event": "data.changed", "path": target_path, "data": payload_data}
                 loop = session.loop or self._loop
                 if loop is None or loop.is_closed() or not loop.is_running():
@@ -381,11 +387,11 @@ class SyncHub:
                 except RuntimeError:
                     running = None
                 if running is loop:
-                    loop.create_task(self._safe_send(session.conn, event_msg))
+                    self._spawn(loop, self._safe_send(session.conn, event_msg))
                 else:
                     def _schedule(msg: Dict[str, Any] = event_msg) -> None:
                         if not loop.is_closed():
-                            loop.create_task(self._safe_send(session.conn, msg))
+                            self._spawn(loop, self._safe_send(session.conn, msg))
 
                     try:
                         loop.call_soon_threadsafe(_schedule)
@@ -399,7 +405,7 @@ class SyncHub:
             if target_path != path:
                 reply["path"] = target_path
             if params.get("immediate"):
-                reply["data"] = target.get() if (depth == 0 or target.empty()) else target.to_native(depth, auto_ignore=True)
+                reply["data"] = target.get() if depth == 0 else target.to_native(depth, auto_ignore=True)
             return reply
 
         if op == "unsubscribe":

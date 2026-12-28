@@ -72,7 +72,8 @@ def _serialize_xml_node(
             attr_name = nm[1:]
             val = ch.get()
             if attr_name and _is_text_val(val):
-                attrs.append(f"{attr_name}={xml_quoteattr(str(val))}")
+                val_str = ("true" if val else "false") if isinstance(val, bool) else str(val)
+                attrs.append(f"{attr_name}={xml_quoteattr(val_str)}")
         elif depth != 0:
             elem_children.append(ch)
 

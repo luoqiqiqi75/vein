@@ -32,4 +32,10 @@ if __name__ == "__main__":
     register_example()
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 12199
     print(f"HTTP http://127.0.0.1:{port}  WebSocket ws://127.0.0.1:{port}/ws", flush=True)
-    asyncio.run(ve.serve(host="127.0.0.1", port=port))
+    asyncio.run(
+        ve.serve(
+            host="127.0.0.1",
+            port=port,
+            cors_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+        )
+    )

@@ -575,6 +575,26 @@ class Data:
             return self._at_key(path, overlap, key_sep)
         if not path:
             return self
+        if key_sep in path:
+            probe: Optional[Data] = self
+            for seg in path.split(path_sep):
+                if not seg:
+                    continue
+                if key_sep in seg:
+                    parsed = parse_key(seg, key_sep)
+                    if parsed is None:
+                        raise ValueError(f"invalid key: {seg!r}")
+                    nm, idx = parsed
+                    existing = (
+                        (probe.child(idx) if not nm else probe.child(nm, idx))
+                        if probe is not None
+                        else None
+                    )
+                    if existing is None and idx < 0:
+                        raise IndexError(f"negative index out of range: {idx}")
+                    probe = existing
+                else:
+                    probe = probe._find_key(seg, key_sep) if probe is not None else None
         cur: Data = self
         for seg in path.split(path_sep):
             if seg:
@@ -886,7 +906,7 @@ class Data:
         if not path:
             return False
         node = self.find(path)
-        if node is None or node._parent is None:
+        if node is None or node is self or node._parent is None:
             return False
         return node._parent.take(node) is not None
 
@@ -1012,15 +1032,9 @@ class Data:
         do_update = bool(copy_flags & COPY_UPDATE)
         do_replace = bool(copy_flags & COPY_REPLACE)
 
-        other_val = other.get()
-        asset_empty: Optional[str] = None
-        if not isinstance(other, Data) and other.empty():
-            if isinstance(other_val, dict) and not other_val:
-                asset_empty = "dict"
-                other_val = None
-            elif isinstance(other_val, list) and not other_val:
-                asset_empty = "list"
-                other_val = None
+        cc, nc = other.capacity()
+        # Asset.get() projects structural leaves as containers. Data stores only their capacity.
+        other_val = None if not isinstance(other, Data) and cc == 0 else other.get()
 
         if depth != 0:
             if do_remove and self._children:
@@ -1036,15 +1050,9 @@ class Data:
                         self.take(ch)
 
             if do_insert:
-                if isinstance(other, Data):
-                    cc, nc = other.capacity()
-                    self.reserve(cc, nc)
-                elif other.count() > 0:
-                    self.reserve(other.count())
-                elif asset_empty == "dict":
-                    self.reserve(0, 0)
-                elif asset_empty == "list":
-                    self.reserve(0)
+                if do_remove and do_replace and not self._children:
+                    self._children = self._name_index = None
+                self.reserve(cc, nc)
 
             next_depth = -1 if depth < 0 else depth - 1
             for src_child, dst_child in _pair_children(other, self):

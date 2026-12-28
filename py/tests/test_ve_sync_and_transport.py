@@ -989,3 +989,56 @@ def test_gzip_asset_output_is_bounded():
     for n in (1, 256 * 1024 * 1024 + 1):
         with pytest.raises(ValueError, match="GZIP"):
             Asset.from_bytes(compressed[:-4] + n.to_bytes(4, "little"))
+
+
+def test_regression_sync_global_root_vebn_empty_xml_bool_and_invalid_path():
+    import struct
+    from fastapi.testclient import TestClient
+    from ve.bin_format import BIN_HEADER_SIZE, BIN_INVALID_IDX, BIN_RECORD_SIZE
+    from ve.rpc import _sync_global_root
+
+    # 1. _sync_global_root with COPY_REMOVE removes all unmatched keys without skipping
+    target = Data("")
+    target.at("a").set(1)
+    target.at("b").set(2)
+    target.at("c").set(3)
+    target.at("ve/local").set("keep")
+    incoming = Data("")
+    incoming.at("d").set(4)
+    _sync_global_root(target, incoming, COPY_STRICT)
+    assert target.ls() == ["ve", "d"]
+    assert target.get("ve/local") == "keep"
+    assert target.get("d") == 4
+
+    # 2. VEBN empty containers emit BIN_INVALID_IDX payload (C++/JS/Py parity)
+    empty_src = Data("")
+    empty_src.at("obj").reserve(0, 0)
+    empty_src.at("arr").reserve(0)
+    raw = schema.from_data("bin", empty_src)
+    # Node 1 (obj) and Node 2 (arr) val_payload u64 sits at record offset +32
+    for nid in (1, 2):
+        (payload_val,) = struct.unpack_from("<Q", raw, BIN_HEADER_SIZE + nid * BIN_RECORD_SIZE + 32)
+        assert payload_val == BIN_INVALID_IDX
+    restored = Data("")
+    assert schema.to_data("bin", restored, raw) is True
+    assert restored.to_native() == {"obj": {}, "arr": []}
+
+    # 3. XML bool attributes serialize lowercase true/false
+    xml_node = Data("cfg")
+    xml_node.at("@enabled").set(True)
+    xml_node.at("@debug").set(False)
+    xml_out = schema.from_data("xml", xml_node)
+    assert 'enabled="true"' in xml_out and 'debug="false"' in xml_out
+
+    # 4. Data.at and HTTP /data reject invalid paths cleanly without partial ancestor creation
+    r = Data("")
+    with pytest.raises(ValueError):
+        r.at("brand/new/a#bad")
+    assert r.find("brand") is None
+    assert r.erase("/") is False
+
+    app = create_app(root_getter=lambda: r)
+    with TestClient(app, base_url="http://127.0.0.1:12345") as client:
+        resp = client.put("/data/brand/new/a%23bad", json=1)
+        assert resp.status_code == 400
+    assert r.find("brand") is None

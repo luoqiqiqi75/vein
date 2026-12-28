@@ -22,14 +22,16 @@ import json
 from typing import Any, Dict, List, Optional, Protocol, Union
 
 from .asset import Asset
-from .bin_format import decode_bin_records, encode_bin_tree
+from .bin_format import EMPTY_DICT, EMPTY_LIST, encode_bin_tree
 from .data import COPY_DEFAULT, Data
 from .text_formats import export_md_tree, export_xml_tree, import_md_tree, import_xml_tree
 
 
 def _bin_encode_val(node: Union[Data, Asset], auto_ignore: bool) -> Any:
     val = node.get()
-    if val is not None or not isinstance(node, Data):
+    if isinstance(node, Asset):
+        return node._value
+    if val is not None:
         return val
     for c in node:
         if auto_ignore and c.name().startswith("_"):
@@ -37,9 +39,9 @@ def _bin_encode_val(node: Union[Data, Asset], auto_ignore: bool) -> Any:
         return None
     cc, nc = node.capacity()
     if nc >= 0:
-        return {}
+        return EMPTY_DICT
     if cc >= 0:
-        return []
+        return EMPTY_LIST
     return None
 
 
@@ -135,7 +137,7 @@ class _BinFormat:
         self,
         node: Asset,
         *,
-        auto_ignore: bool = False,
+        auto_ignore: bool = True,
         compress: bool = False,
         checksum: bool = False,
     ) -> bytes:
@@ -147,39 +149,10 @@ class _BinFormat:
         raw: Union[bytes, bytearray, memoryview],
         copy_flags: int = COPY_DEFAULT,
     ) -> bool:
-        try:
-            records = decode_bin_records(raw)
-        except ValueError:
+        asset = self.to_asset(raw)
+        if asset is None:
             return False
-        if not records:
-            return False
-
-        # Bottom-up construction from BFS table (zero recursion)
-        built: List[Optional[Data]] = [None] * len(records)
-        for idx in range(len(records) - 1, -1, -1):
-            nm, val, ch_start, ch_count = records[idx]
-            cur = Data(nm)
-            if ch_count == 0 and isinstance(val, dict) and not val:
-                cur.reserve(0, 0)
-                val = None
-            elif ch_count == 0 and isinstance(val, list) and not val:
-                cur.reserve(0)
-                val = None
-            if val is not None:
-                cur.set(val)
-            if ch_count > 0:
-                ch_list = [
-                    built[ci]
-                    for ci in range(ch_start, ch_start + ch_count)
-                    if built[ci] is not None
-                ]
-                cur.insert(ch_list)  # type: ignore[arg-type]
-            built[idx] = cur
-
-        root_tmp = built[0]
-        if root_tmp is None:
-            return False
-        node.copy(root_tmp, copy_flags)
+        node.from_asset(asset, copy_flags)
         return True
 
     def to_asset(self, raw: Union[bytes, bytearray, memoryview]) -> Optional[Asset]:

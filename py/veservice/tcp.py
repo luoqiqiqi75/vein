@@ -57,4 +57,7 @@ class TcpChannel:
 
     async def close(self):
         self.writer.close()
-        await self.writer.wait_closed()
+        try:
+            await self.writer.wait_closed()
+        except OSError:
+            pass
