@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 from urllib.parse import urlparse
 import urllib.request
@@ -75,38 +76,48 @@ class NodeClient:
         subscribe_paths: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
         reconnect: Optional[bool] = None,
         reconnect_ms: Optional[int] = None,
+        reconnect_max_ms: Optional[int] = None,
+        max_reconnect_attempts: Optional[int] = None,
         timeout_ms: Optional[int] = None,
         root_getter: Callable[[], Data] = global_data.root,
         assets: AssetMountTable = global_asset,
-        registry: CommandRegistry = global_command,
+        registry: Optional[CommandRegistry] = None,
+        http_transport: Optional[Any] = None,
     ) -> None:
-        self.mount_path = "/".join(split_path(mount_path))
+        self._mount_path = "/".join(split_path(mount_path))
         self._root_getter = root_getter
         self._assets = assets
-        self._cmd = registry
-        link_key = self.mount_path or "root"
+        self._cmd = (
+            registry
+            if registry is not None
+            else (CommandRegistry(root_getter=self._mount_node) if self._mount_path else global_command)
+        )
+        self.registry = self._cmd
+        self._http_transport = http_transport
+        link_key = self._mount_path or "root"
         self._link_path = f"ve/client/node/{link_key}"
         self._origin = f"link:{link_key}:{id(self)}"
         self.service: Optional[AsyncVeClient] = None
+        self._active_url = ""
+        self._generation = 0
+        self._connecting_task: Optional[asyncio.Task[NodeClient]] = None
         self._reconnect_task: Optional[asyncio.Task[None]] = None
+        self._reconnect_attempts = 0
+        self._url_unsub: Optional[Callable[[], None]] = None
         self._subscriptions: Dict[str, tuple[int, bool]] = {}
         self._initial_targets: Optional[List[Union[str, Dict[str, Any]]]] = (
             list(subscribe_paths) if subscribe_paths is not None else None
         )
         self._connected = False
-        self._state_listeners: List[Callable[[bool], None]] = []
+        self._status = "disconnected"
         self._closed = False
-        self._bytes_sent = 0
-        self._bytes_received = 0
-        self._messages_received = 0
-        self._events_received = 0
 
         cfg = self._config_node()
-        self.url = str(url or cfg.get("url", ""))
-        self.http_url = str(
-            http_url or (self.url if self.url.startswith(("http://", "https://")) else None)
+        resolved_url = str(url or cfg.get("url", ""))
+        resolved_http = str(
+            http_url or (resolved_url if resolved_url.startswith(("http://", "https://")) else None)
             or (cfg.get("http_url") if not url or cfg.get("url") == url else None)
-            or _derive_http_url(self.url)
+            or _derive_http_url(resolved_url)
         ).rstrip("/")
         eff_sub_root = bool(cfg.get("subscribe_root", False) if subscribe_root is None else subscribe_root)
         pre_sub_paths = cfg.find("subscribe_paths").to_native() if cfg.find("subscribe_paths") is not None else None
@@ -117,51 +128,73 @@ class NodeClient:
             sub_path_strings = [str(p) for p in pre_sub_paths]
         eff_reconnect = bool(cfg.get("reconnect", True) if reconnect is None else reconnect)
         eff_reconnect_ms = int(cfg.get("reconnect_ms", 1000) if reconnect_ms is None else reconnect_ms) or 1000
+        eff_reconnect_max_ms = int(
+            cfg.get("reconnect_max_ms", 30000) if reconnect_max_ms is None else reconnect_max_ms
+        ) or 30000
+        eff_max_attempts = int(
+            cfg.get("max_reconnect_attempts", 0) if max_reconnect_attempts is None else max_reconnect_attempts
+        )
         eff_timeout = int(cfg.get("timeout_ms", 15000) if timeout_ms is None else timeout_ms) or 15000
         with batch():
-            cfg.update("url", self.url)
-            cfg.update("http_url", self.http_url)
-            cfg.update("mount_path", self.mount_path)
+            cfg.update("url", resolved_url)
+            cfg.update("http_url", resolved_http)
+            cfg.update("mount_path", self._mount_path)
             cfg.update("subscribe_root", eff_sub_root)
             if sub_path_strings is not None:
                 cfg.at("subscribe_paths").from_native(sub_path_strings, COPY_STRICT)
             cfg.update("reconnect", eff_reconnect)
             cfg.update("reconnect_ms", eff_reconnect_ms)
+            cfg.update("reconnect_max_ms", eff_reconnect_max_ms)
+            cfg.update("max_reconnect_attempts", eff_max_attempts)
             cfg.update("timeout_ms", eff_timeout)
             rt = self._runtime_node()
             rt.update("connected", False)
+            rt.update("state", "disconnected")
+            rt.update("reconnect_attempts", 0)
             rt.update("last_error", "")
             rt.update("bytes_sent", 0)
             rt.update("bytes_received", 0)
             rt.update("messages_received", 0)
             rt.update("events_received", 0)
 
+    def data(self) -> Data:
+        return self._root_getter().at(self._link_path)
+
+    @property
+    def url(self) -> str:
+        return str(self._config_node().get("url") or "")
+
+    @property
+    def http_url(self) -> str:
+        return str(self._config_node().get("http_url") or _derive_http_url(self.url)).rstrip("/")
+
+    @property
+    def mount_path(self) -> str:
+        return self._mount_path
+
     @property
     def connected(self) -> bool:
         return self._connected
 
-    def on_state_change(self, fn: Callable[[bool], None]) -> Callable[[], None]:
-        self._state_listeners.append(fn)
-
-        def unsub() -> None:
-            if fn in self._state_listeners:
-                self._state_listeners.remove(fn)
-
-        return unsub
-
-    def _set_connected(self, value: bool) -> None:
-        changed = self._connected != value
-        self._connected = value
-        self._runtime_node().update("connected", value)
-        if changed:
-            for fn in list(self._state_listeners):
-                fn(value)
+    def _set_status(self, next_state: str) -> None:
+        next_conn = next_state == "connected"
+        status_changed = self._status != next_state
+        conn_changed = self._connected != next_conn
+        self._status = next_state
+        self._connected = next_conn
+        if status_changed or conn_changed:
+            with batch():
+                rt = self._runtime_node()
+                if conn_changed:
+                    rt.update("connected", next_conn)
+                if status_changed:
+                    rt.update("state", next_state)
 
     def _config_node(self) -> Data:
-        return self._root_getter().at(f"{self._link_path}/config")
+        return self.data().at("config")
 
     def _runtime_node(self) -> Data:
-        return self._root_getter().at(f"{self._link_path}/runtime")
+        return self.data().at("runtime")
 
     def _timeout_seconds(self) -> float:
         return (float(self._config_node().get("timeout_ms", 15000)) or 15000.0) / 1000.0
@@ -169,8 +202,14 @@ class NodeClient:
     def _reconnect_enabled(self) -> bool:
         return bool(self._config_node().get("reconnect", True))
 
-    def _reconnect_seconds(self) -> float:
-        return (float(self._config_node().get("reconnect_ms", 1000)) or 1000.0) / 1000.0
+    def _reconnect_ms(self) -> float:
+        return float(self._config_node().get("reconnect_ms", 1000)) or 1000.0
+
+    def _reconnect_max_ms(self) -> float:
+        return float(self._config_node().get("reconnect_max_ms", 30000)) or 30000.0
+
+    def _max_reconnect_attempts(self) -> int:
+        return int(self._config_node().get("max_reconnect_attempts", 0) or 0)
 
     def _resolve_initial_targets(self) -> Optional[List[Union[str, Dict[str, Any]]]]:
         if self._initial_targets:
@@ -182,7 +221,7 @@ class NodeClient:
         return [str(x) for x in val] if isinstance(val, list) and val else None
 
     def _http_base(self) -> str:
-        live = str(self._config_node().get("http_url") or self.http_url or _derive_http_url(self.url)).rstrip("/")
+        live = self.http_url
         if not live:
             raise ValueError("http_url is not configured on NodeClient")
         return live
@@ -203,59 +242,161 @@ class NodeClient:
             tmp.from_native(payload)
             _sync_snapshot_preserving_local_ve(target, tmp, is_global_root)
 
-    def _traffic(self, sent: int, received: int) -> None:
-        rt = self._runtime_node()
-        if sent:
-            self._bytes_sent += sent
-            rt.set("bytes_sent", self._bytes_sent)
-        if received:
-            self._bytes_received += received
-            self._messages_received += 1
-            rt.set("bytes_received", self._bytes_received)
-            rt.set("messages_received", self._messages_received)
+    def _watch_config_url(self) -> None:
+        if self._url_unsub is not None:
+            return
 
-    def _event(self, path: str, payload: Any) -> None:
-        self._events_received += 1
-        self._runtime_node().set("events_received", self._events_received)
-        depth, once = self._subscriptions.get(path, (-1, False))
-        if once:
-            self._subscriptions.pop(path, None)
-        self._apply_incoming_data(path, payload, depth)
+        def _on_url_change(ev: Any) -> None:
+            next_url = str(ev.value) if isinstance(ev.value, str) else ""
+            if not next_url or self._closed or next_url == self._active_url:
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.create_task(self._switch_url())
 
-    def _disconnected(self, error: Exception) -> None:
+        self._url_unsub = self._config_node().at("url").on_changed(_on_url_change)
+
+    async def _switch_url(self) -> None:
+        self._generation += 1
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+            self._reconnect_task = None
+        old = self.service
+        self.service = None
+        self._connecting_task = None
+        self._connected = False
+        if old is not None:
+            await old.close()
         self._cmd._clear_remote_origin(self._origin)
-        self._set_connected(False)
-        if not self._closed:
-            self._runtime_node().update("last_error", str(error))
-            if self._reconnect_enabled() and (not self._reconnect_task or self._reconnect_task.done()):
-                self._reconnect_task = asyncio.create_task(self._reconnect_loop())
+        try:
+            await self._connect_internal(None, from_reconnect=False)
+        except Exception:
+            if not self._closed and self._reconnect_enabled():
+                self._schedule_reconnect(self._generation)
+
+    def _schedule_reconnect(self, gen: int) -> None:
+        if self._closed or gen != self._generation or not self._reconnect_enabled():
+            return
+        if self._reconnect_task is not None and not self._reconnect_task.done():
+            return
+        max_attempts = self._max_reconnect_attempts()
+        if max_attempts > 0 and self._reconnect_attempts >= max_attempts:
+            self._set_status("failed")
+            return
+        self._reconnect_task = asyncio.create_task(self._reconnect_loop(gen))
 
     async def connect(self, subscribe_root: Optional[bool] = None) -> "NodeClient":
-        if self.connected:
+        if self._connected:
             return self
+        if self._connecting_task is not None and not self._connecting_task.done():
+            return await self._connecting_task
+        return await self._connect_internal(subscribe_root, from_reconnect=False)
+
+    async def _connect_internal(
+        self, subscribe_root: Optional[bool], *, from_reconnect: bool
+    ) -> "NodeClient":
+        if self._connected:
+            return self
+        if self._connecting_task is not None and not self._connecting_task.done():
+            return await self._connecting_task
+        if (
+            self._reconnect_task is not None
+            and self._reconnect_task is not asyncio.current_task()
+            and not self._reconnect_task.done()
+        ):
+            self._reconnect_task.cancel()
+            self._reconnect_task = None
         self._closed = False
-        cfg = self._config_node()
-        live_url = str(cfg.get("url") or self.url)
-        eff_sub_root = bool(cfg.get("subscribe_root", False) if subscribe_root is None else subscribe_root)
-        cfg.update("subscribe_root", eff_sub_root)
-        service = self.service = AsyncVeClient(live_url, timeout=self._timeout_seconds())
-        service.on_traffic = self._traffic
-        service.on_event = self._event
+        self._watch_config_url()
+        gen = self._generation = self._generation + 1
+        if not from_reconnect:
+            self._reconnect_attempts = 0
+            self._runtime_node().update("reconnect_attempts", 0)
+            self._set_status("connecting")
+        else:
+            self._set_status("reconnecting")
+
+        async def _run() -> "NodeClient":
+            cfg = self._config_node()
+            live_url = self.url
+            self._active_url = live_url
+            eff_sub_root = bool(cfg.get("subscribe_root", False) if subscribe_root is None else subscribe_root)
+            cfg.update("subscribe_root", eff_sub_root)
+            service = self.service = AsyncVeClient(
+                live_url,
+                timeout=self._timeout_seconds(),
+                http_transport=self._http_transport,
+            )
+
+            def _on_traffic(sent: int, received: int) -> None:
+                if gen != self._generation:
+                    return
+                rt = self._runtime_node()
+                if sent:
+                    rt.set("bytes_sent", int(rt.get("bytes_sent", 0) or 0) + sent)
+                if received:
+                    rt.set("bytes_received", int(rt.get("bytes_received", 0) or 0) + received)
+                    rt.set("messages_received", int(rt.get("messages_received", 0) or 0) + 1)
+
+            def _on_event(path: str, payload: Any) -> None:
+                if gen != self._generation:
+                    return
+                rt = self._runtime_node()
+                rt.set("events_received", int(rt.get("events_received", 0) or 0) + 1)
+                depth, once = self._subscriptions.get(path, (-1, False))
+                if once:
+                    self._subscriptions.pop(path, None)
+                self._apply_incoming_data(path, payload, depth)
+
+            def _on_disconnect(error: Exception) -> None:
+                if gen != self._generation:
+                    return
+                self._cmd._clear_remote_origin(self._origin)
+                if self._closed:
+                    self._set_status("disconnected")
+                    return
+                self._runtime_node().update("last_error", str(error))
+                if self._reconnect_enabled():
+                    self._schedule_reconnect(gen)
+                else:
+                    self._set_status("disconnected")
+
+            service.on_traffic = _on_traffic
+            service.on_event = _on_event
+            try:
+                await service.connect()
+                if gen != self._generation or self._closed:
+                    raise ConnectionError("Connection superseded")
+                await self.commands()
+                if gen != self._generation or self._closed:
+                    raise ConnectionError("Connection superseded")
+                await self._restore_subscriptions(eff_sub_root)
+                if gen != self._generation or self._closed or not service.connected:
+                    raise ConnectionError("Disconnected during setup")
+            except BaseException as exc:
+                await service.close()
+                if gen == self._generation:
+                    self._cmd._clear_remote_origin(self._origin)
+                    self._runtime_node().update("last_error", str(exc))
+                    if not self._closed and not from_reconnect:
+                        self._set_status("failed")
+                raise
+            service.on_disconnect = _on_disconnect
+            self._reconnect_attempts = 0
+            self._runtime_node().update("reconnect_attempts", 0)
+            self._runtime_node().update("last_error", "")
+            self._set_status("connected")
+            return self
+
+        task = asyncio.create_task(_run())
+        self._connecting_task = task
         try:
-            await service.connect()
-            await self.commands()
-            await self._restore_subscriptions(eff_sub_root)
-            if not service.connected:
-                raise ConnectionError("Disconnected during setup")
-        except BaseException as exc:
-            await service.close()
-            self._cmd._clear_remote_origin(self._origin)
-            self._runtime_node().update("last_error", str(exc))
-            raise
-        service.on_disconnect = self._disconnected
-        self._runtime_node().update("last_error", "")
-        self._set_connected(True)
-        return self
+            return await task
+        finally:
+            if self._connecting_task is task:
+                self._connecting_task = None
 
     async def _restore_subscriptions(self, eff_sub_root: bool) -> None:
         if self._subscriptions:
@@ -280,6 +421,12 @@ class NodeClient:
 
     async def close(self) -> None:
         self._closed = True
+        self._generation += 1
+        self._connecting_task = None
+        if self._url_unsub is not None:
+            self._url_unsub()
+            self._url_unsub = None
+        self._active_url = ""
         if self._reconnect_task is not None and self._reconnect_task is not asyncio.current_task():
             self._reconnect_task.cancel()
             try:
@@ -290,20 +437,29 @@ class NodeClient:
         self._subscriptions.clear()
         if self.service is not None:
             await self.service.close()
+            self.service = None
         self._cmd._clear_remote_origin(self._origin)
-        self._set_connected(False)
+        self._set_status("disconnected")
 
     # --- Asset operations over NodeHttpServer (/a, /asset) ---
 
-    def _http_request_sync(self, method: str, path: str, body: Optional[bytes] = None, content_type: str = "") -> bytes:
+    def _http_request_sync(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes] = None,
+        content_type: str = "",
+        timeout: Optional[float] = None,
+    ) -> bytes:
         req = urllib.request.Request(f"{self._http_base()}{path}", data=body, method=method)
         if content_type:
             req.add_header("Content-Type", content_type)
-        with urllib.request.urlopen(req, timeout=self._timeout_seconds()) as resp:
+        eff_timeout = self._timeout_seconds() if timeout is None else timeout
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return resp.read()
 
-    async def remote_assets(self) -> List[str]:
-        raw = await asyncio.to_thread(self._http_request_sync, "GET", "/a")
+    async def remote_assets(self, *, timeout: Optional[float] = None) -> List[str]:
+        raw = await asyncio.to_thread(self._http_request_sync, "GET", "/a", None, "", timeout)
         out = json.loads(raw.decode("utf-8"))
         return [str(x) for x in out] if isinstance(out, list) else []
 
@@ -313,17 +469,25 @@ class NodeClient:
         mount_as: Optional[str] = None,
         *,
         compress: bool = False,
+        timeout: Optional[float] = None,
     ) -> Asset:
         norm = "/".join(split_path(remote_path))
         qs = "?compress=1" if compress else ""
-        raw = await asyncio.to_thread(self._http_request_sync, "GET", f"/asset/{norm}{qs}")
+        raw = await asyncio.to_thread(self._http_request_sync, "GET", f"/asset/{norm}{qs}", None, "", timeout)
         shard = Asset.from_bytes(raw)
         target_mount = norm if mount_as is None else "/".join(split_path(mount_as))
         if target_mount:
             self._assets.mount(target_mount, shard)
         return shard
 
-    async def push_asset(self, remote_path: str, shard: Asset, *, compress: bool = False) -> None:
+    async def push_asset(
+        self,
+        remote_path: str,
+        shard: Asset,
+        *,
+        compress: bool = False,
+        timeout: Optional[float] = None,
+    ) -> None:
         norm = "/".join(split_path(remote_path))
         payload = shard.to_bytes(compress=compress)
         await asyncio.to_thread(
@@ -332,29 +496,30 @@ class NodeClient:
             f"/asset/{norm}",
             payload,
             "application/octet-stream",
+            timeout,
         )
 
-    async def unmount_remote_asset(self, remote_path: str) -> None:
+    async def unmount_remote_asset(self, remote_path: str, *, timeout: Optional[float] = None) -> None:
         norm = "/".join(split_path(remote_path))
-        await asyncio.to_thread(self._http_request_sync, "DELETE", f"/asset/{norm}")
+        await asyncio.to_thread(self._http_request_sync, "DELETE", f"/asset/{norm}", None, "", timeout)
 
-    async def fetch_data(self, remote_path: str = "") -> Any:
+    async def fetch_data(self, remote_path: str = "", *, timeout: Optional[float] = None) -> Any:
         norm = "/".join(split_path(remote_path))
         url_path = f"/d/{norm}" if norm else "/d"
-        raw = await asyncio.to_thread(self._http_request_sync, "GET", url_path)
+        raw = await asyncio.to_thread(self._http_request_sync, "GET", url_path, None, "", timeout)
         return json.loads(raw.decode("utf-8"))
 
     # --- Data & Command operations over Envelope v2.2 ---
 
-    async def get(self, remote_path: str = "", default: Any = None) -> Any:
+    async def get(self, remote_path: str = "", default: Any = None, *, timeout: Optional[float] = None) -> Any:
         norm = "/".join(split_path(remote_path))
-        resp = await self._request({"op": "get", "params": {"path": norm}})
+        resp = await self._request({"op": "get", "params": {"path": norm}}, timeout=timeout)
         val = (resp.get("data") or {}).get("value")
         return default if val is None else val
 
-    async def set(self, remote_path: str, value: Any) -> None:
+    async def set(self, remote_path: str, value: Any, *, timeout: Optional[float] = None) -> None:
         norm = "/".join(split_path(remote_path))
-        reply = await self._request({"op": "set", "params": {"path": norm, "value": value}})
+        reply = await self._request({"op": "set", "params": {"path": norm, "value": value}}, timeout=timeout)
         self._check_write(reply)
         self._apply_incoming_data(norm, value, depth=-1 if isinstance(value, dict) else 0)
 
@@ -364,12 +529,13 @@ class NodeClient:
         *,
         depth: int = -1,
         format: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> Any:
         norm = "/".join(split_path(remote_path))
         params: Dict[str, Any] = {"path": norm, "depth": depth}
         if format:
             params["format"] = format
-        resp = await self._request({"op": "pull", "params": params})
+        resp = await self._request({"op": "pull", "params": params}, timeout=timeout)
         data = resp.get("data") or {}
         if format:
             return data
@@ -387,6 +553,7 @@ class NodeClient:
         replace: bool = True,
         remove: bool = False,
         update: bool = False,
+        timeout: Optional[float] = None,
     ) -> None:
         norm = "/".join(split_path(remote_path))
         params: Dict[str, Any] = {
@@ -399,7 +566,7 @@ class NodeClient:
         }
         if flags is not None:
             params["flags"] = flags
-        reply = await self._request({"op": "push", "params": params})
+        reply = await self._request({"op": "push", "params": params}, timeout=timeout)
         self._check_write(reply)
         # Match the server's merge policy without replaying identical events.
         mask = flags if flags is not None else (
@@ -414,8 +581,12 @@ class NodeClient:
 
     @staticmethod
     def _check_write(reply: Dict[str, Any]) -> None:
-        if reply.get("code") != 0:
-            raise RuntimeError(reply.get("message") or "Remote write failed")
+        code = reply.get("code")
+        if not isinstance(code, int) or isinstance(code, bool) or code < 0:
+            err = RuntimeError(reply.get("message") or "Remote write failed")
+            err.code = code if isinstance(code, int) and not isinstance(code, bool) else -1  # type: ignore[attr-defined]
+            err.data = reply.get("data")  # type: ignore[attr-defined]
+            raise err
 
     async def meta(self, remote_path: str = "") -> Optional[Dict[str, Any]]:
         norm = "/".join(split_path(remote_path))
@@ -551,19 +722,21 @@ class NodeClient:
     async def call(
         self,
         key: str,
-        params: Optional[Dict[str, Any]] = None,
+        params: Any = None,
         *,
         async_exec: bool = False,
         wait_result: bool = True,
         on_accepted: Optional[Callable[[], None]] = None,
+        timeout: Optional[float] = None,
     ) -> Result:
-        payload: Dict[str, Any] = {"cmd": key, "params": params or {}}
+        payload: Dict[str, Any] = {"cmd": key, "params": {} if params is None else params}
         if async_exec:
             payload["async"] = True
         resp = await self._request(
             payload,
             wait_async_result=(async_exec and wait_result),
             on_accepted=on_accepted,
+            timeout=timeout,
         )
         if resp.get("accepted") and (not wait_result or (self.service and self.service.http_only)):
             return Result.accept()
@@ -580,6 +753,7 @@ class NodeClient:
         async_exec: bool = False,
         wait_result: bool = True,
         on_accepted: Optional[Callable[[], None]] = None,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
         payload: Dict[str, Any] = {"batch": requests}
         if async_exec:
@@ -588,6 +762,7 @@ class NodeClient:
             payload,
             wait_async_result=(async_exec and wait_result),
             on_accepted=on_accepted,
+            timeout=timeout,
         )
         out = resp.get("data")
         return out if isinstance(out, list) else []
@@ -595,26 +770,45 @@ class NodeClient:
     async def _call_remote_cmd(self, key: str, params: Dict[str, Any]) -> Result:
         return await self.call(key, params)
 
-    async def _request(self, payload: Dict[str, Any], **options: Any) -> Dict[str, Any]:
+    async def _request(
+        self,
+        payload: Dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+        **options: Any,
+    ) -> Dict[str, Any]:
         if not self.service or not self.service.connected:
             raise ConnectionError("Not connected")
-        self.service.timeout = self._timeout_seconds()
+        eff_timeout = self._timeout_seconds() if timeout is None else timeout
         try:
-            return await self.service.send(payload, **options)
+            return await self.service.send(payload, timeout=eff_timeout, **options)
         except Exception as exc:
             self._runtime_node().update("last_error", str(exc))
             raise
 
-    async def _reconnect_loop(self) -> None:
+    async def _reconnect_loop(self, gen: int) -> None:
         try:
-            while not self._closed and self._reconnect_enabled():
-                await asyncio.sleep(self._reconnect_seconds())
-                if self._closed or self._connected:
+            while not self._closed and gen == self._generation and self._reconnect_enabled():
+                max_attempts = self._max_reconnect_attempts()
+                if max_attempts > 0 and self._reconnect_attempts >= max_attempts:
+                    self._set_status("failed")
+                    return
+                attempt = self._reconnect_attempts
+                self._reconnect_attempts += 1
+                self._runtime_node().update("reconnect_attempts", self._reconnect_attempts)
+                self._set_status("reconnecting")
+                base = max(10.0, self._reconnect_ms())
+                cap = max(base, self._reconnect_max_ms())
+                exp = min(cap, base * (2 ** min(attempt, 16)))
+                delay_s = max(0.001, (exp * (0.75 + random.random() * 0.25)) / 1000.0)
+                await asyncio.sleep(delay_s)
+                if self._closed or self._connected or gen != self._generation:
                     return
                 try:
-                    await self.connect()
+                    await self._connect_internal(None, from_reconnect=True)
                     return
                 except Exception:
+                    gen = self._generation
                     continue
         except asyncio.CancelledError:
             raise
@@ -631,7 +825,11 @@ async def connect(
     subscribe_paths: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
     reconnect: Optional[bool] = None,
     reconnect_ms: Optional[int] = None,
+    reconnect_max_ms: Optional[int] = None,
+    max_reconnect_attempts: Optional[int] = None,
     timeout_ms: Optional[int] = None,
+    registry: Optional[CommandRegistry] = None,
+    http_transport: Optional[Any] = None,
 ) -> NodeClient:
     return await mount(
         "",
@@ -641,7 +839,11 @@ async def connect(
         subscribe_paths=subscribe_paths,
         reconnect=reconnect,
         reconnect_ms=reconnect_ms,
+        reconnect_max_ms=reconnect_max_ms,
+        max_reconnect_attempts=max_reconnect_attempts,
         timeout_ms=timeout_ms,
+        registry=registry,
+        http_transport=http_transport,
     )
 
 
@@ -654,7 +856,11 @@ async def mount(
     subscribe_paths: Optional[Sequence[Union[str, Dict[str, Any]]]] = None,
     reconnect: Optional[bool] = None,
     reconnect_ms: Optional[int] = None,
+    reconnect_max_ms: Optional[int] = None,
+    max_reconnect_attempts: Optional[int] = None,
     timeout_ms: Optional[int] = None,
+    registry: Optional[CommandRegistry] = None,
+    http_transport: Optional[Any] = None,
 ) -> NodeClient:
     norm = "/".join(split_path(mount_path))
     await unmount(norm)
@@ -666,7 +872,11 @@ async def mount(
         subscribe_paths=subscribe_paths,
         reconnect=reconnect,
         reconnect_ms=reconnect_ms,
+        reconnect_max_ms=reconnect_max_ms,
+        max_reconnect_attempts=max_reconnect_attempts,
         timeout_ms=timeout_ms,
+        registry=registry,
+        http_transport=http_transport,
     )
     await link.connect(subscribe_root=subscribe_root)
     _links[norm] = link

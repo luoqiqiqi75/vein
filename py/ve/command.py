@@ -417,15 +417,15 @@ class CommandRegistry:
     def _list_meta(self, local_only: bool = False) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         for k in self.keys(local_only=local_only):
-            meta = self.describe(k)
+            meta = self.describe(k, local_only=local_only)
             if meta is not None:
                 out.append(meta)
         return out
 
     # --- introspection ---
 
-    def has(self, key: str) -> bool:
-        return key in self._local or self._pick_remote(key) is not None
+    def has(self, key: str, local_only: bool = False) -> bool:
+        return key in self._local or (not local_only and self._pick_remote(key) is not None)
 
     def keys(self, prefix: str = "", local_only: bool = False) -> List[str]:
         all_keys = set(self._local.keys())
@@ -438,12 +438,13 @@ class CommandRegistry:
             out = [k for k in out if k.startswith(prefix)]
         return out
 
-    def describe(self, key: str) -> Optional[Dict[str, Any]]:
+    def describe(self, key: str, local_only: bool = False) -> Optional[Dict[str, Any]]:
         if key in self._local:
             return self._read_live_meta(self._local[key])
-        picked = self._pick_remote(key)
-        if picked is not None:
-            return self._read_live_meta(picked[0])
+        if not local_only:
+            picked = self._pick_remote(key)
+            if picked is not None:
+                return self._read_live_meta(picked[0])
         return None
 
     def clear(self) -> None:
@@ -453,6 +454,20 @@ class CommandRegistry:
         self._root_getter().erase("ve/factory/cmd")
 
     # --- execution ---
+
+    async def run_local(self, key: str, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Result:
+        """Execute only local commands or built-in search (never forward to remote peers)."""
+        merged: Dict[str, Any] = {}
+        if params:
+            merged.update(params)
+        if kwargs:
+            merged.update(kwargs)
+
+        if key in self._local:
+            return await self._run_local(self._local[key], merged)
+        if key == "search":
+            return self._run_builtin_search(merged)
+        return Result.fail(f"command not found: {key}", -3)
 
     async def run(self, key: str, params: Optional[Dict[str, Any]] = None, **kwargs: Any) -> Result:
         merged: Dict[str, Any] = {}
@@ -469,9 +484,7 @@ class CommandRegistry:
             return await runner(key, merged)
         for runner in self._fallbacks.values():
             return await runner(key, merged)
-        if key == "search":
-            return self._run_builtin_search(merged)
-        return Result.fail(f"command not found: {key}", -3)
+        return await self.run_local(key, merged)
 
     async def batch(
         self,

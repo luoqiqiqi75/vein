@@ -38,6 +38,7 @@ public:
     std::function<void(const ChannelPtr&)>                   onClose;
 
     std::vector<std::string> allowed_origins;
+    int                      ping_interval_ms = 0;
 
     const hv::EventLoopPtr& loop() const noexcept { return _tcp.loop(); }
 
@@ -166,6 +167,7 @@ private:
         bool                             hasUpgrade = false;
         bool                             handshakeDone = false;
         bool                             opened = false;
+        bool                             alive = true;
 
         ConnState(WsServer* o, const ChannelPtr& ch) : owner(o), weakCh(ch)
         {
@@ -201,6 +203,7 @@ private:
             wsParser.onMessage = [this](int opcode, const std::string& msg) {
                 auto ch = weakCh.lock();
                 if (!ch || !ch->isConnected()) return;
+                alive = true;
                 switch (opcode) {
                 case WS_OPCODE_TEXT:
                 case WS_OPCODE_BINARY:
@@ -211,6 +214,8 @@ private:
                     ch->write(pong.data(), static_cast<int>(pong.size()));
                     break;
                 }
+                case WS_OPCODE_PONG:
+                    break;
                 case WS_OPCODE_CLOSE: {
                     auto closeFrame = WsServer::buildServerFrame(msg, WS_OPCODE_CLOSE);
                     ch->write(closeFrame.data(), static_cast<int>(closeFrame.size()));
@@ -275,6 +280,23 @@ private:
             rep += "\r\n";
             ch->write(rep.data(), static_cast<int>(rep.size()));
             opened = true;
+            alive = true;
+            if (owner->ping_interval_ms > 0) {
+                std::weak_ptr<hv::SocketChannel> weak = ch;
+                ch->setHeartbeat(owner->ping_interval_ms, [weak]() {
+                    auto c = weak.lock();
+                    if (!c || !c->isConnected()) return;
+                    auto st = c->getContextPtr<ConnState>();
+                    if (!st) return;
+                    if (!st->alive) {
+                        c->close(false);
+                        return;
+                    }
+                    st->alive = false;
+                    auto ping = WsServer::buildServerFrame({}, WS_OPCODE_PING);
+                    c->write(ping.data(), static_cast<int>(ping.size()));
+                });
+            }
             if (owner->onOpen) owner->onOpen(ch);
             return true;
         }

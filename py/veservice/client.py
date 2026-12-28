@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import http.client
+import inspect
 import json
 import threading
-import urllib.request
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -14,25 +15,36 @@ from .tcp import TcpChannel
 _UNSET = object()
 
 
+def _fail(code: int, message: str = "", data: Any = None) -> RuntimeError:
+    err = RuntimeError(message or f"Operation failed ({code})")
+    err.code = code  # type: ignore[attr-defined]
+    err.data = data  # type: ignore[attr-defined]
+    return err
+
+
 def _path(value):
     return "/".join(part for part in value.split("/") if part)
 
 
 def _data(reply):
-    if reply.get("code") != 0:
-        raise RuntimeError(reply.get("message") or f"Operation failed ({reply.get('code')})")
+    code = reply.get("code")
+    if not isinstance(code, int) or isinstance(code, bool):
+        raise _fail(-1, reply.get("message") or "Invalid reply code", reply.get("data"))
+    if code < 0:
+        raise _fail(code, reply.get("message") or f"Operation failed ({code})", reply.get("data"))
     return reply.get("data")
 
 
 class AsyncVeClient:
     """Explicit requests and callbacks only. No command discovery, state tree or implicit subscriptions."""
 
-    def __init__(self, url="http://localhost:12000", transport=None, timeout=30):
+    def __init__(self, url="http://localhost:12000", transport=None, timeout=30, http_transport=None):
         if "://" not in url:
             url = f"{transport or 'http'}://{url}"
         if transport == "msgpack":
             url = "msgpack://" + url.split("://", 1)[1]
-        scheme = urlsplit(url).scheme
+        parts = urlsplit(url)
+        scheme = parts.scheme
         if scheme not in ("http", "https", "ws", "wss", "tcp", "msgpack"):
             raise ValueError(f"Unknown transport: {scheme}")
         if transport and transport != {"https": "http", "wss": "ws"}.get(scheme, scheme):
@@ -44,6 +56,13 @@ class AsyncVeClient:
         self.on_disconnect = None
         self.on_event = None
         self.on_traffic = None
+        self._http_transport = http_transport
+        self._http_scheme = scheme
+        self._http_host = parts.hostname or "localhost"
+        self._http_port = parts.port or (443 if scheme == "https" else 80)
+        self._http_target = (parts.path.rstrip("/") + "/ve") or "/ve"
+        self._http_pool = []
+        self._http_pool_lock = threading.Lock()
         self._lock = asyncio.Lock()
         self._closed = False
         self._stream = None
@@ -59,22 +78,34 @@ class AsyncVeClient:
 
         return await websockets.connect(url)
 
-    async def connect(self):
+    async def connect(self, *, timeout=None):
+        eff_timeout = self.timeout if timeout is None else timeout
         async with self._lock:
             if self.connected:
                 return self
             if self._closed:
                 raise ConnectionError("Closed")
             if not self.http_only:
-                self._stream = await asyncio.wait_for(self._open_socket(self.url), self.timeout)
+                self._stream = await asyncio.wait_for(self._open_socket(self.url), eff_timeout)
                 self._reader = asyncio.create_task(self._receive(self._stream))
             self.connected = True
             return self
+
+    def _close_http_pool(self):
+        with self._http_pool_lock:
+            conns = list(self._http_pool)
+            self._http_pool.clear()
+        for conn in conns:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def _disconnect(self, error):
         self.connected = False
         self._closed = True
         self._callbacks.clear()
+        self._close_http_pool()
         for future, _, _ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
@@ -139,21 +170,72 @@ class AsyncVeClient:
                 await stream.close()
                 self._stream = None
 
-    def _post(self, body):
-        req = urllib.request.Request(self.url.rstrip("/") + "/ve", data=body,
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=self.timeout) as response:
-            return response.read()
+    def _make_http_conn(self, timeout):
+        cls = http.client.HTTPSConnection if self._http_scheme == "https" else http.client.HTTPConnection
+        return cls(self._http_host, self._http_port, timeout=timeout)
 
-    async def send(self, message, *, wait_async_result=False, on_accepted=None):
+    def _post(self, body, timeout):
+        headers = {"Content-Type": "application/json", "Connection": "keep-alive"}
+        for attempt in range(2):
+            reused = False
+            conn = None
+            if attempt == 0:
+                with self._http_pool_lock:
+                    if self._http_pool:
+                        conn = self._http_pool.pop()
+                        reused = True
+            if conn is None:
+                conn = self._make_http_conn(timeout)
+            try:
+                if reused:
+                    conn.timeout = timeout
+                    if conn.sock is not None:
+                        conn.sock.settimeout(timeout)
+                conn.request("POST", self._http_target, body=body, headers=headers)
+                resp = conn.getresponse()
+                raw = resp.read()
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if reused and attempt == 0:
+                    continue
+                raise
+            keep = (not resp.will_close) and (not self._closed)
+            if keep:
+                with self._http_pool_lock:
+                    if len(self._http_pool) < 8 and not self._closed:
+                        self._http_pool.append(conn)
+                        conn = None
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            if resp.status < 200 or resp.status >= 300:
+                raise ConnectionError(f"HTTP {resp.status} {self._http_target}")
+            return raw
+        raise ConnectionError("HTTP request failed")
+
+    async def send(self, message, *, wait_async_result=False, on_accepted=None, timeout=None):
         """Send one envelope. Return the reply with code, message and data intact."""
-        await self.connect()
+        eff_timeout = self.timeout if timeout is None else timeout
+        await self.connect(timeout=eff_timeout)
         request_id = self._next_id
         self._next_id += 1
         payload = {**message, "id": request_id}
         if self.http_only:
             body = json.dumps(payload, ensure_ascii=False).encode()
-            raw = await asyncio.to_thread(self._post, body)
+            if self._http_transport is not None:
+                endpoint = self.url.rstrip("/") + "/ve"
+                if inspect.iscoroutinefunction(self._http_transport):
+                    raw = await asyncio.wait_for(self._http_transport(endpoint, body, eff_timeout), eff_timeout)
+                else:
+                    res = await asyncio.to_thread(self._http_transport, endpoint, body, eff_timeout)
+                    raw = await asyncio.wait_for(res, eff_timeout) if inspect.isawaitable(res) else res
+            else:
+                raw = await asyncio.to_thread(self._post, body, eff_timeout)
             if self._closed:
                 raise ConnectionError("Closed")
             if self.on_traffic:
@@ -174,79 +256,83 @@ class AsyncVeClient:
                 size = len(text.encode())
             if self.on_traffic:
                 self.on_traffic(size, 0)
-            return await asyncio.wait_for(future, self.timeout)
+            return await asyncio.wait_for(future, eff_timeout)
         finally:
             self._pending.pop(request_id, None)
 
-    async def op(self, op, **params):
-        return _data(await self.send({"op": op, "params": params}))
+    async def op(self, op, *, timeout=None, **params):
+        return _data(await self.send({"op": op, "params": params}, timeout=timeout))
 
-    async def get(self, path="/", default=None):
-        reply = await self.send({"op": "get", "params": {"path": _path(path)}})
+    async def get(self, path="/", default=None, *, timeout=None):
+        reply = await self.send({"op": "get", "params": {"path": _path(path)}}, timeout=timeout)
         if reply.get("code") == -3:
             return default
         value = (_data(reply) or {}).get("value")
         return default if value is None else value
 
-    async def set(self, path, value):
-        await self.op("set", path=_path(path), value=value)
+    async def set(self, path, value, *, timeout=None):
+        await self.op("set", path=_path(path), value=value, timeout=timeout)
         return True
 
-    async def pull(self, path="/", depth=-1):
-        return (await self.op("pull", path=_path(path), depth=depth) or {}).get("tree")
+    async def pull(self, path="/", depth=-1, *, timeout=None):
+        return (await self.op("pull", path=_path(path), depth=depth, timeout=timeout) or {}).get("tree")
 
     tree = pull
 
-    async def push(self, path, tree, **options):
-        await self.op("push", path=_path(path), tree=tree, **options)
+    async def push(self, path, tree, *, timeout=None, **options):
+        await self.op("push", path=_path(path), tree=tree, timeout=timeout, **options)
         return True
 
-    async def val(self, path, value=_UNSET):
-        return await self.get(path) if value is _UNSET else await self.set(path, value)
+    async def val(self, path, value=_UNSET, *, timeout=None):
+        return (
+            await self.get(path, timeout=timeout)
+            if value is _UNSET
+            else await self.set(path, value, timeout=timeout)
+        )
 
-    async def meta(self, path="/"):
-        return await self.op("meta", path=_path(path))
+    async def meta(self, path="/", *, timeout=None):
+        return await self.op("meta", path=_path(path), timeout=timeout)
 
-    async def children(self, path="/", **options):
-        return (await self.op("children", path=_path(path), **options) or {}).get("children") or []
+    async def children(self, path="/", *, timeout=None, **options):
+        return (await self.op("children", path=_path(path), timeout=timeout, **options) or {}).get("children") or []
 
-    async def list(self, path="/"):
-        return await self.children(path)
+    async def list(self, path="/", *, timeout=None):
+        return await self.children(path, timeout=timeout)
 
-    async def trigger(self, path):
-        await self.op("trigger", path=_path(path))
+    async def trigger(self, path, *, timeout=None):
+        await self.op("trigger", path=_path(path), timeout=timeout)
         return True
 
-    async def erase(self, path):
-        return (await self.send({"op": "erase", "params": {"path": _path(path)}})).get("code") == 0
+    async def erase(self, path, *, timeout=None):
+        return (await self.send({"op": "erase", "params": {"path": _path(path)}}, timeout=timeout)).get("code") == 0
 
     rm = erase
 
-    async def reorder(self, path, *, order=None, from_index=None, to_index=None):
+    async def reorder(self, path, *, order=None, from_index=None, to_index=None, timeout=None):
         if order is not None:
-            return await self.op("reorder", path=_path(path), order=list(order))
+            return await self.op("reorder", path=_path(path), order=list(order), timeout=timeout)
         if from_index is None or to_index is None:
             raise ValueError("Expected order or from_index and to_index")
-        return await self.op("reorder", path=_path(path), **{"from": from_index, "to": to_index})
+        return await self.op("reorder", path=_path(path), timeout=timeout, **{"from": from_index, "to": to_index})
 
-    async def command(self, name, args=None):
-        params = args if args is None or isinstance(args, dict) else {"args": args}
-        return _data(await self.send({"cmd": name, "params": params or {}}))
+    async def command(self, name, args=None, *, timeout=None):
+        params = {} if args is None else args
+        return _data(await self.send({"cmd": name, "params": params}, timeout=timeout))
 
-    async def commands(self):
-        return (await self.op("commands") or {}).get("commands") or []
+    async def commands(self, *, timeout=None):
+        return (await self.op("commands", timeout=timeout) or {}).get("commands") or []
 
     cmds = commands
 
-    async def describe(self, name):
-        return await self.op("describe", name=name)
+    async def describe(self, name, *, timeout=None):
+        return await self.op("describe", name=name, timeout=timeout)
 
-    async def batch(self, items):
-        return _data(await self.send({"batch": items})) or []
+    async def batch(self, items, *, timeout=None):
+        return _data(await self.send({"batch": items}, timeout=timeout)) or []
 
-    async def ping(self):
+    async def ping(self, *, timeout=None):
         try:
-            await self.op("meta", path="")
+            await self.op("meta", path="", timeout=timeout)
             return True
         except (OSError, asyncio.TimeoutError, RuntimeError):
             return False
@@ -298,10 +384,10 @@ class AsyncVeClient:
 class VeClient:
     """Blocking client. The worker loop receives notifications between calls."""
 
-    def __init__(self, url="tcp://localhost:12200", transport=None, timeout=30):
+    def __init__(self, url="tcp://localhost:12200", transport=None, timeout=30, http_transport=None):
         if "://" not in url and transport is None:
             transport = "tcp"
-        self._client = AsyncVeClient(url, transport, timeout)
+        self._client = AsyncVeClient(url, transport, timeout, http_transport=http_transport)
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._loop.run_forever, daemon=True)
         self._thread.start()
@@ -316,62 +402,62 @@ class VeClient:
     def send(self, message, **options):
         return self._run(self._client.send, message, **options)
 
-    def get(self, path="/", default=None):
-        return self._run(self._client.get, path, default)
+    def get(self, path="/", default=None, *, timeout=None):
+        return self._run(self._client.get, path, default, timeout=timeout)
 
-    def set(self, path, value):
-        return self._run(self._client.set, path, value)
+    def set(self, path, value, *, timeout=None):
+        return self._run(self._client.set, path, value, timeout=timeout)
 
-    def pull(self, path="/", depth=-1):
-        return self._run(self._client.pull, path, depth)
+    def pull(self, path="/", depth=-1, *, timeout=None):
+        return self._run(self._client.pull, path, depth, timeout=timeout)
 
     tree = pull
 
-    def push(self, path, tree, **options):
-        return self._run(self._client.push, path, tree, **options)
+    def push(self, path, tree, *, timeout=None, **options):
+        return self._run(self._client.push, path, tree, timeout=timeout, **options)
 
-    def val(self, path, value=_UNSET):
-        return self._run(self._client.val, path, value)
+    def val(self, path, value=_UNSET, *, timeout=None):
+        return self._run(self._client.val, path, value, timeout=timeout)
 
-    def meta(self, path="/"):
-        return self._run(self._client.meta, path)
+    def meta(self, path="/", *, timeout=None):
+        return self._run(self._client.meta, path, timeout=timeout)
 
-    def children(self, path="/", **options):
-        return self._run(self._client.children, path, **options)
+    def children(self, path="/", *, timeout=None, **options):
+        return self._run(self._client.children, path, timeout=timeout, **options)
 
-    def list(self, path="/"):
-        return self._run(self._client.list, path)
+    def list(self, path="/", *, timeout=None):
+        return self._run(self._client.list, path, timeout=timeout)
 
-    def trigger(self, path):
-        return self._run(self._client.trigger, path)
+    def trigger(self, path, *, timeout=None):
+        return self._run(self._client.trigger, path, timeout=timeout)
 
-    def erase(self, path):
-        return self._run(self._client.erase, path)
+    def erase(self, path, *, timeout=None):
+        return self._run(self._client.erase, path, timeout=timeout)
 
     rm = erase
 
     def reorder(self, path, **kwargs):
         return self._run(self._client.reorder, path, **kwargs)
 
-    def command(self, name, args=None):
-        return self._run(self._client.command, name, args)
+    def command(self, name, args=None, *, timeout=None):
+        return self._run(self._client.command, name, args, timeout=timeout)
 
-    def commands(self):
-        return self._run(self._client.commands)
+    def commands(self, *, timeout=None):
+        return self._run(self._client.commands, timeout=timeout)
 
     cmds = commands
 
-    def describe(self, name):
-        return self._run(self._client.describe, name)
+    def describe(self, name, *, timeout=None):
+        return self._run(self._client.describe, name, timeout=timeout)
 
-    def op(self, op, **params):
-        return self._run(self._client.op, op, **params)
+    def op(self, op, *, timeout=None, **params):
+        return self._run(self._client.op, op, timeout=timeout, **params)
 
-    def batch(self, items):
-        return self._run(self._client.batch, items)
+    def batch(self, items, *, timeout=None):
+        return self._run(self._client.batch, items, timeout=timeout)
 
-    def ping(self):
-        return not self._loop.is_closed() and self._run(self._client.ping)
+    def ping(self, *, timeout=None):
+        return not self._loop.is_closed() and self._run(self._client.ping, timeout=timeout)
 
     def subscribe(self, path, callback, depth=-1, once=False, immediate=False):
         unsub = self._run(self._client.subscribe, path, callback, depth, once, immediate)

@@ -180,3 +180,141 @@ asyncio.run(run())
 `;
   await promisify(execFile)(process.env.PYTHON || "python", ["-c", code, py, server.httpUrl, server.wsUrl], {timeout: 15000});
 });
+
+test("attachTo mounts VE onto an existing http.Server and enforces Host/Origin security", async t => {
+  const { createServer, request: httpRequest } = await import("node:http");
+  const { once } = await import("node:events");
+  const { attachTo } = await import("@vein/core/node");
+
+  const root = new ve.Data("");
+  root.at("demo/v").set(123);
+  const httpServer = createServer((req, res) => {
+    res.writeHead(200, {"Content-Type": "text/plain"});
+    res.end("custom:" + req.url);
+  });
+  const attached = attachTo(httpServer, {
+    wsPath: "/ve-ws",
+    host: "127.0.0.1",
+    rootGetter: () => root,
+    registry: new CommandRegistry(() => root),
+  });
+  httpServer.listen(0, "127.0.0.1");
+  await once(httpServer, "listening");
+  t.after(async () => {
+    await attached.close();
+    httpServer.close();
+  });
+  const { port } = httpServer.address();
+  const base = `http://127.0.0.1:${port}`;
+
+  // Custom routes fall through to existing listener; VE routes handled by attachTo
+  assert.equal(await (await fetch(base + "/app/index.html")).text(), "custom:/app/index.html");
+  assert.equal(await (await fetch(base + "/d/demo/v")).json(), 123);
+
+  // Reverse proxy same-host https:// origin allowed on loopback
+  const httpsProxyRes = await fetch(base + "/d/demo/v", {headers: {origin: `https://127.0.0.1:${port}`}});
+  assert.equal(httpsProxyRes.status, 200);
+
+  // DNS rebinding Host rejected on loopback
+  const rebindStatus = await new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {host: "127.0.0.1", port, path: "/d/demo/v", method: "GET", headers: {Host: `evil.example:${port}`}},
+      (res) => { res.resume(); resolve(res.statusCode); },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(rebindStatus, 403);
+
+  // WebSocket on /ve-ws works and unsubscribe on missing path returns -3
+  const ws = await veservice.connect(`ws://127.0.0.1:${port}/ve-ws`);
+  t.after(() => ws.close());
+  assert.equal(await ws.get("demo/v"), 123);
+  assert.equal((await ws.send({op: "unsubscribe", params: {path: "missing/node"}})).code, -3);
+
+  // Detaching restores existing HTTP listener without closing httpServer
+  await attached.close();
+  assert.equal(await (await fetch(base + "/d/demo/v")).text(), "custom:/d/demo/v");
+});
+
+test("NodeClient supports multi-endpoint registry isolation, deduped connect, generational reconnect and 5-phase state", async () => {
+  const root = new ve.Data("");
+  let openedCount = 0;
+  let sockets = [];
+  let failNext = false;
+
+  const makeFactory = (cmdName) => () => {
+    openedCount++;
+    let openCb, msgCb, closeCb;
+    const sock = {
+      closed: false,
+      onOpen(fn) {
+        openCb = fn;
+        setTimeout(() => {
+          if (failNext) closeCb?.();
+          else openCb?.();
+        }, 5);
+      },
+      onMessage(fn) { msgCb = fn; },
+      onClose(fn) { closeCb = fn; },
+      onError() {},
+      close() {
+        if (this.closed) return;
+        this.closed = true;
+        closeCb?.();
+      },
+      drop() { closeCb?.(); },
+      send(text) {
+        const m = JSON.parse(text);
+        if (m.op === "commands") {
+          msgCb?.(JSON.stringify({id: m.id, code: 0, data: {commands: [{name: cmdName, help: "h"}]}}));
+        } else {
+          msgCb?.(JSON.stringify({id: m.id, code: 0, data: {echo: cmdName}}));
+        }
+      },
+    };
+    sockets.push(sock);
+    return sock;
+  };
+
+  // Multi-endpoint named mounts isolate their own CommandRegistry
+  const c1 = new ve.rpc.NodeClient("ws://r1", "robot1", {
+    rootGetter: () => root, reconnect: true, reconnectMs: 15, reconnectMaxMs: 60, maxReconnectAttempts: 2,
+    socketFactory: makeFactory("shared.cmd"),
+  });
+  const c2 = new ve.rpc.NodeClient("ws://r2", "robot2", {
+    rootGetter: () => root, reconnect: false,
+    socketFactory: makeFactory("shared.cmd"),
+  });
+  assert.notEqual(c1.registry, c2.registry);
+  assert.notEqual(c1.registry, ve.cmd);
+
+  const phases = [];
+  const stateNode = c1.data().at("runtime/state");
+  stateNode.onChanged((ev) => phases.push(ev.value));
+  // Concurrent connect() deduplicates to a single socket open
+  const [r1a, r1b] = await Promise.all([c1.connect(), c1.connect()]);
+  assert.equal(r1a, c1);
+  assert.equal(r1b, c1);
+  assert.equal(openedCount, 1);
+  assert.equal(stateNode.get(), "connected");
+  assert.equal(root.get("ve/client/node/robot1/runtime/state"), "connected");
+
+  await c2.connect();
+  assert.equal((await c1.registry.run("shared.cmd")).data.echo, "shared.cmd");
+  assert.equal((await c2.registry.run("shared.cmd")).data.echo, "shared.cmd");
+
+  // Drop connection and exhaust maxReconnectAttempts -> transitions reconnecting -> failed
+  failNext = true;
+  sockets[0].drop();
+  for (let i = 0; i < 60 && stateNode.get() !== "failed"; i++) await delay(10);
+  assert.equal(stateNode.get(), "failed");
+  assert.ok(phases.includes("connecting"));
+  assert.ok(phases.includes("connected"));
+  assert.ok(phases.includes("reconnecting"));
+  assert.ok(phases.includes("failed"));
+
+  c1.close();
+  c2.close();
+  assert.equal(stateNode.get(), "disconnected");
+});

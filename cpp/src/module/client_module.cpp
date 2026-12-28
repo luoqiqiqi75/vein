@@ -85,19 +85,12 @@ void ClientModule::prepare()
         if (entry::verbose()) veLogI << "[ve/client/terminal/stdio] stdio REPL enabled";
     } else if (remote_enabled) {
         Data* tcp = data()->at("terminal/tcp");
-        tcp_ = std::make_unique<service::TerminalTcpClient>(tcp->at("config"));
-
-        tcp->at("runtime/host")->set(Var(tcp_->host()));
-        tcp->at("runtime/port")->set(Var(tcp_->port()));
+        tcp_ = std::make_unique<service::TerminalTcpClient>(tcp);
         tcp->at("runtime/active")->set(Var(true));
-        tcp->at("runtime/last_error")->set(Var(""));
 
         client_loop_ = std::make_unique<TerminalClientLoop>(
             [this]() -> int {
                 int rc = tcp_ ? tcp_->run() : 0;
-                if (tcp_) {
-                    data()->at("terminal/tcp/runtime/last_error")->set(Var(tcp_->lastError()));
-                }
                 data()->at("terminal/tcp/runtime/active")->set(Var(false));
                 return rc;
             },
@@ -112,7 +105,8 @@ void ClientModule::prepare()
 
         data()->at("terminal/stdio/runtime/stdio")->set(Var(false));
         if (entry::verbose()) veLogI << "[ve/client/terminal/tcp] enabled -> "
-                                     << tcp_->host() << ":" << tcp_->port();
+                                     << tcp->get("runtime/host").toString() << ":"
+                                     << tcp->get("runtime/port").toInt();
     } else {
         data()->at("terminal/stdio/runtime/stdio")->set(Var(false));
         data()->at("terminal/tcp/runtime/active")->set(Var(false));
@@ -126,7 +120,6 @@ void ClientModule::deinit()
         stdio_.reset();
     }
     if (tcp_) {
-        data()->at("terminal/tcp/runtime/last_error")->set(Var(tcp_->lastError()));
         tcp_->requestStop();
         tcp_.reset();
     }

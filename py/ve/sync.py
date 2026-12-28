@@ -72,8 +72,9 @@ _BUILTIN_OP_DESCS: Dict[str, str] = {
 
 
 class _PeerSession:
-    def __init__(self, conn: PeerConnection) -> None:
+    def __init__(self, conn: PeerConnection, loop: asyncio.AbstractEventLoop) -> None:
         self.conn = conn
+        self.loop = loop
         self.unsubs: Dict[str, Callable[[], None]] = {}
 
     def clear_subscriptions(self) -> None:
@@ -96,8 +97,9 @@ class SyncHub:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     async def on_connect(self, conn: PeerConnection) -> None:
-        self._loop = asyncio.get_running_loop()
-        self._peers[conn.peer_id] = _PeerSession(conn)
+        loop = asyncio.get_running_loop()
+        self._loop = loop
+        self._peers[conn.peer_id] = _PeerSession(conn, loop)
         self._root_getter().at("ve/server/node/ws/runtime").update("peers", len(self._peers))
 
     def on_disconnect(self, peer_id: str) -> None:
@@ -122,7 +124,7 @@ class SyncHub:
             return None
         cmd_name = item.get("cmd")
         if isinstance(cmd_name, str) and cmd_name:
-            if not self._cmd.has(cmd_name) and cmd_name != "search":
+            if not self._cmd.has(cmd_name, local_only=True) and cmd_name != "search":
                 return {"code": -3, "message": f"unknown: {cmd_name}"}
             return None
         return {"code": -2, "message": "op or cmd required"}
@@ -134,7 +136,7 @@ class SyncHub:
         if isinstance(op, str) and op:
             return self._handle_op(peer_id, op, eff_params)
         cmd_name = str(item.get("cmd", ""))
-        result = await self._cmd.run(cmd_name, eff_params)
+        result = await self._cmd.run_local(cmd_name, eff_params)
         return result.to_dict()
 
     async def _execute_envelope(self, peer_id: Optional[str], msg: Dict[str, Any]) -> Dict[str, Any]:
@@ -362,9 +364,24 @@ class SyncHub:
                 val_only = depth == 0 or target.empty()
                 payload_data = ev.value if val_only else target.to_native(depth, auto_ignore=True)
                 event_msg = {"event": "data.changed", "path": target_path, "data": payload_data}
-                loop = self._loop
-                if loop is not None and loop.is_running():
+                loop = session.loop or self._loop
+                if loop is None or loop.is_closed() or not loop.is_running():
+                    return
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is loop:
                     loop.create_task(self._safe_send(session.conn, event_msg))
+                else:
+                    def _schedule(msg: Dict[str, Any] = event_msg) -> None:
+                        if not loop.is_closed():
+                            loop.create_task(self._safe_send(session.conn, msg))
+
+                    try:
+                        loop.call_soon_threadsafe(_schedule)
+                    except RuntimeError:
+                        pass
 
             unsub = target.once(DATA_CHANGED, _emit) if once else target.on_changed(_emit)
             session.unsubs[target_path] = unsub
@@ -375,6 +392,10 @@ class SyncHub:
             return {"code": 0}
 
         if op == "unsubscribe":
+            if peer_id and peer_id in self._peers:
+                unsub = self._peers[peer_id].unsubs.pop(path, None)
+                if unsub is not None:
+                    unsub()
             target = root if not path else root.find(path)
             if target is None:
                 return {"code": -3, "message": f"not found: {path}"}
@@ -397,7 +418,7 @@ class SyncHub:
                 return {"code": -2, "message": "name required"}
             if name in _BUILTIN_OP_DESCS:
                 return {"code": 0, "data": {"name": name, "description": _BUILTIN_OP_DESCS[name]}}
-            meta = self._cmd.describe(name)
+            meta = self._cmd.describe(name, local_only=True)
             if meta is None:
                 return {"code": -3, "message": f"not found: {name}"}
             return {"code": 0, "data": meta}

@@ -154,4 +154,6 @@ if(VE_INSTALL)
         ARCHIVE DESTINATION lib
     )
     install(DIRECTORY include/ DESTINATION include)
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/veros.cmake.in" "${CMAKE_CURRENT_BINARY_DIR}/veros.cmake" @ONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/veros.cmake" DESTINATION lib/cmake/Vein/adapters)
 endif()

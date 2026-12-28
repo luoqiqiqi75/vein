@@ -163,6 +163,8 @@ export class SyncHub {
     if (op === "unsubscribe") {
       peer?.subscriptions.get(path)?.();
       peer?.subscriptions.delete(path);
+      const target = path ? root.find(path) : root;
+      if (!target) return error("not found: " + path, -3);
       return {code: 0};
     }
     const node = path ? root.find(path) : root;

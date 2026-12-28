@@ -371,7 +371,8 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   assert.equal(navShard.isAncestorOf(subAsset), true);
   assert.equal(navShard.get("a", 999), 10);
   assert.equal(navShard.get("missing/path", 999), 999);
-  assert.equal(navShard.get("", "root-def"), "root-def");
+  assert.deepEqual(navShard.get(), {});
+  assert.equal(Asset.fromNative(null, "empty").get("", "root-def"), "root-def");
   assert.equal("atPath" in navShard, false);
   assert.equal("atKey" in navShard, false);
   assert.equal("findKey" in navShard, false);

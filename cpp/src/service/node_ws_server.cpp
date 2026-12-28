@@ -24,6 +24,7 @@ NodeWsServer::NodeWsServer(Data* node) : _p(std::make_unique<Private>())
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
     _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
+    _p->server.ping_interval_ms = node->get("config/ping_interval_ms").toInt(0);
     if (const Data* origins = node->find("config/allowed_origins")) {
         for (const Data* item : origins->children()) {
             std::string s = item->getString();

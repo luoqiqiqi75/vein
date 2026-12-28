@@ -1,0 +1,24 @@
+# Installed by adapters/qt/CMakeLists.txt — creates imported target Vein::veqt.
+if(NOT TARGET Vein::veqt)
+  if(DEFINED PACKAGE_PREFIX_DIR)
+    set(_ve_qt_prefix "${PACKAGE_PREFIX_DIR}")
+  else()
+    get_filename_component(_ve_qt_prefix "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+  endif()
+  add_library(Vein::veqt SHARED IMPORTED GLOBAL)
+  set_target_properties(Vein::veqt PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_ve_qt_prefix}/include"
+    INTERFACE_LINK_LIBRARIES "Vein::ve"
+  )
+  if(WIN32)
+    set_target_properties(Vein::veqt PROPERTIES
+      IMPORTED_IMPLIB "${_ve_qt_prefix}/lib/@CMAKE_IMPORT_LIBRARY_PREFIX@@VE_QT_LIBRARY@@CMAKE_IMPORT_LIBRARY_SUFFIX@"
+      IMPORTED_LOCATION "${_ve_qt_prefix}/bin/@VE_QT_LIBRARY@@CMAKE_SHARED_LIBRARY_SUFFIX@"
+    )
+  else()
+    set_target_properties(Vein::veqt PROPERTIES
+      IMPORTED_LOCATION "${_ve_qt_prefix}/lib/@CMAKE_SHARED_LIBRARY_PREFIX@@VE_QT_LIBRARY@@CMAKE_SHARED_LIBRARY_SUFFIX@"
+    )
+  endif()
+  unset(_ve_qt_prefix)
+endif()

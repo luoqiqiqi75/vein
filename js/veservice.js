@@ -38,12 +38,93 @@ OTHER DEALINGS IN THE SOFTWARE.
    * @property {(fn: () => void) => void} onClose
    * @property {(fn: (err: unknown) => void) => void} onError
    *
-   * @typedef {{socketFactory?: (url: string) => SocketAdapter, timeoutMs?: number}} ServiceOptions
-   * @typedef {{depth?: number, immediate?: boolean, once?: boolean}} SubscribeOptions
-   * @typedef {{waitAsyncResult?: boolean, onAccepted?: () => void}} SendOptions
+   * @typedef {{socketFactory?: (url: string) => SocketAdapter, timeoutMs?: number, signal?: AbortSignal}} ServiceOptions
+   * @typedef {{timeoutMs?: number, signal?: AbortSignal}} RequestOptions
+   * @typedef {{depth?: number, immediate?: boolean, once?: boolean, timeoutMs?: number, signal?: AbortSignal}} SubscribeOptions
+   * @typedef {{waitAsyncResult?: boolean, onAccepted?: () => void, timeoutMs?: number, signal?: AbortSignal}} SendOptions
    * @typedef {Record<string, unknown>} Envelope
    * @typedef {(path: string, data: unknown) => void} Listener
    */
+
+  /** @param {number} code @param {string} [message] @param {unknown} [data] @returns {Error & { code: number, data?: unknown }} */
+  function failReply(code, message, data = undefined) {
+    /** @type {Error & { code: number, data?: unknown }} */
+    const err = Object.assign(new Error(message || ("Operation failed (" + code + ")")), { code });
+    if (data !== undefined) err.data = data;
+    return err;
+  }
+
+  /** @param {AbortSignal | undefined} signal @returns {Error} */
+  function abortError(signal) {
+    const reason = signal?.reason;
+    return reason instanceof Error ? reason : new Error(reason ? String(reason) : "Aborted");
+  }
+
+  /**
+   * Combine optional AbortSignals and a timeout without relying on AbortSignal.any/timeout (Chromium 116+).
+   * @param {number} timeoutMs
+   * @param {...(AbortSignal | undefined)} signals
+   * @returns {{ signal: AbortSignal, timedOut: () => boolean, cleanup: () => void }}
+   */
+  function createRequestSignal(timeoutMs, ...signals) {
+    const controller = new AbortController();
+    let isTimeout = false;
+    /** @type {Array<[AbortSignal, () => void]>} */
+    const attached = [];
+    /** @param {unknown} reason */
+    const abortWith = (reason) => {
+      if (!controller.signal.aborted) controller.abort(reason);
+    };
+    for (const sig of signals) {
+      if (!sig) continue;
+      if (sig.aborted) {
+        abortWith(abortError(sig));
+        return { signal: controller.signal, timedOut: () => false, cleanup: () => {} };
+      }
+      const onAbort = () => abortWith(abortError(sig));
+      sig.addEventListener("abort", onAbort, { once: true });
+      attached.push([sig, onAbort]);
+    }
+    const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+      ? setTimeout(() => {
+          isTimeout = true;
+          abortWith(new Error("Request timeout"));
+        }, timeoutMs)
+      : null;
+    const cleanup = () => {
+      if (timer !== null) clearTimeout(timer);
+      for (const [sig, onAbort] of attached) sig.removeEventListener("abort", onAbort);
+      attached.length = 0;
+    };
+    return { signal: controller.signal, timedOut: () => isTimeout, cleanup };
+  }
+
+  /**
+   * @template T
+   * @param {Promise<T>} promise
+   * @param {number} timeoutMs
+   * @param {AbortSignal | undefined} signal
+   * @returns {Promise<T>}
+   */
+  function raceWithSignal(promise, timeoutMs, signal) {
+    if (!signal && !(timeoutMs > 0 && Number.isFinite(timeoutMs))) return promise;
+    return new Promise((resolve, reject) => {
+      const req = createRequestSignal(timeoutMs, signal);
+      const onAbort = () => {
+        req.cleanup();
+        reject(req.timedOut() ? new Error("Connection timeout") : abortError(signal));
+      };
+      if (req.signal.aborted) {
+        onAbort();
+        return;
+      }
+      req.signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (val) => { req.cleanup(); resolve(val); },
+        (err) => { req.cleanup(); reject(err); },
+      );
+    });
+  }
 
   /** @param {string} url @returns {SocketAdapter} */
   function createWebSocketAdapter(url) {
@@ -77,7 +158,9 @@ OTHER DEALINGS IN THE SOFTWARE.
 
   /** @param {Envelope} reply @returns {any} */
   function unwrap(reply) {
-    if (reply.code !== 0) throw new Error(String(reply.message ?? "Operation failed"));
+    const code = reply.code;
+    if (typeof code !== "number") throw failReply(-1, String(reply.message ?? "Invalid reply code"), reply.data);
+    if (code < 0) throw failReply(code, String(reply.message ?? ("Operation failed (" + code + ")")), reply.data);
     return reply.data;
   }
 
@@ -100,10 +183,11 @@ OTHER DEALINGS IN THE SOFTWARE.
     #abort = new AbortController();
     /** @type {Map<string, {handlers: Set<Listener>, once: boolean, depth: number}>} */
     #callbacks = new Map();
-    /** @type {Map<number, SendOptions & {
+    /** @type {Map<number, {
+     *   waitAsyncResult?: boolean,
+     *   onAccepted?: () => void,
      *   resolve: (reply: Envelope) => void,
      *   reject: (reason: Error) => void,
-     *   timer: ReturnType<typeof setTimeout>
      * }>} */
     #pending = new Map();
 
@@ -119,31 +203,47 @@ OTHER DEALINGS IN THE SOFTWARE.
 
     get connected() { return this.#connected; }
 
-    /** @returns {Promise<this>} */
-    connect() {
+    /** @param {RequestOptions} [options] @returns {Promise<this>} */
+    connect(options = {}) {
       if (this.#closed) return Promise.reject(new Error("Closed"));
+      if (options.signal?.aborted) return Promise.reject(abortError(options.signal));
       if (this.#connected) return Promise.resolve(this);
-      if (this.#opening) return this.#opening;
+      const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+      if (this.#opening) {
+        return (options.signal || options.timeoutMs !== undefined)
+          ? raceWithSignal(this.#opening, timeoutMs, options.signal)
+          : this.#opening;
+      }
       if (this.httpOnly) {
         this.#connected = true;
         return Promise.resolve(this);
       }
-      this.#opening = new Promise((resolve, reject) => {
+      /** @type {Promise<this>} */
+      const opening = new Promise((resolve, reject) => {
+        let settled = false;
         const socket = this.#socketFactory(this.url);
         this.#socket = socket;
-        const timer = setTimeout(() => {
-          reject(new Error("Connection timeout"));
-          this.close();
-        }, this.timeoutMs);
+        const timer = timeoutMs > 0 && Number.isFinite(timeoutMs)
+          ? setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              reject(new Error("Connection timeout"));
+              this.close();
+            }, timeoutMs)
+          : null;
         /** @param {Error} err */
         const failed = (err) => {
-          clearTimeout(timer);
-          reject(err);
+          if (timer !== null) clearTimeout(timer);
+          if (!settled) {
+            settled = true;
+            reject(err);
+          }
           this.#disconnect(err);
         };
         socket.onOpen(() => {
-          clearTimeout(timer);
-          if (this.#closed) return;
+          if (timer !== null) clearTimeout(timer);
+          if (this.#closed || settled) return;
+          settled = true;
           this.#connected = true;
           resolve(this);
         });
@@ -175,12 +275,11 @@ OTHER DEALINGS IN THE SOFTWARE.
             pending.onAccepted?.();
             if (pending.waitAsyncResult) return;
           }
-          clearTimeout(pending.timer);
-          this.#pending.delete(id);
           pending.resolve(msg);
         });
       });
-      return this.#opening;
+      this.#opening = opening;
+      return options.signal ? raceWithSignal(opening, 0, options.signal) : opening;
     }
 
     /** @param {Error} error */
@@ -189,8 +288,7 @@ OTHER DEALINGS IN THE SOFTWARE.
       this.#closed = true;
       this.#connected = false;
       this.#abort.abort();
-      for (const entry of this.#pending.values()) {
-        clearTimeout(entry.timer);
+      for (const entry of [...this.#pending.values()]) {
         entry.reject(error);
       }
       this.#pending.clear();
@@ -206,45 +304,90 @@ OTHER DEALINGS IN THE SOFTWARE.
 
     /** @param {Envelope} message @param {SendOptions} [options] @returns {Promise<Envelope>} */
     async send(message, options = {}) {
-      if (!this.connected) await this.connect();
+      if (options.signal?.aborted) throw abortError(options.signal);
+      const timeoutMs = options.timeoutMs ?? this.timeoutMs;
+      if (!this.connected) await this.connect({ timeoutMs, signal: options.signal });
+      if (options.signal?.aborted) throw abortError(options.signal);
       const id = this.#nextId++;
       const body = JSON.stringify({ ...message, id });
       const size = new TextEncoder().encode(body).length;
       if (this.httpOnly) {
-        const response = await fetch(this.url.replace(/\/+$/, "") + "/ve", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body,
-          signal: AbortSignal.any([this.#abort.signal, AbortSignal.timeout(this.timeoutMs)]),
-        });
-        if (!response.ok) throw new Error("HTTP " + response.status + " /ve");
-        const raw = await response.text();
-        this.onTraffic?.(size, new TextEncoder().encode(raw).length);
-        const reply = JSON.parse(raw);
-        if (reply.accepted) options.onAccepted?.();
-        return reply;
+        const req = createRequestSignal(timeoutMs, this.#abort.signal, options.signal);
+        try {
+          const response = await fetch(this.url.replace(/\/+$/, "") + "/ve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body,
+            signal: req.signal,
+          });
+          if (!response.ok) throw new Error("HTTP " + response.status + " /ve");
+          const raw = await response.text();
+          this.onTraffic?.(size, new TextEncoder().encode(raw).length);
+          const reply = JSON.parse(raw);
+          if (reply.accepted) options.onAccepted?.();
+          return reply;
+        } catch (error) {
+          if (req.timedOut()) throw new Error("Request timeout");
+          if (options.signal?.aborted) throw abortError(options.signal);
+          throw error;
+        } finally {
+          req.cleanup();
+        }
       }
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
+        if (options.signal?.aborted) {
+          reject(abortError(options.signal));
+          return;
+        }
+        let settled = false;
+        /** @type {ReturnType<typeof setTimeout> | null} */
+        let timer = null;
+        const onAbort = options.signal ? () => fail(abortError(options.signal)) : null;
+        const cleanup = () => {
+          if (timer !== null) clearTimeout(timer);
+          if (options.signal && onAbort) options.signal.removeEventListener("abort", onAbort);
+        };
+        /** @param {Error} err */
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           this.#pending.delete(id);
-          reject(new Error("Request timeout"));
-        }, this.timeoutMs);
-        this.#pending.set(id, {resolve, reject, timer, ...options});
+          reject(err);
+        };
+        /** @param {Envelope} reply */
+        const succeed = (reply) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          this.#pending.delete(id);
+          resolve(reply);
+        };
+        if (options.signal && onAbort) {
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+          timer = setTimeout(() => fail(new Error("Request timeout")), timeoutMs);
+        }
+        this.#pending.set(id, {
+          resolve: succeed,
+          reject: fail,
+          waitAsyncResult: options.waitAsyncResult,
+          onAccepted: options.onAccepted,
+        });
         try {
           if (!this.#socket) throw new Error("Disconnected");
           this.#socket.send(body);
           this.onTraffic?.(size, 0);
         } catch (error) {
-          clearTimeout(timer);
-          this.#pending.delete(id);
-          reject(error);
+          fail(error instanceof Error ? error : new Error(String(error)));
         }
       });
     }
 
-    /** @param {string} op @param {Envelope} [params] @returns {Promise<any>} */
-    async op(op, params = {}) {
-      return unwrap(await this.send({op, params}));
+    /** @param {string} op @param {Envelope} [params] @param {SendOptions} [options] @returns {Promise<any>} */
+    async op(op, params = {}, options = {}) {
+      return unwrap(await this.send({op, params}, options));
     }
 
     /** @param {string} [path] @param {unknown} [defaultValue] @returns {Promise<unknown>} */
@@ -304,21 +447,22 @@ OTHER DEALINGS IN THE SOFTWARE.
       return this.op("describe", {name});
     }
 
-    /** @param {string} name @param {Envelope} [params] @returns {Promise<unknown>} */
-    async command(name, params = {}) {
-      return unwrap(await this.send({cmd: name, params}));
+    /** @param {string} name @param {unknown} [params] @param {SendOptions} [options] @returns {Promise<unknown>} */
+    async command(name, params = {}, options = {}) {
+      return unwrap(await this.send({cmd: name, params: params === undefined ? {} : params}, options));
     }
 
-    /** @param {Envelope[]} items @returns {Promise<unknown[]>} */
-    async batch(items) {
-      return unwrap(await this.send({batch: items})) ?? [];
+    /** @param {Envelope[]} items @param {SendOptions} [options] @returns {Promise<unknown[]>} */
+    async batch(items, options = {}) {
+      return unwrap(await this.send({batch: items}, options)) ?? [];
     }
 
     /** @param {string} path @param {Listener} callback @param {SubscribeOptions} [options] @returns {Promise<() => Promise<void>>} */
     async subscribe(path, callback, options = {}) {
       if (this.httpOnly) throw new Error("Subscriptions require a streaming transport");
       const key = pathOf(path);
-      const {depth = -1, once = false, immediate = false} = options;
+      const {depth = -1, once = false, immediate = false, timeoutMs, signal} = options;
+      const reqOpts = {timeoutMs, signal};
       const existing = this.#callbacks.get(key);
       if (existing && (existing.depth !== depth || existing.once !== once)) {
         throw new Error("Subscriptions on a path must share depth and once");
@@ -328,9 +472,12 @@ OTHER DEALINGS IN THE SOFTWARE.
       this.#callbacks.set(key, entry);
       try {
         if (!existing) {
-          const initial = await this.op("subscribe", {path: key, depth, once, immediate});
+          const initial = await this.op("subscribe", {path: key, depth, once, immediate}, reqOpts);
           if (immediate) callback(key, initial);
-        } else if (immediate) callback(key, await this.pull(key, depth));
+        } else if (immediate) {
+          const pulled = await this.op("pull", {path: key, depth}, reqOpts);
+          callback(key, pulled?.tree);
+        }
       } catch (error) {
         entry.handlers.delete(callback);
         if (!entry.handlers.size) this.#callbacks.delete(key);
@@ -351,7 +498,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
   /** @param {string} url @param {ServiceOptions} [options] */
   function connect(url, options = {}) {
-    return new VeClient(url, options).connect();
+    return new VeClient(url, options).connect({ timeoutMs: options.timeoutMs, signal: options.signal });
   }
 
   // Browser entry

@@ -1012,6 +1012,92 @@ void checkWebSecurity()
     }
 
     std::cout << "PASS Web security and HTTP CORS" << std::endl;
+
+    // 4. Native RFC 6455 WS Ping/Pong dead-peer detection (config/ping_interval_ms)
+    {
+        Data node;
+        node.set("config/host", "127.0.0.1");
+        node.set("config/port", 0);
+        node.set("config/ping_interval_ms", 60);
+        service::NodeWsServer ws(&node);
+        require(ws.start(), "ping WsServer start failed");
+        const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
+
+        // Responsive client receives RFC 6455 Ping (0x89 0x00), replies masked Pong, and receives next Ping
+        {
+            transport::TcpClient cli;
+            cli.setConnectTimeoutMs(1000);
+            std::mutex m;
+            std::condition_variable cv;
+            std::string buf;
+            bool handshaked = false;
+            int pings = 0;
+            cli.onMessage = [&](std::string_view d) {
+                bool send_pong = false;
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    buf.append(d);
+                    if (!handshaked) {
+                        auto end = buf.find("\r\n\r\n");
+                        if (end != std::string::npos) {
+                            require(buf.find("101 Switching Protocols") != std::string::npos, "ws ping handshake failed");
+                            buf.erase(0, end + 4);
+                            handshaked = true;
+                        }
+                    }
+                    while (handshaked && buf.size() >= 2) {
+                        if (static_cast<unsigned char>(buf[0]) == 0x89 && static_cast<unsigned char>(buf[1]) == 0x00) {
+                            buf.erase(0, 2);
+                            ++pings;
+                            send_pong = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if (send_pong) {
+                    const char pong_frame[6] = {'\x8A', '\x80', '\x11', '\x22', '\x33', '\x44'};
+                    cli.send(std::string(pong_frame, 6));
+                }
+                cv.notify_all();
+            };
+            require(cli.connect("127.0.0.1", p), "ws ping alive connect failed");
+            cli.send(wsHandshake("127.0.0.1:" + std::to_string(p), ""));
+            {
+                std::unique_lock<std::mutex> lk(m);
+                require(cv.wait_for(lk, 2s, [&] { return pings >= 2; }),
+                        "responsive WS client did not stay alive across two RFC 6455 Pings");
+            }
+            cli.stop();
+        }
+
+        // Unresponsive (half-open) client ignores Ping and is closed by server
+        {
+            transport::TcpClient cli;
+            cli.setConnectTimeoutMs(1000);
+            std::mutex m;
+            std::condition_variable cv;
+            bool closed_by_server = false;
+            cli.onDisconnect = [&](int, const std::string&) {
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    closed_by_server = true;
+                }
+                cv.notify_all();
+            };
+            require(cli.connect("127.0.0.1", p), "ws ping dead connect failed");
+            cli.send(wsHandshake("127.0.0.1:" + std::to_string(p), ""));
+            {
+                std::unique_lock<std::mutex> lk(m);
+                require(cv.wait_for(lk, 2s, [&] { return closed_by_server; }),
+                        "unresponsive WS client was not closed after missed Pong");
+            }
+            cli.stop();
+        }
+
+        ws.stop();
+        std::cout << "PASS WS Ping/Pong liveness" << std::endl;
+    }
 }
 
 void checkEntryShutdown()

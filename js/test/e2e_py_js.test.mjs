@@ -168,7 +168,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     assert.equal(d("system", false), null);
     await link.pull("");
     const syncMs = performance.now() - t0;
-    const initBytes = link.stats.bytesReceived;
+    const initBytes = Number(link.data().get("runtime/bytes_received") ?? 0);
 
     assert.equal(d("devices").isWatching(), false, "Nodes must NOT default to watching");
     assert.equal(d("system/status").get(), "running");
@@ -189,7 +189,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     d("devices/dev_0010/m0").onChanged(() => watchedLeafRenders++);
     d("devices/dev_0400/m0").onChanged(() => unrelatedLeafRenders++);
 
-    const bytesBeforeBurst = link.stats.bytesReceived;
+    const bytesBeforeBurst = Number(link.data().get("runtime/bytes_received") ?? 0);
     const burstStart = performance.now();
     const ticks = 20;
     for (let tick = 1; tick <= ticks; tick++) {
@@ -198,7 +198,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     }
     await waitUntil(() => d("system/tick").get() === ticks && d("devices/dev_0010/m0").get() === ticks * 100 + 10);
     const burstMs = performance.now() - burstStart;
-    const pushBytes = link.stats.bytesReceived - bytesBeforeBurst;
+    const pushBytes = Number(link.data().get("runtime/bytes_received") ?? 0) - bytesBeforeBurst;
 
     assert.equal(d("devices/dev_0010/m0").get(), ticks * 100 + 10);
     assert.equal(watchedLeafRenders, ticks, "Subscribed leaf fires exactly once per tick");

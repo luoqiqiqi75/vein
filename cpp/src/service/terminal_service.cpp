@@ -276,6 +276,7 @@ struct TerminalStdioClient::Private
 
 struct TerminalTcpClient::Private
 {
+    Data* node = nullptr;
     std::string host = "127.0.0.1";
     uint16_t port = 10000;
     transport::TcpClient client;
@@ -283,9 +284,7 @@ struct TerminalTcpClient::Private
     std::atomic<bool> stop_requested{false};
     std::atomic<bool> console_prepared{false};
     std::atomic<bool> raw_console{false};
-    std::string last_error;
     std::mutex io_mtx;
-    mutable std::mutex state_mtx;
 
 #ifdef _WIN32
     HANDLE stdin_handle = INVALID_HANDLE_VALUE;
@@ -1033,16 +1032,22 @@ void TerminalStdioClient::requestStop()
 // TerminalTcpClient
 // ============================================================================
 
-TerminalTcpClient::TerminalTcpClient(const Data* config_d) : _p(std::make_unique<Private>())
+TerminalTcpClient::TerminalTcpClient(Data* node) : _p(std::make_unique<Private>())
 {
-    _p->host = config_d->get("host").toString("127.0.0.1");
+    _p->node = node;
+    _p->host = node->get("config/host").toString("127.0.0.1");
 
-    int port = config_d->get("port").toInt(10000);
+    int port = node->get("config/port").toInt(10000);
     _p->port = static_cast<uint16_t>(port > 0 && port <= 65535 ? port : 10000);
 
-    int connect_timeout_ms = config_d->get("connect_timeout_ms").toInt(2000);
+    int connect_timeout_ms = node->get("config/connect_timeout_ms").toInt(2000);
     if (connect_timeout_ms <= 0) connect_timeout_ms = 2000;
     _p->client.setConnectTimeoutMs(connect_timeout_ms);
+
+    node->set("runtime/host", _p->host);
+    node->set("runtime/port", static_cast<int>(_p->port));
+    node->set("runtime/connected", false);
+    node->set("runtime/last_error", "");
 }
 
 TerminalTcpClient::~TerminalTcpClient()
@@ -1053,11 +1058,9 @@ TerminalTcpClient::~TerminalTcpClient()
 int TerminalTcpClient::run()
 {
     _p->stop_requested.store(false, std::memory_order_relaxed);
-    {
-        std::lock_guard<std::mutex> lock(_p->state_mtx);
-        _p->last_error.clear();
-    }
     _p->connected.store(false, std::memory_order_relaxed);
+    _p->node->set("runtime/connected", false);
+    _p->node->set("runtime/last_error", "");
 
     if (!_p->console_prepared.load(std::memory_order_relaxed)) {
         std::cin.tie(nullptr);
@@ -1072,24 +1075,23 @@ int TerminalTcpClient::run()
     };
     _p->client.onDisconnect = [this](int, const std::string& msg) {
         _p->connected.store(false, std::memory_order_relaxed);
+        _p->node->set("runtime/connected", false);
         if (!_p->stop_requested.load(std::memory_order_relaxed)) {
-            std::lock_guard<std::mutex> lock(_p->state_mtx);
-            _p->last_error = msg;
+            _p->node->set("runtime/last_error", msg);
         }
     };
 
-    std::string connectErr;
-    if (!_p->client.connect(_p->host, _p->port, &connectErr)) {
-        {
-            std::lock_guard<std::mutex> lock(_p->state_mtx);
-            _p->last_error = connectErr.empty() ? "connect failed" : connectErr;
-        }
+    std::string connect_err;
+    if (!_p->client.connect(_p->host, _p->port, &connect_err)) {
+        const std::string err = connect_err.empty() ? "connect failed" : connect_err;
+        _p->node->set("runtime/last_error", err);
         veLogE << "[ve/client/terminal/tcp] connect failed: " << _p->host
-               << ":" << _p->port << " (" << lastError() << ")";
+               << ":" << _p->port << " (" << err << ")";
         return 1;
     }
 
     _p->connected.store(true, std::memory_order_relaxed);
+    _p->node->set("runtime/connected", true);
     _p->client.send(std::string("\xFF\xFD\x01", 3));
 
     if (_p->raw_console.load(std::memory_order_relaxed)) {
@@ -1115,6 +1117,7 @@ int TerminalTcpClient::run()
 
     _p->client.stop();
     _p->connected.store(false, std::memory_order_relaxed);
+    _p->node->set("runtime/connected", false);
     return 0;
 }
 
@@ -1122,27 +1125,6 @@ void TerminalTcpClient::requestStop()
 {
     _p->stop_requested.store(true, std::memory_order_relaxed);
     _p->client.stop();
-}
-
-bool TerminalTcpClient::isConnected() const
-{
-    return _p->connected.load(std::memory_order_relaxed) && _p->client.isConnected();
-}
-
-const std::string& TerminalTcpClient::host() const
-{
-    return _p->host;
-}
-
-uint16_t TerminalTcpClient::port() const
-{
-    return _p->port;
-}
-
-std::string TerminalTcpClient::lastError() const
-{
-    std::lock_guard<std::mutex> lock(_p->state_mtx);
-    return _p->last_error;
 }
 
 } // namespace service

@@ -232,6 +232,13 @@ def test_fastapi_http_and_ws_adapter() -> None:
         assert f1 == {"id": 11, "code": 0, "accepted": True}
         assert f2 == {"id": 11, "code": 0, "data": {"mode": "turbo"}}
 
+        # Invalid JSON returns code -2 without disconnecting the WebSocket
+        ws.send_text("{broken json")
+        bad_rep = ws.receive_json()
+        assert bad_rep == {"code": -2, "message": "invalid JSON"}
+        ws.send_json({"op": "get", "id": 12, "params": {"path": "robot/mode"}})
+        assert ws.receive_json() == {"id": 12, "code": 0, "data": {"value": "turbo"}}
+
 
 def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     import asyncio
@@ -544,7 +551,9 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
             registry=client_cmd,
         )
         states = []
-        unsub = client.on_state_change(states.append)
+        phases = []
+        unsub = client.data().at("runtime/connected").on_changed(lambda ev: states.append(ev.value))
+        unsub_phase = client.data().at("runtime/state").on_changed(lambda ev: phases.append(ev.value))
 
         async def _fake_open(self, _url: str):
             return _FakeWs()
@@ -554,6 +563,7 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         await client.connect()
         assert client.connected is True
         assert states == [True]
+        assert phases == ["connecting", "connected"]
 
         tree = await client.pull("robot")
         assert tree["mode"] == "idle"
@@ -580,6 +590,88 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         await client.close()
         assert client.connected is False
         assert states == [True, False]
+        assert phases == ["connecting", "connected", "disconnected"]
         unsub()
+        unsub_phase()
+
+    asyncio.run(_run())
+
+
+def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> None:
+    import asyncio
+    import threading
+    from ve import CommandRegistry, Data, Result, batch
+    from ve.data import _current_batch_depth, _current_origin
+    from ve.sync import SyncHub
+
+    async def _run() -> None:
+        # 1. Concurrent tasks do not clobber each other's batch() ContextVar
+        seen = {}
+
+        async def worker(tag: str) -> None:
+            with batch(origin=tag):
+                assert _current_batch_depth() == 1
+                assert _current_origin() == tag
+                await asyncio.sleep(0.01)
+                seen[tag] = (_current_batch_depth(), _current_origin())
+            assert _current_batch_depth() == 0
+            assert _current_origin() is None
+
+        await asyncio.gather(worker("origin-A"), worker("origin-B"))
+        assert seen == {"origin-A": (1, "origin-A"), "origin-B": (1, "origin-B")}
+
+        # 2. Cross-thread Data mutation pushes over SyncHub via call_soon_threadsafe
+        root = Data("")
+        root.at("sensor/val").set(0)
+        registry = CommandRegistry(root_getter=lambda: root)
+        hub = SyncHub(root_getter=lambda: root, registry=registry)
+
+        received: asyncio.Queue = asyncio.Queue()
+
+        class _Peer:
+            peer_id = "p1"
+
+            async def send_json(self, payload):
+                await received.put(payload)
+
+        await hub.on_connect(_Peer())
+        sub = await hub.handle_message("p1", {"op": "subscribe", "params": {"path": "sensor/val", "depth": 0}})
+        assert sub["code"] == 0
+
+        def mutate_from_bg() -> None:
+            with batch(origin="bg"):
+                assert _current_origin() == "bg"
+                root.at("sensor/val").set(42)
+
+        t = threading.Thread(target=mutate_from_bg)
+        t.start()
+        t.join()
+
+        ev = await asyncio.wait_for(received.get(), timeout=2.0)
+        assert ev == {"event": "data.changed", "path": "sensor/val", "data": 42}
+        hub.on_disconnect("p1")
+
+        # 3. SyncHub only exposes/executes local commands (never forwards remote mirrored commands)
+        registry.reg("local.ping", lambda: {"ok": True}, desc="Local ping")
+        remote_calls = []
+
+        async def remote_runner(key: str, params: dict) -> Result:
+            remote_calls.append((key, params))
+            return Result.ok({"relayed": True})
+
+        registry._reg_remote({"name": "remote.only", "description": "Remote"}, "link:peer", remote_runner)
+        registry._set_remote_fallback("link:peer", remote_runner)
+
+        assert registry.has("remote.only") is True
+        assert registry.has("remote.only", local_only=True) is False
+        assert (await registry.run_local("remote.only")).code == -3
+
+        cmds_rep = await hub.handle_message(None, {"op": "commands"})
+        assert [c["name"] for c in cmds_rep["data"]["commands"]] == ["local.ping"]
+        assert (await hub.handle_message(None, {"op": "describe", "params": {"name": "remote.only"}}))["code"] == -3
+        assert (await hub.handle_message(None, {"cmd": "remote.only"}))["code"] == -3
+        assert (await hub.handle_message(None, {"cmd": "unknown.fallback"}))["code"] == -3
+        assert (await hub.handle_message(None, {"cmd": "local.ping"})) == {"code": 0, "data": {"ok": True}}
+        assert remote_calls == []
 
     asyncio.run(_run())

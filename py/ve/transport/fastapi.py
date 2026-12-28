@@ -9,7 +9,7 @@ import asyncio
 import json
 import time
 import uuid
-from typing import Any, Dict, Optional, Set, Tuple
+from typing import Any, Dict, Optional, Sequence, Set, Tuple
 
 from ..asset import Asset, AssetMountTable, asset as global_asset
 from ..command import CommandRegistry, command as global_command
@@ -21,9 +21,11 @@ class _FastApiWsPeer:
     def __init__(self, ws: Any, peer_id: str) -> None:
         self._ws = ws
         self.peer_id = peer_id
+        self._send_lock = asyncio.Lock()
 
     async def send_json(self, payload: Dict[str, Any]) -> None:
-        await self._ws.send_json(payload)
+        async with self._send_lock:
+            await self._ws.send_json(payload)
 
 
 def _flag(val: Optional[str]) -> bool:
@@ -85,7 +87,12 @@ def attach_to(
 
         try:
             while True:
-                msg = await ws.receive_json()
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    await peer.send_json({"code": -2, "message": "invalid JSON"})
+                    continue
                 if isinstance(msg, dict) and ("cmd" in msg or "batch" in msg):
                     t = asyncio.create_task(_process(msg))
                     inflight.add(t)
@@ -242,6 +249,7 @@ def create_app(
     hub: SyncHub = default_hub,
     *,
     cors: Optional[bool] = None,
+    cors_origins: Optional[Sequence[str]] = None,
     lifespan: Any = None,
     root_getter=global_data.root,
     assets: AssetMountTable = global_asset,
@@ -253,9 +261,19 @@ def create_app(
 
     http_d = root_getter().at("ve/server/node/http")
     eff_cors = bool(http_d.get("config/cors", default=True) if cors is None else cors)
+    cfg_origins_node = http_d.find("config/allowed_origins") or http_d.find("config/cors_origins")
+    cfg_origins = cfg_origins_node.to_native() if cfg_origins_node is not None else None
+    if cors_origins is not None:
+        origins = [str(o) for o in cors_origins]
+    elif isinstance(cfg_origins, list) and cfg_origins:
+        origins = [str(o) for o in cfg_origins]
+    else:
+        origins = ["*"]
+
     with batch():
         http_d.update("enable", True)
         http_d.at("config").update("cors", eff_cors)
+        http_d.at("config/allowed_origins").from_native(origins, COPY_STRICT)
         http_d.at("config").update("root", http_d.get("config/root", default="/") or "/")
         http_d.at("runtime").update("listening", True)
 
@@ -263,8 +281,8 @@ def create_app(
     if eff_cors:
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=["*"],
-            allow_credentials=True,
+            allow_origins=origins,
+            allow_credentials=("*" not in origins),
             allow_methods=["*"],
             allow_headers=["*"],
         )
@@ -280,18 +298,31 @@ async def serve(
     """Start standalone VE Node server (FastAPI + Uvicorn)."""
     import uvicorn
 
-    http_d = global_data.root().at("ve/server/node/http")
+    root = global_data.root()
+    http_d = root.at("ve/server/node/http")
+    ws_d = root.at("ve/server/node/ws")
     eff_host = str(host or http_d.get("config/host", default="127.0.0.1") or "127.0.0.1")
     eff_port = int(http_d.get("config/port", default=12000) if port is None else port) or 12000
+    raw_ping = ws_d.get("config/ping_interval_ms", default=0)
+    ping_ms = 0 if raw_ping is None else int(raw_ping)
     with batch():
         http_d.at("config").update("host", eff_host)
         http_d.at("config").update("port", eff_port)
+        ws_d.at("config").update("ping_interval_ms", ping_ms)
         http_d.at("runtime").update("host", eff_host)
         http_d.at("runtime").update("port", eff_port)
         http_d.at("runtime").update("listening", True)
 
     app = create_app(hub)
-    config = uvicorn.Config(app, host=eff_host, port=eff_port, log_level=log_level)
+    ws_ping = (ping_ms / 1000.0) if ping_ms > 0 else None
+    config = uvicorn.Config(
+        app,
+        host=eff_host,
+        port=eff_port,
+        log_level=log_level,
+        ws_ping_interval=ws_ping,
+        ws_ping_timeout=ws_ping,
+    )
     server = uvicorn.Server(config)
     try:
         await server.serve()

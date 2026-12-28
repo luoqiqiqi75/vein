@@ -33,3 +33,13 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/VeinConfig.cmake"
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ve_common.cmake"
     DESTINATION lib/cmake/Vein
 )
+
+# --- Optional pure-stdlib Python veservice client install (python3 -B -S compatible) ---
+option(VE_INSTALL_PYTHON_CLIENT "Install standalone pure-stdlib Python veservice client" OFF)
+set(VE_PYTHON_INSTALL_DIR "lib/python" CACHE STRING "Install destination for py/veservice")
+if(VE_INSTALL_PYTHON_CLIENT)
+    install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/py/veservice"
+        DESTINATION "${VE_PYTHON_INSTALL_DIR}"
+        FILES_MATCHING PATTERN "*.py"
+    )
+endif()

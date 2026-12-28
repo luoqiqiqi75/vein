@@ -1,10 +1,9 @@
 # VeinConfig.cmake — created by ve_install.cmake for find_package(Vein)
-# Creates imported target Vein::ve. Requires simdjson.
+# Creates imported targets Vein::ve and Vein::ve_program, and loads any installed adapter configs.
 
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
-find_dependency(simdjson REQUIRED)
 
 # CMake helpers (ve_collect_resources / ve_embed_files) for downstream targets.
 include("${CMAKE_CURRENT_LIST_DIR}/ve_common.cmake" OPTIONAL)
@@ -13,7 +12,6 @@ if(NOT TARGET Vein::ve)
   add_library(Vein::ve SHARED IMPORTED GLOBAL)
   set_target_properties(Vein::ve PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${PACKAGE_PREFIX_DIR}/include"
-    INTERFACE_LINK_LIBRARIES "simdjson::simdjson"
   )
   if(WIN32)
     set_target_properties(Vein::ve PROPERTIES
@@ -28,7 +26,26 @@ if(NOT TARGET Vein::ve)
   if(UNIX AND NOT APPLE)
     find_dependency(Threads REQUIRED)
     set_target_properties(Vein::ve PROPERTIES
-      INTERFACE_LINK_LIBRARIES "simdjson::simdjson;Threads::Threads"
+      INTERFACE_LINK_LIBRARIES "Threads::Threads"
     )
   endif()
 endif()
+
+set(_ve_program_path "${PACKAGE_PREFIX_DIR}/bin/ve@CMAKE_EXECUTABLE_SUFFIX@")
+if(EXISTS "${_ve_program_path}")
+  set(VE_PROGRAM "${_ve_program_path}")
+  if(NOT TARGET Vein::ve_program)
+    add_executable(Vein::ve_program IMPORTED GLOBAL)
+    set_target_properties(Vein::ve_program PROPERTIES
+      IMPORTED_LOCATION "${_ve_program_path}"
+    )
+  endif()
+endif()
+unset(_ve_program_path)
+
+file(GLOB _ve_adapter_configs "${CMAKE_CURRENT_LIST_DIR}/adapters/*.cmake")
+foreach(_ve_adapter_cfg ${_ve_adapter_configs})
+  include("${_ve_adapter_cfg}")
+endforeach()
+unset(_ve_adapter_configs)
+unset(_ve_adapter_cfg)

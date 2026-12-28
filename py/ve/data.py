@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntFlag
+import threading
 from typing import (
     Any,
     Callable,
@@ -111,57 +113,48 @@ def _values_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
-class _BatchState:
-    def __init__(self) -> None:
-        self.depth: int = 0
-        self.origin: Optional[str] = None
-        self.flush_hooks: List[Callable[[], None]] = []
-
-    def add_flush_hook(self, fn: Callable[[], None]) -> Callable[[], None]:
-        self.flush_hooks.append(fn)
-
-        def remove() -> None:
-            if fn in self.flush_hooks:
-                self.flush_hooks.remove(fn)
-
-        return remove
-
-    def notify_flush(self) -> None:
-        for fn in list(self.flush_hooks):
-            fn()
-
-
-_batch_state = _BatchState()
+_batch_depth: ContextVar[int] = ContextVar("ve_batch_depth", default=0)
+_batch_origin: ContextVar[Optional[str]] = ContextVar("ve_batch_origin", default=None)
+_batch_flush_lock = threading.Lock()
+_batch_flush_hooks: List[Callable[[], None]] = []
 
 
 @contextmanager
 def batch(origin: Optional[str] = None) -> Iterator[None]:
     """Coalesce remote sync frames while mutating many Data nodes."""
-    prev_origin = _batch_state.origin
-    if origin is not None:
-        _batch_state.origin = origin
-    _batch_state.depth += 1
+    depth_tok = _batch_depth.set(_batch_depth.get() + 1)
+    origin_tok = _batch_origin.set(origin) if origin is not None else None
     try:
         yield
     finally:
-        _batch_state.depth -= 1
-        if _batch_state.depth == 0:
-            _batch_state.origin = None
-            _batch_state.notify_flush()
-        else:
-            _batch_state.origin = prev_origin
+        if origin_tok is not None:
+            _batch_origin.reset(origin_tok)
+        _batch_depth.reset(depth_tok)
+        if _batch_depth.get() == 0:
+            with _batch_flush_lock:
+                hooks = list(_batch_flush_hooks)
+            for fn in hooks:
+                fn()
 
 
 def _current_batch_depth() -> int:
-    return _batch_state.depth
+    return _batch_depth.get()
 
 
 def _current_origin() -> Optional[str]:
-    return _batch_state.origin
+    return _batch_origin.get()
 
 
 def _add_batch_flush_hook(fn: Callable[[], None]) -> Callable[[], None]:
-    return _batch_state.add_flush_hook(fn)
+    with _batch_flush_lock:
+        _batch_flush_hooks.append(fn)
+
+    def remove() -> None:
+        with _batch_flush_lock:
+            if fn in _batch_flush_hooks:
+                _batch_flush_hooks.remove(fn)
+
+    return remove
 
 
 NameSlot = Union[int, List[int]]

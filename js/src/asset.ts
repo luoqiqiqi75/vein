@@ -142,8 +142,8 @@ export class Asset {
     return built[0];
   }
 
-  static async fetch(url: string): Promise<Asset> {
-    const resp = await globalThis.fetch(url);
+  static async fetch(url: string, init?: RequestInit): Promise<Asset> {
+    const resp = await globalThis.fetch(url, init);
     if (!resp.ok) throw new Error(`Failed to fetch asset (${resp.status}): ${url}`);
     const buf = new Uint8Array(await resp.arrayBuffer());
     return Asset.fromBytes(buf);
