@@ -74,7 +74,8 @@ static std::string exportTreeImpl(const NodeT* d, const ExportOpts& opts)
 
     // pugixml only breaks lines in indent mode; format_raw emits a single line.
     const bool pretty = !opts.newline.empty();
-    const std::string pad = pretty ? std::string(opts.indent, ' ') : std::string();
+    const int safe_indent = opts.indent < 0 ? 0 : opts.indent;
+    const std::string pad = pretty ? std::string(static_cast<std::size_t>(safe_indent), ' ') : std::string();
 
     std::ostringstream oss;
     doc.save(oss, pad.c_str(), pretty ? pugi::format_indent : pugi::format_raw);
@@ -280,7 +281,7 @@ static std::string fixHtmlToXml(const std::string& html) {
 
         // Convert tag name to lowercase for comparison
         std::string lower_name = tag_name;
-        for (char& c : lower_name) c = std::tolower(c);
+        for (char& c : lower_name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
         if (is_closing) {
             // Find tag in stack

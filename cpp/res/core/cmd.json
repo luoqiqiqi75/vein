@@ -1,0 +1,21 @@
+{
+  "instruction": {
+    "description": "Load a plugin library by base name (veqt tries libveqt then veqt with the platform suffix) or explicit path. Stays loaded until exit.",
+    "usage": "plugin <name> | plugin --path <path>",
+    "input_schema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "library base name; default: path stem without lib" },
+        "path": { "type": "string", "description": "explicit library path; overrides name" }
+      }
+    },
+    "output_schema": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "path": { "type": "string" },
+        "loaded": { "type": "boolean" }
+      }
+    }
+  }
+}

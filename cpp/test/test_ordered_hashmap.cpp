@@ -146,3 +146,24 @@ VE_TEST(ohm_ordered_dict) {
     VE_ASSERT((Dict<int>::DictLike::value));
     VE_ASSERT_EQ(d.size(), 2u);
 }
+
+VE_TEST(ohm_copy_assign_and_iterator_remove) {
+    OrderedHashMap<std::string, int> a;
+    a.insert("one", 1);
+    a.insert("two", 2);
+    a.insert("three", 3);
+
+    OrderedHashMap<std::string, int> b;
+    b.insert("stale", 99);
+    b = a;
+    VE_ASSERT_EQ(b.size(), 3u);
+    VE_ASSERT(!b.has("stale"));
+    VE_ASSERT_EQ(b["one"], 1);
+    VE_ASSERT_EQ(b["three"], 3);
+
+    auto it = b.find("two");
+    VE_ASSERT(it != b.end());
+    b.remove(it);
+    VE_ASSERT_EQ(b.size(), 2u);
+    VE_ASSERT(!b.has("two"));
+}

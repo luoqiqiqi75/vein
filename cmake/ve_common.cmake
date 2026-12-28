@@ -36,9 +36,9 @@ endmacro()
 # Resolve a module library target name from its base name.
 # Example:
 #   ve_resolve_library_target_name(VE_QT_LIBRARY veqt)
-#   -> libveqt on Windows, veqt elsewhere
+#   -> libveqt on MSVC (no default "lib" prefix), veqt elsewhere
 function(ve_resolve_library_target_name out_var base_name)
-    if(WIN32)
+    if(MSVC)
         set(_resolved_name "lib${base_name}")
     else()
         set(_resolved_name "${base_name}")
@@ -54,6 +54,16 @@ function(ve_add_core_library_alias target_name)
     endif()
 endfunction()
 
+function(_ve_write_if_changed out_path content)
+    if(EXISTS "${out_path}")
+        file(READ "${out_path}" _existing)
+        if(_existing STREQUAL "${content}")
+            return()
+        endif()
+    endif()
+    file(WRITE "${out_path}" "${content}")
+endfunction()
+
 # --- Embed files into a target as byte arrays, readable via ve::res::read() ---
 # Each file registers itself under a logical path. With ROOT given the relative
 # part is "<path-relative-to-ROOT>", otherwise just "<filename>". The logical
@@ -61,7 +71,7 @@ endfunction()
 # codegen, no external tooling. Editing an embedded file re-triggers configure.
 #
 # Usage:
-#   ve_embed_files(<target> [PREFIX <p>] ROOT <dir> FILES <f1> <f2> ...)
+#   ve_embed_files(<target> [PREFIX <p>] [ROOT <dir>] FILES <f1> <f2> ...)
 function(ve_embed_files target)
     cmake_parse_arguments(EMB "" "PREFIX;ROOT" "FILES" ${ARGN})
     if(NOT EMB_FILES)
@@ -76,6 +86,7 @@ function(ve_embed_files target)
     if(NOT _idx)
         set(_idx 0)
     endif()
+
     foreach(_f ${EMB_FILES})
         if(EMB_ROOT)
             file(RELATIVE_PATH _rel "${EMB_ROOT}" "${_f}")
@@ -87,6 +98,8 @@ function(ve_embed_files target)
         else()
             set(_logical "${_rel}")
         endif()
+        string(REPLACE "\\" "\\\\" _logical_esc "${_logical}")
+        string(REPLACE "\"" "\\\"" _logical_esc "${_logical_esc}")
 
         file(READ "${_f}" _hex HEX)
         string(LENGTH "${_hex}" _hexlen)
@@ -103,13 +116,13 @@ function(ve_embed_files target)
             "#include \"ve/core/res.h\""
             "namespace {"
             "static const unsigned char k_data[] = { ${_bytes} }\;"
-            "struct Registrar { Registrar() { ve::res::registerFile(\"${_logical}\", k_data, ${_len})\; } }\;"
+            "struct Registrar { Registrar() { ve::res::registerFile(\"${_logical_esc}\", k_data, ${_len})\; } }\;"
             "static Registrar k_registrar\;"
             "}"
         )
         string(JOIN "\n" _content ${_lines})
         set(_out "${_gen_dir}/embed_${_idx}.cpp")
-        file(WRITE "${_out}" "${_content}\n")
+        _ve_write_if_changed("${_out}" "${_content}\n")
 
         list(APPEND _gen_srcs "${_out}")
         math(EXPR _idx "${_idx} + 1")

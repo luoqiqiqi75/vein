@@ -25,20 +25,6 @@
 
 namespace ve::platform {
 
-namespace {
-
-std::string dirnameOfHostExe()
-{
-    char buf[MAX_PATH];
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (!n || n >= MAX_PATH) return {};
-    std::string p(buf, buf + n);
-    std::size_t slash = p.find_last_of("\\/");
-    return slash == std::string::npos ? std::string{} : p.substr(0, slash);
-}
-
-} // namespace
-
 std::string homeDir()
 {
     const char* home = std::getenv("USERPROFILE");
@@ -54,6 +40,11 @@ std::string userDataDir(const std::string& app)
         return (base / app).string();
     }
     return {};
+}
+
+bool localTime(std::time_t t, std::tm& out) noexcept
+{
+    return localtime_s(&out, &t) == 0;
 }
 
 bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, std::string& err)
@@ -92,16 +83,21 @@ bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, s
     return true;
 }
 
+const char* librarySuffix() noexcept { return ".dll"; }
+
 void* openLibrary(const std::string& path, std::string& err)
 {
-    HMODULE mod = LoadLibraryA(path.c_str());
+    auto native = std::filesystem::u8path(path);
+    HMODULE mod = LoadLibraryW(native.c_str());
     DWORD code = mod ? 0 : GetLastError();
-    if (!mod && path.find_first_of("/\\") == std::string::npos) {
-        std::string dir = dirnameOfHostExe();
-        if (!dir.empty()) {
-            std::string full = dir + '\\' + path;
-            mod = LoadLibraryA(full.c_str());
+    if (!mod && !native.has_parent_path()) {
+        std::vector<wchar_t> executable(32768);
+        DWORD length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+        if (length && length < executable.size()) {
+            auto full = std::filesystem::path(std::wstring(executable.data(), length)).parent_path() / native;
+            mod = LoadLibraryW(full.c_str());
             if (mod) code = 0;
+            else code = GetLastError();
         }
     }
     if (!mod) {

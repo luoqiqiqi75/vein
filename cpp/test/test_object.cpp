@@ -595,3 +595,29 @@ VE_TEST(object_once_can_destroy_sender_during_dispatch)
     VE_ASSERT(!sender && !called);
     VE_ASSERT(Object::sender() == nullptr);
 }
+
+VE_TEST(object_once_reentrant_trigger_fires_exactly_once)
+{
+    Object sender, receiver;
+    int calls = 0;
+    sender.once<1>(&receiver, [&](const Var&) {
+        ++calls;
+        if (calls < 3) sender.trigger<1>();
+    });
+    sender.trigger<1>();
+    VE_ASSERT_EQ(calls, 1);
+}
+
+VE_TEST(object_single_shot_timer_can_destroy_owner_safely)
+{
+    EventLoop lp("timer.self.destroy");
+    lp.start();
+    auto obj = std::make_unique<Object>("ephemeral");
+    std::atomic<bool> fired{false};
+    obj->startTimer(2, false, [&]() {
+        obj.reset();
+        fired.store(true);
+    }, &lp);
+    VE_ASSERT(VE_WAIT([&] { return fired.load(); }, 2000));
+    lp.stop();
+}

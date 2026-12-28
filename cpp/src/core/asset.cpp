@@ -9,6 +9,7 @@
 #include "ve/core/asset.h"
 #include "ve/core/data.h"
 #include "ve/core/impl/bin.h"
+#include "impl/export_children.h"
 #include "impl/gzip.h"
 #include "platform/mmap.h"
 
@@ -143,7 +144,7 @@ inline void appendBytes(Bytes& out, const void* src, std::size_t len)
 // VEBN image validator (O(1) header + root check + optional checksum)
 // ============================================================================
 
-bool validateBinImage(const uint8_t* buf, std::size_t size) noexcept
+bool validateBinImage(const uint8_t* buf, std::size_t size, bool mapped = false) noexcept
 {
     if (!buf || size < sizeof(BinHeader)) return false;
     if (!isHostLittleEndian()) return false;
@@ -186,9 +187,27 @@ bool validateBinImage(const uint8_t* buf, std::size_t size) noexcept
         if (actual != hdr->checksum) return false;
     }
 
-    // O(1) root record sanity check (preserves lazy zero-copy mmap paging)
-    const auto* root = reinterpret_cast<const BinNodeRecord*>(buf + sizeof(BinHeader));
-    if (root->self_id != 0 || root->parent_id != BIN_INVALID_IDX) return false;
+    // Keep mmap lazy by checking only the root. In-memory images check every record.
+    const auto* nodes = reinterpret_cast<const BinNodeRecord*>(buf + sizeof(BinHeader));
+    const uint32_t count = mapped ? 1u : hdr->node_count;
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto& r = nodes[i];
+        if (r.self_id != i) return false;
+        if (i == 0) {
+            if (r.parent_id != BIN_INVALID_IDX) return false;
+        } else {
+            if (r.parent_id >= i) return false;
+        }
+        if (r.name_len > 0 && (r.name_off > hdr->string_pool_size || r.name_len > hdr->string_pool_size - r.name_off))
+            return false;
+        if (r.child_count > 0 && (r.child_start <= i || r.child_start >= hdr->node_count || r.child_count > hdr->node_count - r.child_start))
+            return false;
+        if (r.hash_pow2 != 0) {
+            if (r.hash_pow2 > 30 || r.hash_off == BIN_INVALID_IDX) return false;
+            const uint32_t cap = 1u << r.hash_pow2;
+            if (r.hash_off > hdr->hash_entry_count || cap > hdr->hash_entry_count - r.hash_off) return false;
+        }
+    }
     return true;
 }
 
@@ -349,7 +368,7 @@ Asset::Pack Asset::open(const std::string& filepath, bool use_mmap)
             impl->data = impl->mapped.data();
             impl->size = impl->mapped.size();
             impl->is_mapped = true;
-            if (validateBinImage(impl->data, impl->size)) {
+            if (validateBinImage(impl->data, impl->size, true)) {
                 pack._impl = std::move(impl);
                 return pack;
             }
@@ -563,14 +582,7 @@ static BuiltBinImage buildImageFromNode(const NodeT* root, bool with_checksum, b
         const BfsItem cur = q.front();
         q.pop();
 
-        std::vector<const NodeT*> ch;
-        ch.reserve(static_cast<std::size_t>(cur.node->count()));
-        for (const NodeT* c : *cur.node) {
-            if (auto_ignore && c && !c->name().empty() && c->name()[0] == '_') {
-                continue;
-            }
-            ch.push_back(c);
-        }
+        const auto ch = impl::visibleChildren(cur.node, auto_ignore);
         const uint32_t ch_count = static_cast<uint32_t>(ch.size());
         const uint32_t ch_start = ch_count > 0 ? static_cast<uint32_t>(records.size()) : 0u;
 
@@ -913,10 +925,11 @@ Bytes Asset::getBin() const
 
 Asset* Asset::parent() const
 {
-    if (_parent_id == BIN_INVALID_IDX) return nullptr;
+    if (_parent_id == BIN_INVALID_IDX || _parent_id >= _self_id) return nullptr;
     const auto* hdr = assetHeader(this, _self_id);
     if (_parent_id >= hdr->node_count) return nullptr;
-    return const_cast<Asset*>(assetRoot(this, _self_id) + _parent_id);
+    const Asset* p = assetRoot(this, _self_id) + _parent_id;
+    return p->_self_id == _parent_id ? const_cast<Asset*>(p) : nullptr;
 }
 
 Asset* Asset::child(int index) const
@@ -928,7 +941,8 @@ Asset* Asset::child(int index) const
     const auto* hdr = assetHeader(this, _self_id);
     const uint64_t target = static_cast<uint64_t>(_child_start) + static_cast<uint32_t>(index);
     if (target >= hdr->node_count) return nullptr;
-    return const_cast<Asset*>(assetRoot(this, _self_id) + target);
+    const Asset* c = assetRoot(this, _self_id) + target;
+    return c->_self_id == target ? const_cast<Asset*>(c) : nullptr;
 }
 
 Asset* Asset::child(std::string_view name, int overlap) const
@@ -954,7 +968,7 @@ Asset* Asset::child(std::string_view name, int overlap) const
                 if (e.hash == 0u) return nullptr;
                 if (e.hash == h && e.child_idx < hdr->node_count) {
                     const Asset* c = nodes + e.child_idx;
-                    if (c->name() == name) {
+                    if (c->_self_id == e.child_idx && c->name() == name) {
                         if (seen == overlap) return const_cast<Asset*>(c);
                         ++seen;
                     }
@@ -1269,13 +1283,15 @@ std::string dumpAssetImpl(const Asset* a, bool color, int depth, int indent, int
     const int total = entries.sizeAsInt();
     if (total == 0) return out;
 
-    std::string pad(static_cast<std::size_t>(indent), ' ');
+    const int safe_indent = indent < 0 ? 0 : indent;
+    const int safe_tree   = tree < 1 ? 1 : tree;
+    std::string pad(static_cast<std::size_t>(safe_indent), ' ');
     std::string bar;
-    for (int t = 1; t < tree; ++t) bar += "\xe2\x94\x80";
+    for (int t = 1; t < safe_tree; ++t) bar += "\xe2\x94\x80";
     std::string connMid  = pad + "\xe2\x94\x9c" + bar;
     std::string connLast = pad + "\xe2\x94\x94" + bar;
-    std::string contMid  = pad + "\xe2\x94\x82" + std::string(static_cast<std::size_t>(tree - 1), ' ');
-    std::string contLast(static_cast<std::size_t>(indent + tree), ' ');
+    std::string contMid  = pad + "\xe2\x94\x82" + std::string(static_cast<std::size_t>(safe_tree - 1), ' ');
+    std::string contLast(static_cast<std::size_t>(safe_indent + safe_tree), ' ');
 
     const int next = depth > 0 ? depth - 1 : depth;
     for (int i = 0; i < total; ++i) {
@@ -1509,6 +1525,7 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
 
         // 2. Reserve child storage when inserting, then sync each child in insertion order
         if (do_insert) {
+            if (do_remove && do_replace) releaseEmptyStorage();
             const int src_cnt = src->count();
             if (src_cnt > 0) {
                 reserve(src_cnt);

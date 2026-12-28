@@ -9,6 +9,7 @@
 #include "platform/os.h"
 #include "platform/process_signal.h"
 
+#include <charconv>
 #include <fstream>
 #include <queue>
 #include <filesystem>
@@ -56,7 +57,10 @@ bool endsWith(const std::string& s, const std::string& suffix)
 {
     if (suffix.size() > s.size()) return false;
     return std::equal(suffix.rbegin(), suffix.rend(), s.rbegin(),
-        [](char a, char b) { return std::tolower(a) == std::tolower(b); });
+        [](char a, char b) {
+            return std::tolower(static_cast<unsigned char>(a))
+                == std::tolower(static_cast<unsigned char>(b));
+        });
 }
 
 /// Avoid treating the next argv after `-r` as host:port when it is clearly a config or plugin path
@@ -98,7 +102,10 @@ bool parseHostPort(std::string_view input, std::string& host, int& port)
     if (host.empty()) {
         return false;
     }
-    port = std::stoi(maybe_port);
+    int parsed = 0;
+    auto [ptr, ec] = std::from_chars(maybe_port.data(), maybe_port.data() + maybe_port.size(), parsed);
+    if (ec != std::errc{} || ptr != maybe_port.data() + maybe_port.size()) return false;
+    port = parsed;
     return port > 0 && port <= 65535;
 }
 
@@ -348,24 +355,23 @@ void init()
     // Load configured plugins in declaration order.
     if (Data* plugins = entry_d->find("plugins")) {
         auto load_plugin = [verbose](Data* spec) {
-            Data* path_d = spec->find("path");
-            if (!path_d || !spec->get("enabled").toBool(true)) return;
-
-            std::string path = path_d->getString();
-            if (path.empty() || !plugin::load(path, verbose)) return;
+            if (!spec->get("enabled").toBool(true)) return;
+            std::string path = spec->get("path").toString();
+            std::string name = spec->get("name").toString();
+            std::string target = !path.empty() ? path : name;
+            if (target.empty() || !plugin::load(target, verbose)) return;
 
             int min_api = spec->get("min_api").toInt(0);
             if (min_api <= VE_MIN_API) return;
 
-            std::string name = spec->get("name").toString();
-            if (name.empty()) name = path;
+            if (name.empty()) name = target;
             if (!version::check(name, min_api)) {
                 veLogE << "[ve/entry] Plugin " << name
                        << " version check failed (min_api=" << min_api << ")";
             }
         };
 
-        if (plugins->find("path")) {
+        if (plugins->find("path") || plugins->find("name")) {
             load_plugin(plugins);
         } else {
             for (Data* spec : plugins->children()) load_plugin(spec);
@@ -634,7 +640,11 @@ void deinit()
     }
 
     // destructor: reverse order (children first, parents last)
+    const auto& const_module_factory = module::factory();
     for (int i = (int)g.modules.size() - 1; i >= 0; --i) {
+        if (Data* factory_d = const_module_factory.data(g.modules[i].key, VE_FACTORY_KEY_SEP)) {
+            factory_d->erase("instance");
+        }
         delete g.modules[i].instance;
         g.modules[i].instance = nullptr;
     }
@@ -681,30 +691,64 @@ static Vector<Info>& pluginList()
     return list;
 }
 
+static std::string canonicalPluginName(const std::string& path)
+{
+    auto slash = path.find_last_of("/\\");
+    std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    auto dot = name.rfind('.');
+    if (dot != std::string::npos) name.resize(dot);
+    if (name.size() > 3 && name.compare(0, 3, "lib") == 0) name.erase(0, 3);
+    return name;
+}
+
 bool load(const std::string& path, bool verbose)
 {
-    std::string err;
-    void* handle = platform::openLibrary(path, err);
+    if (path.empty()) return false;
+    const std::string name = canonicalPluginName(path);
+
+    auto& list = pluginList();
+    for (const auto& info : list) {
+        if (info.name == name) {
+            veLogE << "[ve/plugin] Already loaded: " << name;
+            return false;
+        }
+    }
+
+    Strings candidates;
+    const bool has_sep = path.find_first_of("/\\") != std::string::npos;
+    if (has_sep || isPluginPath(path) || std::string_view(platform::librarySuffix()).empty()) {
+        candidates.push_back(path);
+    } else {
+        const std::string suffix = platform::librarySuffix();
+        candidates.push_back("lib" + path + suffix);
+        candidates.push_back(path + suffix);
+    }
+
+    void* handle = nullptr;
+    std::string loaded_path;
+    std::string errors;
+    for (const auto& candidate : candidates) {
+        std::string err;
+        handle = platform::openLibrary(candidate, err);
+        if (handle) {
+            loaded_path = candidate;
+            break;
+        }
+        errors += (errors.empty() ? "" : "; ") + err + ": " + candidate;
+    }
     if (!handle) {
-        veLogE << "[ve/plugin] " << err << ": " << path;
+        veLogE << "[ve/plugin] " << errors;
         return false;
     }
 
-    // Extract name from path
-    std::string name = path;
-    auto slash = name.find_last_of("/\\");
-    if (slash != std::string::npos) name = name.substr(slash + 1);
-    auto dot = name.rfind('.');
-    if (dot != std::string::npos) name = name.substr(0, dot);
-
     Info info;
-    info.path   = path;
+    info.path   = loaded_path;
     info.name   = name;
     info.handle = handle;
     info.api_version = version::number(name);
 
-    pluginList().push_back(std::move(info));
-    if (verbose) veLogI << "[ve/plugin] Loaded: " << path;
+    list.push_back(std::move(info));
+    if (verbose) veLogI << "[ve/plugin] Loaded: " << name << " (" << loaded_path << ")";
     return true;
 }
 

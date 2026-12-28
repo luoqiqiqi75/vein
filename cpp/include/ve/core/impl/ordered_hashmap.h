@@ -349,7 +349,7 @@ public:
     }
 
     VE_FORCE_INLINE void remove(const Iterator &p_iter) {
-        if (p_iter) erase(p_iter->key);
+        if (p_iter) erase(p_iter->first);
     }
 
     VE_FORCE_INLINE ConstIterator begin() const { return ConstIterator(_head_element); }
@@ -420,14 +420,15 @@ public:
         p_other._size         = 0;
     }
 
-    void operator=(const InsertionOrderedHashMap &p_other) {
-        if (this == &p_other) return;
+    InsertionOrderedHashMap &operator=(const InsertionOrderedHashMap &p_other) {
+        if (this == &p_other) return *this;
         if (_size != 0) clear();
         reserve(hash_table_size_primes[p_other._capacity_idx]);
-        if (p_other._elements == nullptr) return;
+        if (p_other._elements == nullptr) return *this;
         for (const KeyValue<TKey, TValue> &E : p_other) {
-            insert(E.key, E.value);
+            insert(E.first, E.second);
         }
+        return *this;
     }
 
     InsertionOrderedHashMap &operator=(InsertionOrderedHashMap &&p_other) {

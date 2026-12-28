@@ -1,4 +1,5 @@
 #include "../process_signal.h"
+#include "../os.h"
 
 #include <atomic>
 #include <cerrno>
@@ -37,6 +38,8 @@ bool startProcessSignalWatcher(std::function<void()> callback)
     std::lock_guard<std::mutex> lock(g_mutex);
     if (g_thread.joinable() || !callback) return false;
     if (::pipe(g_pipe) != 0) return false;
+    setCloseOnExec(g_pipe[0]);
+    setCloseOnExec(g_pipe[1]);
     const int flags = fcntl(g_pipe[1], F_GETFL, 0);
     if (flags < 0 || fcntl(g_pipe[1], F_SETFL, flags | O_NONBLOCK) != 0) {
         ::close(g_pipe[0]);

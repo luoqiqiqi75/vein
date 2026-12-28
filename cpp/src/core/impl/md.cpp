@@ -367,22 +367,13 @@ static void importDirect(Data* root, const std::string& md)
 
 bool importTree(Data* d, const std::string& md)
 {
-    if (!d || md.empty()) {
-        return false;
-    }
-    importDirect(d, md);
-    return true;
+    return importTree(d, md, Data::COPY_DEFAULT);
 }
 
 bool importTree(Data* d, const std::string& md, int copy_flags)
 {
     if (!d || md.empty()) {
         return false;
-    }
-
-    if ((copy_flags & (Data::COPY_INSERT | Data::COPY_REMOVE | Data::COPY_UPDATE)) == 0) {
-        importDirect(d, md);
-        return true;
     }
 
     Data parsed("md_import");

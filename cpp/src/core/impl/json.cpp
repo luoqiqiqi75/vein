@@ -128,9 +128,9 @@ template<typename NodeT>
 static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& options, int depth, int currentDepth)
 {
     const std::string& nl = options.newline;
-    const int indent = options.indent;
+    const int indent = options.indent < 0 ? 0 : options.indent;
     auto padding = [&](int level) {
-        return nl.empty() ? std::string() : std::string(level * indent, ' ');
+        return nl.empty() ? std::string() : std::string(static_cast<std::size_t>(level * indent), ' ');
     };
     const std::string pad  = padding(depth);
     const std::string pad1 = padding(depth + 1);

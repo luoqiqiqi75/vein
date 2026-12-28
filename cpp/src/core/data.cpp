@@ -371,6 +371,16 @@ void Data::reserve(int child_count, int unique_name_count)
     }
 }
 
+// A strict copy rebuilds the container type from the source. clear() keeps it.
+void Data::releaseEmptyStorage()
+{
+    Private::UniqueLock lk(_p->children_mtx);
+    if (_p->children && _p->children->empty()) {
+        delete std::exchange(_p->indices, nullptr);
+        delete std::exchange(_p->children, nullptr);
+    }
+}
+
 // Returns {children capacity, indices bucket_count}; -1 means not yet lazily allocated.
 std::pair<int, int> Data::capacity() const
 {
@@ -391,9 +401,22 @@ bool Data::insert(Data* child, int index)
         veLogE << "<ve.data> insert null child to " << path();
         return false;
     }
-    if (child->parent()) {
+    if (child == this || (!child->empty() && child->isAncestorOf(this))) {
+        veLogE << "<ve.data> insert would create a cycle on " << path();
+        return false;
+    }
+    Data* old_parent = child->parent();
+    {
+        const int cur_sz = count() - (old_parent == this ? 1 : 0);
+        int resolved = index < 0 ? index + cur_sz + 1 : index;
+        if (resolved < 0 || resolved > cur_sz) {
+            veLogE << "<ve.data> insert index " << resolved << " out of range [0," << cur_sz << "] on " << path();
+            return false;
+        }
+    }
+    if (old_parent) {
         veLogW << "<ve.data> insert child with parent " << child->path() << " to " << path();
-        child->parent()->take(child);
+        old_parent->take(child);
     }
 
     std::string key;
@@ -448,9 +471,23 @@ bool Data::insert(const Datas& children, int index)
 {
     if (children.empty()) return true;
 
+    int owned_here = 0;
     for (auto* c : children) {
         if (!c) {
             veLogE << "<ve.data> batch insert contains null child to " << path();
+            return false;
+        }
+        if (c == this || (!c->empty() && c->isAncestorOf(this))) {
+            veLogE << "<ve.data> batch insert would create a cycle on " << path();
+            return false;
+        }
+        if (c->parent() == this) ++owned_here;
+    }
+    {
+        const int cur_sz = count() - owned_here;
+        int resolved = index < 0 ? index + cur_sz + 1 : index;
+        if (resolved < 0 || resolved > cur_sz) {
+            veLogE << "<ve.data> batch insert index " << resolved << " out of range [0," << cur_sz << "] on " << path();
             return false;
         }
     }
@@ -477,6 +514,16 @@ bool Data::insert(const Datas& children, int index)
             return false;
         }
 
+        // Guard against duplicate pointers in batch (all detached children have parent == nullptr).
+        for (auto* c : children) {
+            if (c->_p->parent == this) {
+                for (auto* r : children) if (r->_p->parent == this) r->_p->parent = nullptr;
+                veLogE << "<ve.data> batch insert contains duplicate child to " << path();
+                return false;
+            }
+            c->_p->parent = this;
+        }
+
         auto* datas = _p->ensureChildren();
 
         // shift existing indices >= pos by batch size (once!)
@@ -485,12 +532,11 @@ bool Data::insert(const Datas& children, int index)
         // bulk-insert into flat vector
         datas->insert(datas->begin() + index, children.begin(), children.end());
 
-        // update indices + parent for each child in the batch
+        // update indices for each child in the batch
         int firstOI = -1; // overlap index for first child
         for (int i = 0; i < batch; ++i) {
             auto* c  = children[i];
             int   gi = index + i;
-            c->_p->parent = this;
             if (!c->name().empty()) {
                 auto& iv = (*_p->ensureIndices())[c->name()];
                 auto  it = std::lower_bound(iv.begin(), iv.end(), gi);
@@ -738,6 +784,7 @@ void Data::copy(const Data* other, int copy_flags, int depth)
 
         // 2. reserve matching capacity when inserting, then copy children recursively
         if (do_insert) {
+            if (do_remove && do_replace) releaseEmptyStorage();
             const auto [cc, nc] = other->capacity();
             reserve(cc, nc);
         }
@@ -839,7 +886,7 @@ Data* Data::globalAt(std::string_view path, char path_sep, char key_sep)
 bool Data::erase(const std::string& path, bool auto_delete)
 {
     auto* t = find(path);
-    if (!t || !t->_p->parent) return false;
+    if (!t || t == this || !t->_p->parent) return false;
     if (auto_delete) return t->_p->parent->remove(t);
     return t->_p->parent->take(t) != nullptr;
 }
@@ -931,13 +978,15 @@ static std::string dumpImpl(const Data* n, bool color, int depth, int indent, in
     int total = entries.sizeAsInt();
     if (total == 0) return out;
 
-    std::string pad(indent, ' ');
+    const int safe_indent = indent < 0 ? 0 : indent;
+    const int safe_tree   = tree < 1 ? 1 : tree;
+    std::string pad(static_cast<std::size_t>(safe_indent), ' ');
     std::string bar;
-    for (int t = 1; t < tree; ++t) bar += "\xe2\x94\x80";
+    for (int t = 1; t < safe_tree; ++t) bar += "\xe2\x94\x80";
     std::string connMid  = pad + "\xe2\x94\x9c" + bar;
     std::string connLast = pad + "\xe2\x94\x94" + bar;
-    std::string contMid  = pad + "\xe2\x94\x82" + std::string(tree - 1, ' ');
-    std::string contLast(indent + tree, ' ');
+    std::string contMid  = pad + "\xe2\x94\x82" + std::string(static_cast<std::size_t>(safe_tree - 1), ' ');
+    std::string contLast(static_cast<std::size_t>(safe_indent + safe_tree), ' ');
 
     int next = depth > 0 ? depth - 1 : depth;
     for (int i = 0; i < total; ++i) {

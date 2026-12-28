@@ -16,7 +16,7 @@ struct Module::Private
 
 namespace {
 
-std::string s_constructing_key;
+thread_local std::string s_constructing_key;
 
 std::string moduleKeyToPath(const std::string& name)
 {
@@ -74,6 +74,7 @@ Factory& factory() { return factory::at("module"); }
 std::ostream& operator<< (std::ostream& os, ve::Module::State s)
 {
     switch (s) {
+        case ve::Module::NONE: os << "NONE"; break;
         case ve::Module::INIT: os << "INIT"; break;
         case ve::Module::PREPARE: os << "PREPARE"; break;
         case ve::Module::READY: os << "READY"; break;

@@ -61,7 +61,7 @@ struct Token
     }
 
     bool dead() const { return block && !block->alive.load(std::memory_order_acquire); }
-    void kill() { if (block) block->alive.store(false, std::memory_order_release); }
+    bool kill() { return block && block->alive.exchange(false, std::memory_order_acq_rel); }
 
     template<typename T>
     T* as() const { return block ? static_cast<T*>(block->owner) : nullptr; }
@@ -298,9 +298,13 @@ void Object::trigger(SignalT signal, const Var& data /*= {}*/)
     bool has_dead = false;
 
     for (auto& d : callbacks) {
-        if (d.target.dead() || d.shot.dead()) {
+        if (d.target.dead()) {
             has_dead = true;
             continue;
+        }
+        if (d.shot) {
+            if (!d.shot.kill()) continue;
+            has_dead = true;
         }
         if (d.loop) {
             // Queued delivery rechecks sender and receiver liveness when the
@@ -318,10 +322,6 @@ void Object::trigger(SignalT signal, const Var& data /*= {}*/)
         }
         // A direct slot (including an inline Loop::post) may destroy the sender.
         if (sender.dead()) return;
-        if (d.shot) {
-            d.shot.kill();
-            has_dead = true;
-        }
     }
 
     if (has_dead) {
@@ -354,6 +354,7 @@ Object::SignalT Object::startTimerImpl(uint64_t ms, bool repeat, const ActionT& 
     const SignalT id = seq.fetch_add(1, std::memory_order_relaxed);
 
     auto gate = _p->gate;
+    Token self = _p->token;
 
     // Held across addTimer(): a tick that fires on the loop thread before
     // addTimer() even returns blocks on this same lock, so it can never observe
@@ -364,7 +365,7 @@ Object::SignalT Object::startTimerImpl(uint64_t ms, bool repeat, const ActionT& 
     _p->timers[id] = Private::Timer{lp, 0, 0, repeat};
     if (action) _p->addConnection(id, action, _p->token, nullptr);
 
-    const Loop::TimerHandle handle = lp->addTimer(ms, repeat, [this, gate, id] {
+    const Loop::TimerHandle handle = lp->addTimer(ms, repeat, [this, gate, self, id] {
         TimerPass pass(gate);
         if (!pass) return;
 
@@ -389,7 +390,7 @@ Object::SignalT Object::startTimerImpl(uint64_t ms, bool repeat, const ActionT& 
             veLogE << "timer slot threw";
         }
 
-        if (done) disconnectAll(id);
+        if (done && !self.dead()) disconnectAll(id);
     });
 
     if (!handle) {

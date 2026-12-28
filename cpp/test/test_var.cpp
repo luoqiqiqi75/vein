@@ -761,3 +761,20 @@ VE_TEST(var_bool_text_and_dictionary_constructors)
     VE_ASSERT_EQ(Var(ordered).toDict().value("x").toInt(), 3);
     VE_ASSERT_EQ(Var(hashed).toDict().value("x").toInt(), 4);
 }
+
+VE_TEST(var_callable_multi_arg_void_and_null_cstr)
+{
+    const char* null_p = nullptr;
+    Var s1(null_p);
+    VE_ASSERT(s1.isString() && s1.toString().empty());
+    Var s2;
+    s2.fromString(null_p);
+    VE_ASSERT(s2.isString() && s2.toString().empty());
+
+    int sum = 0;
+    Var fn = Var::callable([&](int a, int b) { sum = a + b; });
+    VE_ASSERT(fn.isCallable());
+    Var r = fn.toCallable()(Var(Var::ListV{Var(19), Var(23)}));
+    VE_ASSERT(r.isNull());
+    VE_ASSERT_EQ(sum, 42);
+}

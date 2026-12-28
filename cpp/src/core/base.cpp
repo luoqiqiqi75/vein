@@ -22,15 +22,13 @@ std::string _t_demangle(const char *type_name)
 #ifdef PRIVATE_HAS_CXXABI
     int status = 0;
     std::size_t size = 0;
-    const char* demangle_name = abi::__cxa_demangle(type_name, NULL, &size, &status);
-#else
-    const char* demangle_name = type_name;
-#endif
-    std::string s(demangle_name);
-#ifdef PRIVATE_HAS_CXXABI
-    std::free((void*)demangle_name);
-#endif
+    char* demangle_name = abi::__cxa_demangle(type_name, nullptr, &size, &status);
+    std::string s = (status == 0 && demangle_name) ? std::string(demangle_name) : std::string(type_name ? type_name : "");
+    std::free(demangle_name);
     return s;
+#else
+    return type_name ? std::string(type_name) : std::string{};
+#endif
 }
 }
 

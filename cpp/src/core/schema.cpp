@@ -529,9 +529,10 @@ std::vector<std::string> schemaFormatNames()
 
 std::string schemaFromNode(const std::string& name, const Data* d, const Data* opts)
 {
+    if (!d) return {};
     auto& reg = formatRegistry();
     auto it = reg.find(name);
-    return it == reg.end() ? std::string() : it->second.fromDataFn(d, opts);
+    return (it == reg.end() || !it->second.fromDataFn) ? std::string() : it->second.fromDataFn(d, opts);
 }
 
 std::string schemaFromNode(const std::string& name, const Asset* a, const Data* opts)

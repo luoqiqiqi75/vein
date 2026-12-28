@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace ve::platform {
@@ -39,6 +40,11 @@ std::string userDataDir(const std::string& app)
     return (base / app).string();
 }
 
+bool localTime(std::time_t t, std::tm& out) noexcept
+{
+    return ::localtime_r(&t, &out) != nullptr;
+}
+
 bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, std::string& err)
 {
     static std::atomic<uint64_t> tmp_seq{0};
@@ -52,7 +58,13 @@ bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, s
         std::filesystem::remove(tmp, rm_ec);
     };
 
-    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    struct stat st{};
+    const bool replacing = ::stat(dst.c_str(), &st) == 0;
+    if (!replacing && errno != ENOENT) {
+        err = "cannot stat: " + dst.string();
+        return false;
+    }
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, replacing ? 0600 : 0644);
     if (fd < 0) {
         err = "cannot write: " + dst.string();
         return false;
@@ -69,7 +81,10 @@ bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, s
         }
         written += static_cast<std::size_t>(n);
     }
-    if (::fsync(fd) != 0 || ::close(fd) != 0) {
+    if (replacing) (void)::fchmod(fd, st.st_mode & 0777);
+    const int sync_rc = ::fsync(fd);
+    const int close_rc = ::close(fd);
+    if (sync_rc != 0 || close_rc != 0) {
         cleanup();
         err = "cannot sync: " + dst.string();
         return false;
@@ -80,6 +95,15 @@ bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, s
         return false;
     }
     return true;
+}
+
+const char* librarySuffix() noexcept
+{
+#ifdef __APPLE__
+    return ".dylib";
+#else
+    return ".so";
+#endif
 }
 
 void* openLibrary(const std::string& path, std::string& err)

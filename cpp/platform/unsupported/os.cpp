@@ -9,6 +9,7 @@
 
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 
 namespace ve::platform {
 
@@ -21,6 +22,16 @@ std::string homeDir()
 std::string userDataDir(const std::string&)
 {
     return {};
+}
+
+bool localTime(std::time_t t, std::tm& out) noexcept
+{
+    static std::mutex mtx;
+    std::lock_guard<std::mutex> lk(mtx);
+    std::tm* p = std::localtime(&t);
+    if (!p) return false;
+    out = *p;
+    return true;
 }
 
 bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, std::string& err)
@@ -52,6 +63,8 @@ bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, s
     }
     return true;
 }
+
+const char* librarySuffix() noexcept { return ""; }
 
 void* openLibrary(const std::string&, std::string& err)
 {

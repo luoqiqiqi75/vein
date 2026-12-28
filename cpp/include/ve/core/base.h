@@ -599,10 +599,8 @@ inline bool parseKey(std::string_view key, std::string_view& name, int& index,
     if (dp.empty()) { name = key.substr(0, pos); return true; }
 
     int val = 0;
-    for (char c : dp) {
-        if (c < '0' || c > '9') return false;
-        val = val * 10 + (c - '0');
-    }
+    auto [ptr, ec] = std::from_chars(dp.data(), dp.data() + dp.size(), val);
+    if (ec != std::errc{} || ptr != dp.data() + dp.size() || val < 0) return false;
 
     index = val;
     name  = key.substr(0, pos);

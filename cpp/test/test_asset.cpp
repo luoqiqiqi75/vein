@@ -666,3 +666,25 @@ VE_TEST(asset_empty_containers_and_anonymous_count)
               && dst.find("arr")->capacity().second < 0);
     VE_ASSERT(dst.find("nil")->get().isNull() && dst.find("nil")->capacity().first < 0);
 }
+
+VE_TEST(asset_from_bytes_rejects_corrupt_node_ids_and_cycles)
+{
+    Data src("root");
+    src.set("a", 1);
+    src.set("b", 2);
+    auto pack = Asset::fromData(&src);
+    VE_ASSERT(pack.valid());
+
+    Bytes valid = pack.toBytes();
+    VE_ASSERT(Asset::fromBytes(valid.data(), valid.size()).valid());
+
+    // Corrupt root _self_id (header is 128 bytes; node 0 _self_id is at offset 128)
+    Bytes bad_self = valid;
+    bad_self[128] = 99;
+    VE_ASSERT(!Asset::fromBytes(bad_self.data(), bad_self.size()).valid());
+
+    // Corrupt node 1 _parent_id to point to itself (node 1 starts at 128 + 40, _parent_id at +4)
+    Bytes bad_cycle = valid;
+    bad_cycle[128 + 40 + 4] = 1;
+    VE_ASSERT(!Asset::fromBytes(bad_cycle.data(), bad_cycle.size()).valid());
+}

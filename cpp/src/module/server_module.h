@@ -43,8 +43,6 @@ private:
     std::shared_ptr<service::TerminalReplServer> _terminal_repl_s;
     std::shared_ptr<service::TerminalReplServer> _terminal_ai_s;
     std::shared_ptr<service::StaticServer> _static_s;
-
-    std::string _data_root = "./data";
 };
 
 } // namespace ve

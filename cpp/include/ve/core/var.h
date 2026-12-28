@@ -204,10 +204,15 @@ public:
     std::string toString(const std::string& def = "") const;
     Bytes toBin() const;
 
-    const ListV& toList() const;
-    ListV& toList();
-    const DictV& toDict() const;
-    DictV& toDict();
+    // Named Vars expose their storage. A temporary must return an owning container.
+    const ListV& toList() const &;
+    ListV& toList() &;
+    ListV toList() &&;
+    ListV toList() const && { return toList(); }
+    const DictV& toDict() const &;
+    DictV& toDict() &;
+    DictV toDict() &&;
+    DictV toDict() const && { return toDict(); }
     void* toPointer() const;
 
     const CallableV& toCallable() const;
@@ -382,9 +387,15 @@ inline Var wrapCallableRet(R&& ret) {
 template<typename F, std::size_t... I>
 inline Var::CallableV Var::wrapCallableIndexed(F&& fn, std::index_sequence<I...>) {
     using Traits = basic::FnTraits<std::decay_t<F>>;
+    using Ret = typename Traits::RetT;
     using FDecay = std::decay_t<F>;
     return [f = FDecay(std::forward<F>(fn))](const Var& input) -> Var {
-        return detail::wrapCallableRet(f(input[I].template as<std::decay_t<typename Traits::template ArgAt<I>>>()...));
+        if constexpr (std::is_void_v<Ret>) {
+            f(input[I].template as<std::decay_t<typename Traits::template ArgAt<I>>>()...);
+            return detail::wrapCallableRet();
+        } else {
+            return detail::wrapCallableRet(f(input[I].template as<std::decay_t<typename Traits::template ArgAt<I>>>()...));
+        }
     };
 }
 

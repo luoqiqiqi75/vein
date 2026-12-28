@@ -99,10 +99,9 @@ namespace factory {
 
 Data* root() { return d("ve/factory"); }
 
-static Dict<Factory*> s_factories;
-
 Factory& at(const std::string& name)
 {
+    static auto& s_factories = *new Dict<Factory*>();
     auto f = s_factories.value(name, nullptr);
     if (!f) {
         f = new Factory(name);

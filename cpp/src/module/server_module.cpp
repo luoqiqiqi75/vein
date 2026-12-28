@@ -51,11 +51,19 @@ template<typename T> void openServerImpl(std::shared_ptr<T>& server, Data* n, in
         }
     }
 
+    const bool had_port = n->find("config/port") != nullptr;
+    const Var saved_port = had_port ? n->get("config/port") : Var{};
+    auto restore_port = [&]() {
+        if (had_port) n->set("config/port", saved_port);
+        else n->erase("config/port");
+    };
+
     for (int p = port; p <= end_port; ++p) {
         n->set("config/port", p);
         server = service::serverRuntime().make<T>(n);
         if (server->start()) {
             const int actual_port = n->get("runtime/port").toInt(p);
+            restore_port();
             if (port > 0 && actual_port != port) {
                 veLogIs(name, "started on fallback port", actual_port, "(default", port, "failed)");
             } else if (entry::verbose()) {
@@ -67,6 +75,7 @@ template<typename T> void openServerImpl(std::shared_ptr<T>& server, Data* n, in
         server->stop(false);
         server.reset();
     }
+    restore_port();
     n->set("runtime/listening", false);
     if (port == end_port) {
         veLogEs(name, "failed to start on port", port);
@@ -117,16 +126,14 @@ template<> void openServer(std::shared_ptr<ve::service::StaticServer>& server,
     openServerImpl(server, n, default_port, name, 10);
 }
 
-void ServerModule::init() {
-    _data_root = data()->get("file_io/data_root").toString("./data");
-}
+void ServerModule::init() {}
 
 void ServerModule::prepare() {
     // Resolve cross-module config: if a terminal client is enabled, force the
     // matching server-side REPL off (mutually exclusive, client wins).
-    const bool terminal_client_stdio = d("ve/client/terminal/stdio/enabled")->getBool(false);
-    const bool terminal_client_tcp = d("ve/client/terminal/tcp/enabled")->getBool(false);
-    if (terminal_client_stdio || terminal_client_tcp) {
+    const Data* stdio_en = d("ve/client/terminal/stdio/enabled", false);
+    const Data* tcp_en   = d("ve/client/terminal/tcp/enabled", false);
+    if ((stdio_en && stdio_en->getBool(false)) || (tcp_en && tcp_en->getBool(false))) {
         d("ve/server/terminal/repl/enable")->set(false);
     }
 }

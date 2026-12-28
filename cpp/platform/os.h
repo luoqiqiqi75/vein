@@ -9,6 +9,7 @@
 
 #include "ve/global.h"
 
+#include <ctime>
 #include <filesystem>
 
 namespace ve::platform {
@@ -28,10 +29,14 @@ inline std::string expandHome(const std::string& path)
 // Per-user application data directory (LocalAppData/<app> on Windows, XDG on POSIX).
 std::string userDataDir(const std::string& app);
 
+// Thread-safe local time conversion.
+bool localTime(std::time_t t, std::tm& out) noexcept;
+
 // Crash-safe file write via same-directory temp file, flush/sync, and atomic replace.
 bool writeFileAtomic(const std::filesystem::path& dst, std::string_view bytes, std::string& err);
 
 // Dynamic library loading for VE plugins.
+const char* librarySuffix() noexcept;
 void* openLibrary(const std::string& path, std::string& err);
 void  closeLibrary(void* handle);
 

@@ -348,6 +348,7 @@ void resolveSchemas(Data* d, const Asset* root, int depth)
         const Asset* target = root->find(path);
         if (!target) continue;
         Data* dst = d->at(path);
+        if (!dst) continue;
         dst->fromAsset(target);
         collectLocalRefs(dst, queue, seen);
     }

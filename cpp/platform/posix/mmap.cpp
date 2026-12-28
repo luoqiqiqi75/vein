@@ -17,7 +17,7 @@ bool MappedFile::open(const std::string& filepath)
     reset();
     if (filepath.empty()) return false;
 
-    const int fd = ::open(filepath.c_str(), O_RDONLY);
+    const int fd = ::open(filepath.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
 
     struct stat st{};

@@ -383,6 +383,7 @@ protected:
     [[nodiscard]] Var value() const;
 
 private:
+    void releaseEmptyStorage();
     VE_DECLARE_UNIQUE_PRIVATE
 };
 

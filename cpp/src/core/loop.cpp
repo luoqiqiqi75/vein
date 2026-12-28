@@ -255,6 +255,9 @@ public:
                 out.task = std::move(tasks_.front());
                 tasks_.pop_front();
                 prefer_timer = true;
+                const bool has_timers = !timers_.empty();
+                lk.unlock();
+                if (has_timers) cv_.notify_one();
                 return true;
             }
 
@@ -626,10 +629,17 @@ bool PoolLoop::stop()
     std::vector<std::thread> to_join;
     {
         std::lock_guard<std::mutex> lk(_p->mtx);
-        if (!_running.exchange(false, std::memory_order_acq_rel)) return false;
+        const bool was_running = _running.exchange(false, std::memory_order_acq_rel);
+        if (!was_running && _p->workers.empty()) return false;
         _p->core.clearTimers();
         _p->core.halt();
-        to_join.swap(_p->workers);
+        const auto self_id = std::this_thread::get_id();
+        std::vector<std::thread> kept;
+        for (auto& w : _p->workers) {
+            if (w.joinable() && w.get_id() == self_id) kept.push_back(std::move(w));
+            else if (w.joinable()) to_join.push_back(std::move(w));
+        }
+        _p->workers = std::move(kept);
     }
     for (auto& w : to_join) {
         if (w.joinable()) w.join();

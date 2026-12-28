@@ -31,6 +31,7 @@ namespace {
 namespace fs = std::filesystem;
 struct LogState
 {
+    std::mutex mtx;
     std::shared_ptr<spdlog::details::thread_pool> pool;
     std::shared_ptr<spdlog::logger> console, file, combined;
     std::unique_ptr<spdlog::details::periodic_worker> flusher;
@@ -84,7 +85,8 @@ static std::string _log_path(ve::Data* n, std::string& err_out)
         return {};
     }
     auto t = std::time(nullptr);
-    std::tm lt = *std::localtime(&t);
+    std::tm lt{};
+    if (!ve::platform::localTime(t, lt)) return (dir / "ve.txt").string();
     std::ostringstream name;
     name << std::put_time(&lt, "%Y-%m-%d_%H-%M-%S") << ".txt";
     return (dir / name.str()).string();
@@ -105,26 +107,33 @@ static bool _log_level(const ve::Var& v, spdlog::level::level_enum& l)
     return true;
 }
 
-template<bool Console = true, bool File = true> static spdlog::logger* _logger()
+template<bool Console = true, bool File = true> static std::shared_ptr<spdlog::logger> _logger()
 {
-    if (!g.combined) {
-        // A library-only caller may never run entry::deinit(). Do not start a
-        // background thread whose lifetime would extend into DLL teardown.
-        ve::Data defaults;
-        defaults.set("log/flush_interval_seconds", 0);
-        defaults.set("log/flush_level", "debug");
-        ve::log::configure(&defaults);
+    {
+        std::lock_guard<std::mutex> lk(g.mtx);
+        if (g.combined) {
+            if constexpr (Console && File) return g.combined;
+            else if constexpr (Console) return g.console;
+            else return g.file;
+        }
     }
-    if constexpr (Console && File) return g.combined.get();
-    else if constexpr (Console) return g.console.get();
-    else return g.file.get();
+    // A library-only caller may never run entry::deinit(). Do not start a
+    // background thread whose lifetime would extend into DLL teardown.
+    ve::Data defaults;
+    defaults.set("log/flush_interval_seconds", 0);
+    defaults.set("log/flush_level", "debug");
+    ve::log::configure(&defaults);
+    std::lock_guard<std::mutex> lk(g.mtx);
+    if constexpr (Console && File) return g.combined;
+    else if constexpr (Console) return g.console;
+    else return g.file;
 }
 
 } // namespace
 
 template<bool Console, bool File> bool ve::internal::logEnabled(LogLevel level)
 {
-    auto* logger = _logger<Console, File>();
+    auto logger = _logger<Console, File>();
     return logger && logger->should_log(_level(level));
 }
 
@@ -135,7 +144,7 @@ template VE_API bool ve::internal::logEnabled<false, true>(LogLevel);
 template<ve::LogLevel L, bool Console, bool File>
 void ve::internal::logWrite(const std::string_view& sv)
 {
-    auto* logger = _logger<Console, File>();
+    auto logger = _logger<Console, File>();
     if (logger) logger->log(_level(L), spdlog::string_view_t(sv.data(), sv.size()));
 }
 
@@ -239,11 +248,14 @@ VE_API bool configure(Data* n)
         next.combined = make("ve", sinks, std::min(ce ? cl : spdlog::level::off, fe_active ? fl : spdlog::level::off));
         if (interval > 0 && !sinks.empty()) next.flusher = std::make_unique<spdlog::details::periodic_worker>(
             [logger = next.combined] { logger->flush(); }, std::chrono::seconds(interval));
-        g.pool.swap(next.pool);
-        g.console.swap(next.console);
-        g.file.swap(next.file);
-        g.combined.swap(next.combined);
-        g.flusher.swap(next.flusher);
+        {
+            std::lock_guard<std::mutex> lk(g.mtx);
+            g.pool.swap(next.pool);
+            g.console.swap(next.console);
+            g.file.swap(next.file);
+            g.combined.swap(next.combined);
+            g.flusher.swap(next.flusher);
+        }
         Data* rt = ve::d("ve/log/runtime");
         rt->set("file_enabled", fe_active);
         rt->set("file_path", fe_active ? file_path : std::string{});
@@ -257,24 +269,33 @@ VE_API bool configure(Data* n)
 
 VE_API void stopWorkers()
 {
-    g.flusher.reset();
-    if (g.pool) {
-        // Keep the configured sinks and levels available to late shutdown logs.
-        // The base logger copy writes synchronously without the retired pool.
-        g.pool.reset();
-        for (auto* logger : {&g.console, &g.file, &g.combined}) {
-            if (*logger) *logger = std::make_shared<spdlog::logger>(**logger);
+    std::unique_ptr<spdlog::details::periodic_worker> old_flusher;
+    std::shared_ptr<spdlog::details::thread_pool> old_pool;
+    std::shared_ptr<spdlog::logger> to_flush;
+    {
+        std::lock_guard<std::mutex> lk(g.mtx);
+        old_flusher = std::move(g.flusher);
+        if (g.pool) {
+            // Keep the configured sinks and levels available to late shutdown logs.
+            // The base logger copy writes synchronously without the retired pool.
+            old_pool = std::move(g.pool);
+            for (auto* logger : {&g.console, &g.file, &g.combined}) {
+                if (*logger) *logger = std::make_shared<spdlog::logger>(**logger);
+            }
         }
+        to_flush = g.combined;
     }
-    if (g.combined) g.combined->flush();
+    old_flusher.reset();
+    old_pool.reset();
+    if (to_flush) to_flush->flush();
 }
 
-VE_API void flush() { if (auto* logger = _logger()) logger->flush(); }
+VE_API void flush() { if (auto logger = _logger()) logger->flush(); }
 
 VE_API std::string getLogFilePath()
 {
-    _logger();
-    return g.file ? std::static_pointer_cast<spdlog::sinks::basic_file_sink_mt>(g.file->sinks().front())->filename() : std::string{};
+    auto file_logger = _logger<false, true>();
+    return file_logger ? std::static_pointer_cast<spdlog::sinks::basic_file_sink_mt>(file_logger->sinks().front())->filename() : std::string{};
 }
 
 } // namespace ve::log

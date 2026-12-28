@@ -1090,3 +1090,26 @@ VE_TEST(data_from_list_grows_and_trims) {
     data.fromList(Ints{});
     VE_ASSERT(data.empty());
 }
+
+VE_TEST(data_guards_self_erase_cycle_insert_and_batch_duplicates) {
+    Data root("root");
+    Data* sub = root.at("sub");
+    sub->set("leaf", 1);
+
+    // Sub-node must not delete itself via empty / slash-only path
+    VE_ASSERT(!sub->erase(""));
+    VE_ASSERT(!sub->erase("/"));
+    VE_ASSERT(!sub->erase("///"));
+    VE_ASSERT(root.find("sub") == sub);
+
+    // Cycle insertion is rejected without detaching
+    VE_ASSERT(!sub->insert(sub));
+    VE_ASSERT(!sub->insert(&root));
+    VE_ASSERT(sub->parent() == &root);
+
+    // Duplicate children in batch insert are rejected without corrupting ownership
+    auto* a = new Data("a");
+    VE_ASSERT(!sub->insert(Data::Datas{a, a}));
+    VE_ASSERT(a->parent() == nullptr);
+    delete a;
+}

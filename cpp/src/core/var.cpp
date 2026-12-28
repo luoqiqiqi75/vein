@@ -100,7 +100,7 @@ Var::Var(bool v) : _type(BOOL), _storage{} { _storage._bool = v; }
 Var::Var(int v) : _type(INT) { _storage._int = static_cast<int64_t>(v); }
 Var::Var(std::int64_t v) : _type(INT) { _storage._int = v; }
 Var::Var(double v) : _type(DOUBLE) { _storage._double = v; }
-Var::Var(const char* v) : _type(STRING) { _storage._str = new SharedData<std::string>(v); }
+Var::Var(const char* v) : _type(STRING) { _storage._str = new SharedData<std::string>(v ? v : ""); }
 Var::Var(const std::string& v) : _type(STRING) { _storage._str = new SharedData<std::string>(v); }
 Var::Var(std::string&& v) : _type(STRING) { _storage._str = new SharedData<std::string>(std::move(v)); }
 Var::Var(const Bytes& v) : _type(BIN) { _storage._bin = new SharedData<Bytes>(v); }
@@ -315,10 +315,22 @@ Bytes Var::toBin() const {
     return Bytes();
 }
 
-const Var::ListV& Var::toList() const { return _type == LIST ? *_storage._list : basic::_t_static_var_helper<ListV>::var; }
-Var::ListV& Var::toList() { return _type == LIST ? *_storage._list : basic::_t_static_var_helper<ListV>::var; }
-const Var::DictV& Var::toDict() const { return _type == DICT ? *_storage._dict : basic::_t_static_var_helper<DictV>::var; }
-Var::DictV& Var::toDict() { return _type == DICT ? *_storage._dict : basic::_t_static_var_helper<DictV>::var; }
+Var::ListV Var::toList() && { return _type == LIST ? std::move(*_storage._list) : ListV{}; }
+const Var::ListV& Var::toList() const & { return _type == LIST ? *_storage._list : basic::_t_static_var_helper<ListV>::var; }
+Var::ListV& Var::toList() & {
+    if (_type == LIST) return *_storage._list;
+    thread_local ListV scratch;
+    scratch.clear();
+    return scratch;
+}
+Var::DictV Var::toDict() && { return _type == DICT ? std::move(*_storage._dict) : DictV{}; }
+const Var::DictV& Var::toDict() const & { return _type == DICT ? *_storage._dict : basic::_t_static_var_helper<DictV>::var; }
+Var::DictV& Var::toDict() & {
+    if (_type == DICT) return *_storage._dict;
+    thread_local DictV scratch;
+    scratch.clear();
+    return scratch;
+}
 
 void* Var::toPointer() const { return _type == POINTER ? _storage._pointer : nullptr; }
 
@@ -328,7 +340,10 @@ const Var::CallableV& Var::toCallable() const {
     return (_type == CALLABLE && _storage._callable) ? *_storage._callable : empty_callable;
 }
 Var::CallableV& Var::toCallable() {
-    return (_type == CALLABLE && _storage._callable) ? *_storage._callable : const_cast<CallableV&>(empty_callable);
+    if (_type == CALLABLE && _storage._callable) return *_storage._callable;
+    thread_local CallableV scratch;
+    scratch = nullptr;
+    return scratch;
 }
 
 // Custom extraction
@@ -337,7 +352,10 @@ const Var::CustomV& Var::toCustom() const {
     return (_type == CUSTOM && _storage._custom) ? _storage._custom->value : empty_custom;
 }
 Var::CustomV& Var::toCustom() {
-    return (_type == CUSTOM && _storage._custom) ? _storage._custom->value : const_cast<CustomV&>(empty_custom);
+    if (_type == CUSTOM && _storage._custom) return _storage._custom->value;
+    thread_local CustomV scratch;
+    scratch.reset();
+    return scratch;
 }
 
 // value assignment
@@ -373,7 +391,7 @@ Var& Var::fromDouble(double v) {
 Var& Var::fromString(const char* v) {
     destroy();
     _type = STRING;
-    _storage._str = new SharedData<std::string>(v);
+    _storage._str = new SharedData<std::string>(v ? v : "");
     return *this;
 }
 
