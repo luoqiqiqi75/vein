@@ -8,7 +8,7 @@ from __future__ import annotations
 import html
 import re
 import xml.etree.ElementTree as ET
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, Union
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 from .data import COPY_DEFAULT, Data
@@ -47,8 +47,12 @@ def _strip_key_suffix(name: str, fallback: str) -> str:
     return clean or fallback
 
 
+def _is_text_val(val: Any) -> bool:
+    return val is not None and not (isinstance(val, (dict, list)) and not val)
+
+
 def _serialize_xml_node(
-    node: Data,
+    node: Any,
     tag_name: str,
     level: int,
     pad_unit: str,
@@ -58,7 +62,7 @@ def _serialize_xml_node(
 ) -> str:
     pad = pad_unit * level if newline else ""
     attrs: List[str] = []
-    elem_children: List[Data] = []
+    elem_children: List[Any] = []
 
     for ch in node:
         nm = ch.name()
@@ -67,14 +71,14 @@ def _serialize_xml_node(
         if nm.startswith("@"):
             attr_name = nm[1:]
             val = ch.get()
-            if attr_name and val is not None:
+            if attr_name and _is_text_val(val):
                 attrs.append(f"{attr_name}={xml_quoteattr(str(val))}")
         elif depth != 0:
             elem_children.append(ch)
 
     attr_str = (" " + " ".join(attrs)) if attrs else ""
     raw_val = node.get()
-    if raw_val is None:
+    if not _is_text_val(raw_val):
         text_str = ""
     elif isinstance(raw_val, bool):
         text_str = "true" if raw_val else "false"
@@ -113,7 +117,7 @@ def _serialize_xml_node(
 
 
 def export_xml_tree(
-    node: Data,
+    node: Any,
     *,
     indent: int = 2,
     auto_ignore: bool = True,
@@ -331,7 +335,7 @@ def _update_code_fence(line: str, in_fence: bool, fence_marker: str) -> Tuple[bo
 
 
 def _export_md_recursive(
-    node: Data,
+    node: Any,
     chunks: List[str],
     parent_level: int,
     auto_ignore: bool,
@@ -353,7 +357,7 @@ def _export_md_recursive(
             chunks.append(f"{'#' * actual_level} {title}\n")
 
     val = node.get()
-    if val is not None:
+    if _is_text_val(val):
         content = str(val)
         if content:
             chunks.append(content if content.endswith("\n") else f"{content}\n")
@@ -370,9 +374,9 @@ def _export_md_recursive(
         _export_md_recursive(ch, chunks, actual_level, auto_ignore, next_depth)
 
 
-def export_md_tree(node: Data, *, auto_ignore: bool = True, depth: int = -1) -> str:
+def export_md_tree(node: Any, *, auto_ignore: bool = True, depth: int = -1) -> str:
     chunks: List[str] = []
-    if node.get() is not None and node.find("_level") is None:
+    if _is_text_val(node.get()) and node.find("_level") is None:
         preamble = str(node.get())
         if preamble:
             chunks.append(preamble if preamble.endswith("\n") else f"{preamble}\n")

@@ -100,13 +100,13 @@ class SyncHub:
         loop = asyncio.get_running_loop()
         self._loop = loop
         self._peers[conn.peer_id] = _PeerSession(conn, loop)
-        self._root_getter().at("ve/server/node/ws/runtime").update("peers", len(self._peers))
+        self._root_getter().at("ve/server/node/ws/runtime").update("connections", len(self._peers))
 
     def on_disconnect(self, peer_id: str) -> None:
         session = self._peers.pop(peer_id, None)
         if session is not None:
             session.clear_subscriptions()
-        self._root_getter().at("ve/server/node/ws/runtime").update("peers", len(self._peers))
+        self._root_getter().at("ve/server/node/ws/runtime").update("connections", len(self._peers))
 
     async def _safe_send(self, conn: PeerConnection, payload: Dict[str, Any]) -> None:
         try:
@@ -130,13 +130,21 @@ class SyncHub:
         return {"code": -2, "message": "op or cmd required"}
 
     async def _execute_item(self, peer_id: Optional[str], item: Dict[str, Any]) -> Dict[str, Any]:
-        params = item.get("params")
+        params = item.get("params", {})
         op = item.get("op")
-        if isinstance(op, str) and op:
-            return self._handle_op(peer_id, op, params if isinstance(params, dict) else {})
-        cmd_name = str(item.get("cmd", ""))
-        result = await self._cmd.run_local(cmd_name, params if isinstance(params, (dict, list)) else {})
-        return result.to_dict()
+        try:
+            if isinstance(op, str) and op:
+                if not isinstance(params, dict):
+                    return {"code": -2, "message": "operation params must be an object"}
+                return self._handle_op(peer_id, op, params)
+            if not isinstance(params, (dict, list)):
+                return {"code": -2, "message": "command params must be an object or array"}
+            result = await self._cmd.run_local(item["cmd"], params)
+            return result.to_dict()
+        except (TypeError, ValueError, OverflowError) as exc:
+            return {"code": -2, "message": str(exc)}
+        except Exception as exc:
+            return {"code": -1, "message": str(exc)}
 
     async def _execute_envelope(self, peer_id: Optional[str], msg: Dict[str, Any]) -> Dict[str, Any]:
         req_id = msg.get("id")
@@ -215,7 +223,9 @@ class SyncHub:
 
     def _handle_op(self, peer_id: Optional[str], op: str, params: Dict[str, Any]) -> Dict[str, Any]:
         root = self._root_getter()
-        path = _norm_path(str(params.get("path", "") or ""))
+        if not isinstance(params.get("path", ""), str):
+            return {"code": -2, "message": "path must be a string"}
+        path = _norm_path(params.get("path", ""))
 
         if op == "get":
             node = root if not path else root.find(path)
@@ -241,7 +251,7 @@ class SyncHub:
             depth = int(params.get("depth", -1))
             fmt = str(params.get("format", "") or "")
             if fmt:
-                if fmt == "bin":
+                if fmt.lower() == "bin":
                     return {"code": -4, "message": "bin is not a text format"}
                 if not schema.has(fmt):
                     return {"code": -2, "message": f"unknown format: {fmt}"}
@@ -348,13 +358,13 @@ class SyncHub:
             target = root if not path else root.find(path)
             if target is None:
                 return {"code": -3, "message": f"not found: {path}"}
+            depth = int(params.get("depth", -1))
             session = self._peers[peer_id]
             target_path = target.path(root)
             prev_unsub = session.unsubs.pop(target_path, None)
             if prev_unsub is not None:
                 prev_unsub()
 
-            depth = int(params.get("depth", -1))
             once = bool(params.get("once", False))
 
             def _emit(ev: DataEvent) -> None:
@@ -385,10 +395,12 @@ class SyncHub:
             unsub = target.once(DATA_CHANGED, _emit) if once else target.on_changed(_emit)
             session.unsubs[target_path] = unsub
 
-            if bool(params.get("immediate", False)):
-                snap = target.get() if (depth == 0 or target.empty()) else target.to_native(depth, auto_ignore=True)
-                return {"code": 0, "data": snap}
-            return {"code": 0}
+            reply: Dict[str, Any] = {"code": 0}
+            if target_path != path:
+                reply["path"] = target_path
+            if params.get("immediate"):
+                reply["data"] = target.get() if (depth == 0 or target.empty()) else target.to_native(depth, auto_ignore=True)
+            return reply
 
         if op == "unsubscribe":
             if peer_id and peer_id in self._peers:

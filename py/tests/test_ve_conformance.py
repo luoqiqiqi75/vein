@@ -175,3 +175,210 @@ def test_conformance_case(case: dict) -> None:
             assert schema.to_data("json", d(step["to"]), raw) is True
         else:
             raise AssertionError(f"Unknown conformance op: {op}")
+
+def test_strict_copy_preserves_first_child_and_listener_when_multiplicity_changes():
+    target = ve.Data("")
+    first = target.append("a")
+    first.set(1)
+    changed = []
+    first.on_changed(lambda ev: changed.append(ev.value))
+    source = ve.Data("")
+    source.append("a").set(2)
+    source.append("a").set(3)
+    target.copy(source, COPY_STRICT)
+    assert target.find("a#0") is first and target.get("a#1") == 3
+    target.from_native({"a": 4}, COPY_STRICT)
+    assert target.find("a") is first and changed == [2, 4]
+
+
+def test_text_formats_omit_container_markers_and_preserve_scalars():
+    root = ve.Data("root").from_native({"parent": {"name": "item", "empty": {}, "rows": [], "zero": 0}})
+    for fmt in ("xml", "md"):
+        text = schema.from_data(fmt, root)
+        assert "item" in text and "0" in text
+        assert "{}" not in text and "[]" not in text
+
+def test_command_prefix_and_remote_lookup():
+    root = ve.Data()
+    registry = ve.CommandRegistry(lambda: root)
+    registry.reg("a", lambda: 0)
+    registry.reg("a.b", lambda: 1)
+    child = root.find("ve/factory/cmd/a/b")
+    assert child is not None
+    registry.unreg("a")
+    assert not registry.has("a")
+    assert root.find("ve/factory/cmd/a").get() is None
+    assert root.find("ve/factory/cmd/a/b") is child
+    assert root.find("ve/factory/cmd/a/instruction") is None
+    assert (asyncio.run(registry.run("a.b"))).data == 1
+    registry.unreg("a.b")
+    assert root.find("ve/factory/cmd/a") is None
+
+    calls = []
+
+    async def first(key, params):
+        calls.append("first")
+        return ve.Result.fail("remote", -2 if key == "invalid" else -3)
+
+    async def second(key, params):
+        calls.append("second")
+        return ve.Result.ok(12)
+
+    registry._reg_remote({"name": "moved"}, "first", first)
+    registry._set_remote_fallback("first", first)
+    registry._set_remote_fallback("second", second)
+    assert (asyncio.run(registry.run("search", pattern="a"))).code == 0
+    assert not calls
+    assert (asyncio.run(registry.run("moved"))).data == 12
+    assert (asyncio.run(registry.run("unknown"))).data == 12
+    assert (asyncio.run(registry.run("invalid"))).code == -2
+    assert calls == ["first", "second", "first", "second", "first"]
+
+
+def test_lazy_containers_direct_asset_ops_and_strict_keys():
+    from ve.data import parse_key
+
+    # 1. Lazy storage via reserve / capacity without value pollution
+    leaf = ve.Data("leaf")
+    assert leaf.get() is None and leaf.capacity() == (-1, -1)
+    assert leaf.to_native() is None
+
+    arr = ve.Data("arr").reserve(0)
+    assert arr.get() is None and arr.capacity() == (0, -1)
+    assert arr.to_native() == []
+
+    obj = ve.Data("obj").reserve(0, 0)
+    assert obj.get() is None and obj.capacity() == (0, 0)
+    assert obj.to_native() == {}
+
+    # Persistence across take() / clear()
+    arr.append("").set(10)
+    arr.clear()
+    assert arr.capacity() == (0, -1) and arr.to_native() == []
+
+    obj.append("k").set(1)
+    obj.take("k")
+    assert obj.capacity() == (0, 0) and obj.to_native() == {}
+
+    # Round-trip empty {} / [] / null across Data, Asset, JSON, and VEBN bin
+    sample = {"obj": {}, "arr": [], "nil": None, "nonempty": {"a": 1}, "nums": [1, 2]}
+    root = ve.Data("root").from_native(sample)
+    assert root.find("obj").get() is None and root.find("obj").capacity()[1] >= 0
+    assert root.find("arr").get() is None and root.find("arr").capacity() == (0, -1)
+    assert root.find("nil").get() is None and root.find("nil").capacity() == (-1, -1)
+    assert root.to_native() == sample
+
+    shard = Asset.from_native(sample, "root")
+    assert shard.find("obj").get() == {}
+    assert shard.find("arr").get() == []
+    assert shard.find("nil").get() is None
+    assert shard.find("nonempty").get() is None
+    assert shard.find("nums").get() is None
+    assert shard.to_native() == sample
+    assert Asset.from_asset(shard).to_native() == sample
+
+    for fmt in ("xml", "md"):
+        text = schema.from_asset(fmt, shard)
+        assert "{}" not in text and "[]" not in text
+
+    bin_bytes = schema.from_asset("bin", shard)
+    from_bin_asset = schema.to_asset("bin", bin_bytes)
+    assert from_bin_asset is not None and from_bin_asset.to_native() == sample
+
+    from_bin_data = ve.Data("root")
+    assert schema.to_data("bin", from_bin_data, bin_bytes) is True
+    assert from_bin_data.to_native() == sample
+
+    json_asset = schema.to_asset("json", schema.from_asset("json", shard))
+    assert json_asset is not None and json_asset.to_native() == sample
+
+    # COPY_INSERT fills null node values (including lazy empty containers) and preserves non-null scalars
+    merge_dst = ve.Data("dst").from_native({"nil": None, "str": "", "list": [], "dict": {}})
+    merge_dst.from_native({"nil": 1, "str": 2, "list": 3, "dict": 4, "added": 5}, COPY_INSERT)
+    assert merge_dst.to_native() == {"nil": 1, "str": "", "list": 3, "dict": 4, "added": 5}
+
+    # 2. Strict parse_key & child(name, -1) rejected on both Data and Asset
+    assert parse_key("item") == ("item", 0)
+    assert parse_key("item#2") == ("item", 2)
+    assert parse_key("#3") == ("", 3)
+    assert parse_key("item#") == ("item", 0)
+    assert parse_key("#") == ("", 0)
+    assert parse_key("") is None
+    assert parse_key("item#-1") is None
+    assert parse_key("#-1") is None
+    assert parse_key("item#abc") is None
+
+    dup = ve.Data("dup")
+    dup.append("tag").set("first")
+    dup.append("tag").set("second")
+    assert dup.child("tag", 0).get() == "first"
+    assert dup.child("tag", 1).get() == "second"
+    assert dup.child("tag", -1) is None
+    assert dup.find("tag#-1") is None
+    assert dup.child(-1).get() == "second"
+
+    dup_asset = Asset.from_data(dup)
+    assert dup_asset.child("tag", 0).get() == "first"
+    assert dup_asset.child("tag", 1).get() == "second"
+    assert dup_asset.child("tag", -1) is None
+    assert dup_asset.find("tag#-1") is None
+    assert dup_asset.child(-1).get() == "second"
+
+
+def test_command_asset_instruction_overlay_and_unreg_isolation():
+    root = ve.Data("")
+    assets = ve.AssetMountTable()
+    registry = ve.CommandRegistry(lambda: root, assets)
+
+    pack = Asset.from_native(
+        {
+            "definitions": {
+                "Pose": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number"},
+                        "unit": {"$ref": "#/definitions/Unit"},
+                    },
+                },
+                "Unit": {"type": "string", "enum": ["mm", "m"]},
+            },
+            "robot": {
+                "move": {
+                    "instruction": {
+                        "description": "Static Asset description",
+                        "usage": "robot.move <pose>",
+                        "input_schema": {"$ref": "#/definitions/Pose"},
+                    }
+                }
+            },
+        }
+    )
+    assert registry.mount(pack) is True
+
+    # Register handler with no ad-hoc metadata: Asset instruction supplies fields, Data stays clean
+    registry.reg("robot.move", lambda x=0: x)
+    assert root.find("ve/factory/cmd/robot/move/instruction") is None
+    meta1 = registry.describe("robot.move")
+    assert meta1["description"] == "Static Asset description"
+    assert meta1["usage"] == "robot.move <pose>"
+    assert meta1["input_schema"]["properties"]["x"] == {"type": "number"}
+    assert meta1["definitions"]["Unit"] == {"type": "string", "enum": ["mm", "m"]}
+
+    # Ad-hoc reg description lives on Data and overlays on top of Asset without mutating Asset
+    registry.reg("robot.move", lambda x=0: x, desc="Ad-hoc Data override")
+    assert root.find("ve/factory/cmd/robot/move/instruction/description").get() == "Ad-hoc Data override"
+    assert assets.find("ve/factory/cmd/robot/move/instruction/description").get() == "Static Asset description"
+    meta2 = registry.describe("robot.move")
+    assert meta2["description"] == "Ad-hoc Data override"
+    assert meta2["usage"] == "robot.move <pose>"
+    assert meta2["input_schema"]["properties"]["x"] == {"type": "number"}
+
+    # unreg cleans Data only and leaves Asset untouched
+    assert registry.unreg("robot.move") is True
+    assert root.find("ve/factory/cmd/robot") is None
+    assert assets.find("ve/factory/cmd/robot/move/instruction/description").get() == "Static Asset description"
+
+    # Re-registering without ad-hoc opts sees untouched Asset instruction again
+    registry.reg("robot.move", lambda x=0: x)
+    assert registry.describe("robot.move")["description"] == "Static Asset description"
+    assert registry.unmount() is True

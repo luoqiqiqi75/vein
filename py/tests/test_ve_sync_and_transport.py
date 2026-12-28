@@ -262,8 +262,9 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     assert d("_ve", False) is None
     assert d("ve/factory/cmd/demo/ping").get() == "local"
     assert d("ve/factory/cmd/demo/ping/instruction/description").get() == "Ping command"
+    assert d("ve/factory/cmd/demo/ping/instruction/input_schema", False) is None
     assert (
-        d("ve/factory/cmd/demo/ping/instruction/input_schema/properties/x/type").get()
+        cmd.describe("demo.ping")["input_schema"]["properties"]["x"]["type"]
         == "integer"
     )
 
@@ -323,7 +324,7 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     assert not hasattr(node, "at_path")
     assert not hasattr(node, "at_key")
     assert not hasattr(node, "find_key")
-    assert not hasattr(node, "reserve")
+    assert hasattr(node, "reserve")
     assert not hasattr(node, "to_wire_tree")
     assert not hasattr(Data, "from_wire_tree")
     assert not hasattr(node, "then")
@@ -413,11 +414,14 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     assert batch_res[1].data == {"matches": ["cfg/http_port", "cfg/ws_port"], "count": 2}
     cmd.unreg("math.inc")
 
-    # 4. Virtual mount directories & awaitable once()
+    # 4. Pure longest-prefix mount table (no virtual dirs) & awaitable once()
     asset.mount("knowledge/law", Asset.from_native({"宪法": "1982"}, "法律"))
     asset.mount("knowledge/taxonomy", Asset.from_native({"动物界": 1}, "分类"))
-    assert a().ls() == ["knowledge"]
-    assert a("knowledge").ls() == ["law", "taxonomy"]
+    assert asset.mounts() == ["knowledge/law", "knowledge/taxonomy"]
+    assert a() is None
+    assert a("knowledge") is None
+    assert a("knowledge/law/宪法").get() == "1982"
+    assert a("knowledge/taxonomy/动物界").get() == 1
     assert a("knoledge") is None
 
     async def _exercise_once() -> None:
@@ -579,6 +583,10 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         assert await client.set("robot/mode", "auto") is None
         assert await client.get("robot/mode") == "auto"
         assert await client.get("robot/missing", "fallback") == "fallback"
+        for read in (client.get, client.pull, client.children):
+            with pytest.raises(RuntimeError) as failure:
+                await read("robot/missing")
+            assert failure.value.code == -3
 
         meta = await client.meta("robot/items")
         assert meta == {"type": "Null", "count": 2}
@@ -730,24 +738,22 @@ def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> N
     import asyncio
     import threading
     from ve import CommandRegistry, Data, Result, batch
-    from ve.data import _current_batch_depth, _current_origin
+    from ve.data import _current_origin
     from ve.sync import SyncHub
 
     async def _run() -> None:
-        # 1. Concurrent tasks do not clobber each other's batch() ContextVar
+        # 1. Concurrent tasks do not clobber each other's batch() origin ContextVar
         seen = {}
 
         async def worker(tag: str) -> None:
             with batch(origin=tag):
-                assert _current_batch_depth() == 1
                 assert _current_origin() == tag
                 await asyncio.sleep(0.01)
-                seen[tag] = (_current_batch_depth(), _current_origin())
-            assert _current_batch_depth() == 0
+                seen[tag] = _current_origin()
             assert _current_origin() is None
 
         await asyncio.gather(worker("origin-A"), worker("origin-B"))
-        assert seen == {"origin-A": (1, "origin-A"), "origin-B": (1, "origin-B")}
+        assert seen == {"origin-A": "origin-A", "origin-B": "origin-B"}
 
         # 2. Cross-thread Data mutation pushes over SyncHub via call_soon_threadsafe
         root = Data("")
@@ -804,3 +810,182 @@ def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> N
         assert remote_calls == []
 
     asyncio.run(_run())
+
+def test_subscription_alias_and_restore(monkeypatch):
+    import asyncio
+    import json
+    from ve import CommandRegistry, NodeClient
+    from veservice import AsyncVeClient
+
+    async def run():
+        root = Data("")
+        local = Data("")
+        root.at("items/tag").set(1)
+        local.at("items/tag/nested").set("keep")
+        hub = SyncHub(root_getter=lambda: root, registry=CommandRegistry(lambda: root))
+
+        class Socket:
+            def __init__(self, peer_id):
+                self.peer_id = peer_id
+                self.queue = asyncio.Queue()
+
+            async def send_json(self, msg):
+                await self.queue.put(json.dumps(msg))
+
+            async def send(self, text):
+                await self.send_json(await hub.handle_message(self.peer_id, json.loads(text)))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                value = await self.queue.get()
+                if value is None:
+                    raise StopAsyncIteration
+                return value
+
+            async def close(self):
+                hub.on_disconnect(self.peer_id)
+                await self.queue.put(None)
+
+        sockets = []
+
+        async def connect(self, url):
+            ws = Socket(str(len(sockets)))
+            sockets.append(ws)
+            await hub.on_connect(ws)
+            return ws
+
+        monkeypatch.setattr(AsyncVeClient, "_open_socket", connect)
+        client = NodeClient("ws://example", root_getter=lambda: local, registry=CommandRegistry(lambda: local),
+                            reconnect_ms=10, max_reconnect_attempts=5)
+        await client.connect()
+        try:
+            assert await client.subscribe("items/#0", depth=0) == 1
+            assert local.get("items/tag") == 1
+            events = asyncio.Queue()
+            async with AsyncVeClient("ws://example") as other:
+                off = await other.subscribe("items/tag#0", lambda p, v: events.put_nowait((p, v)), depth=0)
+                root.at("items/tag").set(2)
+                assert await asyncio.wait_for(events.get(), 2) == ("items/tag", 2)
+                assert local.get("items/tag") == 2
+                assert local.get("items/tag/nested") == "keep"
+                await off()
+
+            root.erase("items")
+            await sockets[0].close()
+            for _ in range(500):
+                if client.data().get("runtime/reconnect_attempts", 0) >= 2:
+                    break
+                await asyncio.sleep(0.005)
+            assert len(sockets) >= 3
+            root.at("items/tag").set(3)
+            for _ in range(500):
+                if client.connected:
+                    break
+                await asyncio.sleep(0.005)
+            assert client.connected and local.get("items/tag") == 3
+            assert local.get("items/tag/nested") == "keep"
+            await client.unsubscribe("items/#0")
+            root.at("items/tag").set(4)
+            await client.get("items/tag")
+            assert local.get("items/tag") == 3
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+
+@pytest.mark.parametrize("attach", [False, True])
+def test_fastapi_shared_tree_fifo_origins_and_limits(attach):
+    import asyncio
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    from ve import AssetMountTable, CommandRegistry, attach_to
+
+    root = Data("")
+    registry = CommandRegistry(lambda: root)
+    assets = AssetMountTable()
+    assets.mount("catalog", Asset.from_native({"part": 17}))
+    root.at("mode").set("old")
+    root.at("ve/server/node/http/config/max_payload").set(256)
+    root.at("ve/server/node/ws/config/max_payload").set(160)
+
+    @registry.reg("set_mode")
+    async def set_mode(mode: str):
+        await asyncio.sleep(0.01)
+        root.at("mode").set(mode)
+        return mode
+
+    options = dict(root_getter=lambda: root, registry=registry, assets=assets)
+    app = attach_to(FastAPI(), **options) if attach else create_app(**options)
+    with TestClient(app, base_url="http://127.0.0.1:12345") as client:
+        origin = "http://127.0.0.1:12345"
+        assert client.get("/d/mode", headers={"origin": origin}).json() == "old"
+        assert client.get("/cmd/set_mode").json()["code"] == 0
+        assert client.post("/ve", json={"cmd": "set_mode", "params": {"mode": "new"}}).json()["code"] == 0
+        assert client.get("/d/mode").json() == "new"
+        assert client.post("/ve", content=b"x" * 257).status_code == 413
+        assert client.put("/data/mode", json="bad", headers={"origin": "https://other.invalid"}).status_code == 403
+        assert client.get("/d/mode").json() == "new"
+        for path in ("/a/catalog", "/asset/catalog"):
+            for fmt in ("xml", "md"):
+                reply = client.get(path, params={"format": fmt})
+                assert reply.headers["content-type"].startswith("text/plain")
+                assert reply.text == schema.from_asset(fmt, assets.find("catalog"))
+
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/ws", headers={"origin": "https://other.invalid"}):
+                pytest.fail("unexpected cross-origin connection")
+        with client.websocket_connect("/ws") as ws:
+            assert root.get("ve/server/node/ws/runtime/connections") == 1
+            ws.send_json({"cmd": "set_mode", "params": {"mode": "first"}, "id": 1})
+            ws.send_json({"op": "get", "params": {"path": "mode"}, "id": 2})
+            assert ws.receive_json()["id"] == 1
+            assert ws.receive_json() == {"id": 2, "code": 0, "data": {"value": "first"}}
+            ws.send_json({"id": 3, "async": True, "op": "children", "params": {"limit": []}})
+            assert ws.receive_json() == {"id": 3, "code": 0, "accepted": True}
+            failed = ws.receive_json()
+            assert failed["id"] == 3 and failed["code"] == -2
+            ws.send_json({"id": 4, "op": "pull", "params": {"format": "Bin"}})
+            assert ws.receive_json()["code"] == -4
+            ws.send_json({"batch": [{"cmd": "set_mode", "params": {"mode": "second"}}], "id": 5})
+            ws.send_json({"op": "get", "params": {"path": "mode"}, "id": 6})
+            assert ws.receive_json()["id"] == 5
+            assert ws.receive_json()["data"] == {"value": "second"}
+            ws.send_text("中" * 54)
+            with pytest.raises(WebSocketDisconnect) as exc:
+                ws.receive_json()
+            assert exc.value.code == 1009
+    assert root.get("ve/server/node/ws/runtime/connections") == 0
+    for name in ("ws", "http"):
+        assert root.get(f"ve/server/node/{name}/runtime/listening") is False
+
+
+def test_serve_binds_an_ephemeral_port_and_resets_runtime(monkeypatch):
+    import asyncio
+    import uvicorn
+    from ve import serve
+
+    root = data.reset()
+    bound = []
+
+    async def capture(self, sockets):
+        assert self.config.port == 0
+        port = sockets[0].getsockname()[1]
+        assert port > 0
+        for name in ("ws", "http"):
+            assert root.get(f"ve/server/node/{name}/runtime/port") == port
+        bound.append(port)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", capture)
+    asyncio.run(serve(host="127.0.0.1", port=0))
+    assert len(bound) == 1
+    for name in ("ws", "http"):
+        assert root.get(f"ve/server/node/{name}/runtime/listening") is False
+
+def test_gzip_asset_output_is_bounded():
+    compressed = Asset.from_native({"value": 1}).to_bytes(compress=True)
+    for n in (1, 256 * 1024 * 1024 + 1):
+        with pytest.raises(ValueError, match="GZIP"):
+            Asset.from_bytes(compressed[:-4] + n.to_bytes(4, "little"))

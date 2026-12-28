@@ -16,6 +16,7 @@ class TcpChannel:
         self.reader = reader
         self.writer = writer
         self.binary = binary
+        self._write_lock = asyncio.Lock()
 
     @classmethod
     async def open(cls, url: str):
@@ -33,8 +34,9 @@ class TcpChannel:
             frame = struct.pack("<BI", 0, len(payload)) + payload
         else:
             frame = (json.dumps(message, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-        self.writer.write(frame)
-        await self.writer.drain()
+        async with self._write_lock:
+            self.writer.write(frame)
+            await self.writer.drain()
         return len(frame)
 
     async def receive(self):

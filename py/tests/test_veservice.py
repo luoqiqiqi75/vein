@@ -255,3 +255,39 @@ def test_veservice_list_params_ve_error_accepted_timeout_and_http_keepalive():
     finally:
         srv.shutdown()
         srv.server_close()
+
+def test_msgpack_every_truncated_prefix_is_rejected():
+    value = {"data": [None, False, "abc", "长" * 20, b"abc", b"x" * 260, -4096, 2**40, 1.25]}
+    raw = bytearray()
+    mp_pack(value, raw)
+    buf = memoryview(raw)
+    for end in range(len(buf)):
+        with pytest.raises(ValueError):
+            mp_unpack(buf[:end], 0)
+    assert mp_unpack(buf, 0) == (value, len(buf))
+    for bad in (b"\xdd\xff\xff\xff\xff", b"\x91" * 150):
+        with pytest.raises(ValueError):
+            mp_unpack(memoryview(bad), 0)
+
+
+@pytest.mark.parametrize("binary", [False, True])
+def test_tcp_writes_are_serialized(binary):
+    from veservice.tcp import TcpChannel
+
+    class Writer:
+        pending = False
+
+        def write(self, frame):
+            assert not self.pending
+            self.pending = True
+
+        async def drain(self):
+            await asyncio.sleep(0)
+            self.pending = False
+
+    async def run():
+        channel = TcpChannel(None, Writer(), binary)
+        sizes = await asyncio.gather(*(channel.send_envelope({"id": i}) for i in range(16)))
+        assert all(n > 0 for n in sizes)
+
+    asyncio.run(run())

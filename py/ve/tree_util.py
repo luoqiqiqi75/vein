@@ -1,14 +1,136 @@
-"""Shared iterative DFS search & readable tree formatting helpers for Python VE Data and Asset.
+"""Shared read-only tree navigation, native projection, iterative DFS search,
+and readable tree formatting helpers for Python VE Data and Asset.
 
-Aligned with C++ ``cmd::search`` (``cpp/src/service/cmd_commands.cpp``).
+Aligned with C++ ``Node<DerivedT>`` and ``cmd::search``.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, List, Optional, Sequence, Tuple, TypeVar
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, TypeVar
 
 N = TypeVar("N")
+
+
+def node_root(node: Any) -> Any:
+    cur = node
+    while cur._parent is not None:
+        cur = cur._parent
+    return cur
+
+
+def node_parent(node: Any, level: int = 1) -> Optional[Any]:
+    if level < 0:
+        return None
+    cur: Optional[Any] = node
+    for _ in range(level):
+        if cur is None:
+            return None
+        cur = cur._parent
+    return cur
+
+
+def node_is_ancestor_of(ancestor: Any, other: Optional[Any]) -> bool:
+    cur = other._parent if other is not None else None
+    while cur is not None:
+        if cur is ancestor:
+            return True
+        cur = cur._parent
+    return False
+
+
+def node_path(node: Any, ancestor: Optional[Any] = None, path_sep: str = "/") -> str:
+    parts: List[str] = []
+    cur: Optional[Any] = node
+    while cur is not None and cur is not ancestor and cur._parent is not None:
+        parts.append(cur._parent.key_of(cur))
+        cur = cur._parent
+    parts.reverse()
+    return path_sep.join(parts)
+
+
+def node_cd(node: Any, path: str, path_sep: str = "/", key_sep: str = "#") -> Optional[Any]:
+    if not path or path == ".":
+        return node
+    cur: Optional[Any] = node_root(node) if path.startswith(path_sep) else node
+    rel = path[len(path_sep) :] if path.startswith(path_sep) else path
+    for seg in rel.split(path_sep):
+        if not seg or seg == ".":
+            continue
+        if cur is None:
+            return None
+        if seg == "..":
+            cur = cur._parent if cur._parent is not None else cur
+        else:
+            cur = cur._find_key(seg, key_sep)
+    return cur
+
+
+def node_repr(kind: str, node: Any) -> str:
+    p = node.path()
+    label = f"/{p}" if p else (node.name() or "/")
+    val = format_value_preview(node.get())
+    cnt = node.count()
+    if cnt == 0:
+        return f"{kind}({label}{f' = {val}' if val else ''})"
+    preview = ", ".join(node.ls(0, 5))
+    more = f", +{cnt - 5} more" if cnt > 5 else ""
+    return f"{kind}({label}{f' = {val}' if val else ''}) [{cnt}: {preview}{more}]"
+
+
+def node_to_native(node: Any, depth: int = -1, auto_ignore: bool = True) -> Any:
+    """Direct native projection for both Data and Asset (zero temporary Data allocation)."""
+    def _leaf_value(truncated: bool) -> Any:
+        val = node.get()
+        if val is not None:
+            if isinstance(val, dict) and not val:
+                return {}
+            if isinstance(val, list) and not val:
+                return []
+            return val
+        if truncated and node.count() > 0:
+            for c in node:
+                nm = c.name()
+                if auto_ignore and nm.startswith("_"):
+                    continue
+                return [] if nm == "" else {}
+        cap_fn = getattr(node, "capacity", None)
+        if cap_fn is not None:
+            cc, nc = cap_fn()
+            if nc >= 0:
+                return {}
+            if cc >= 0:
+                return []
+        return None
+
+    if depth == 0 or node.count() == 0:
+        return _leaf_value(depth == 0)
+
+    visible = [c for c in node if not (auto_ignore and c.name().startswith("_"))]
+    if not visible:
+        return _leaf_value(False)
+
+    next_depth = -1 if depth < 0 else depth - 1
+    # First visible child anonymous => pure list (matches C++ JsonS / VarS)
+    if visible[0].name() == "":
+        return [node_to_native(c, next_depth, auto_ignore) for c in visible]
+
+    out: Dict[str, Any] = {}
+    self_val = node.get()
+    if self_val is not None:
+        out["_value"] = self_val
+    seen: Set[str] = set()
+    anon_tail: List[Any] = []
+    for c in visible:
+        nm = c.name()
+        if not nm:
+            anon_tail.append(node_to_native(c, next_depth, auto_ignore))
+        elif nm not in seen:
+            seen.add(nm)
+            out[nm] = node_to_native(c, next_depth, auto_ignore)
+    if anon_tail:
+        out[""] = anon_tail
+    return out
 
 
 def _glob_match(pat: str, text: str) -> bool:

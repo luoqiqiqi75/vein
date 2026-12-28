@@ -70,6 +70,7 @@ class AsyncVeClient:
         self._next_id = 1
         self._pending = {}
         self._callbacks = {}
+        self._aliases = {}
 
     async def _open_socket(self, url):
         if urlsplit(url).scheme in ("tcp", "msgpack"):
@@ -105,8 +106,9 @@ class AsyncVeClient:
         self.connected = False
         self._closed = True
         self._callbacks.clear()
+        self._aliases.clear()
         self._close_http_pool()
-        for future, _, _ in self._pending.values():
+        for future, *_ in self._pending.values():
             if not future.done():
                 future.set_exception(error)
         self._pending.clear()
@@ -123,6 +125,10 @@ class AsyncVeClient:
         if self._stream is not None:
             await self._stream.close()
             self._stream = None
+
+    def subscription_key(self, path):
+        """Resolve a canonical event path to the key supplied by the subscriber."""
+        return self._aliases.get(path, path)
 
     async def _receive(self, stream):
         error = ConnectionError("Disconnected")
@@ -141,17 +147,19 @@ class AsyncVeClient:
                     path = _path(msg.get("path") or "")
                     if self.on_event:
                         self.on_event(path, msg.get("data"))
-                    item = self._callbacks.get(path)
+                    key = self.subscription_key(path)
+                    item = self._callbacks.get(key)
                     if item:
                         if item[1]:
-                            self._callbacks.pop(path, None)
+                            self._callbacks.pop(key, None)
+                            self._aliases.pop(path, None)
                         for cb in tuple(item[2]):
                             asyncio.get_running_loop().call_soon(cb, path, msg.get("data"))
                     continue
                 request = self._pending.get(msg.get("id"))
                 if not request or "code" not in msg:
                     continue
-                future, wait, accepted = request
+                future, wait, accepted, subscription = request
                 if future.done():
                     continue
                 if msg.get("accepted"):
@@ -159,6 +167,9 @@ class AsyncVeClient:
                         accepted()
                     if wait:
                         continue
+                # The next event may be buffered and ready before send() resumes.
+                if subscription is not None and msg["code"] == 0 and isinstance(msg.get("path"), str):
+                    self._aliases[msg["path"]] = subscription
                 future.set_result(msg)
         except (EOFError, StopAsyncIteration):
             pass
@@ -228,7 +239,10 @@ class AsyncVeClient:
             return reply
 
         future = asyncio.get_running_loop().create_future()
-        self._pending[request_id] = (future, wait_async_result, on_accepted)
+        subscription = None
+        if message.get("op") == "subscribe" and isinstance(message.get("params"), dict):
+            subscription = _path(message["params"].get("path", ""))
+        self._pending[request_id] = (future, wait_async_result, on_accepted, subscription)
         try:
             if isinstance(self._stream, TcpChannel):
                 size = await self._stream.send_envelope(payload)
@@ -331,11 +345,13 @@ class AsyncVeClient:
         self._callbacks[key] = (depth, once, callbacks)
         try:
             if not current:
-                initial = await self.op("subscribe", path=key, depth=depth, once=once, immediate=immediate)
+                params = {"path": key, "depth": depth, "once": once, "immediate": immediate}
+                reply = await self.send({"op": "subscribe", "params": params})
+                initial = _data(reply)
+                if immediate:
+                    callback(reply.get("path", key), initial)
             elif immediate:
-                initial = await self.pull(key, depth)
-            if immediate:
-                callback(key, initial)
+                callback(key, await self.pull(key, depth))
         except BaseException:
             callbacks.discard(callback)
             if not callbacks:
@@ -351,8 +367,9 @@ class AsyncVeClient:
         return unsubscribe
 
     async def unsubscribe(self, path):
-        key = _path(path)
+        key = self.subscription_key(_path(path))
         self._callbacks.pop(key, None)
+        self._aliases = {p: k for p, k in self._aliases.items() if k != key}
         if self.connected:
             await self.op("unsubscribe", path=key)
 

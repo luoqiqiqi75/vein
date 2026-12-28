@@ -28,8 +28,12 @@ from .data import (
     Data,
     batch,
     data as global_data,
+    _pair_children,
     split_path,
 )
+
+
+_UNSET = object()
 
 
 def _derive_http_url(ws_url: str) -> str:
@@ -46,15 +50,13 @@ def _derive_http_url(ws_url: str) -> str:
 
 def _sync_global_root(target: Data, incoming: Data, flags: int) -> None:
     """Mirror remote children while preserving the local ve/ subtree."""
-    inc_entries = [(k, ch) for k, ch in incoming.child_entries() if k != "ve"]
-    inc_keys = {k for k, _ in inc_entries}
-    for k, cur_ch in list(target.child_entries()):
-        if k == "ve":
+    if flags & COPY_REMOVE:
+        for child, match in _pair_children(target, incoming):
+            if child.name() != "ve" and (match is None or child.name() != match.name()):
+                target.take(child)
+    for src_ch, dst in _pair_children(incoming, target):
+        if src_ch.name() == "ve" or (dst is not None and dst.name() == "ve"):
             continue
-        if flags & COPY_REMOVE and k not in inc_keys:
-            target.take(cur_ch)
-    for k, src_ch in inc_entries:
-        dst = target.find(k)
         if dst is None:
             if not flags & COPY_INSERT:
                 continue
@@ -92,7 +94,11 @@ class NodeClient:
         self._cmd = (
             registry
             if registry is not None
-            else (CommandRegistry(root_getter=self._mount_node) if self._mount_path else global_command)
+            else (
+                CommandRegistry(root_getter=self._mount_node, assets=self._assets)
+                if self._mount_path
+                else global_command
+            )
         )
         self.registry = self._cmd
         self._http_transport = http_transport
@@ -345,9 +351,10 @@ class NodeClient:
                     return
                 rt = self._runtime_node()
                 rt.set("events_received", int(rt.get("events_received", 0) or 0) + 1)
-                depth, once = self._subscriptions.get(path, (-1, False))
+                key = service.subscription_key(path)
+                depth, once = self._subscriptions.get(key, (-1, False))
                 if once:
-                    self._subscriptions.pop(path, None)
+                    self._subscriptions.pop(key, None)
                 self._apply_incoming_data(path, payload, depth)
 
             def _on_disconnect(error: Exception) -> None:
@@ -511,16 +518,18 @@ class NodeClient:
 
     # --- Data & Command operations over Envelope v2.2 ---
 
-    async def get(self, remote_path: str = "", default: Any = None, *, timeout: Optional[float] = None) -> Any:
+    async def get(self, remote_path: str = "", default: Any = _UNSET, *, timeout: Optional[float] = None) -> Any:
         norm = "/".join(split_path(remote_path))
         resp = await self._request({"op": "get", "params": {"path": norm}}, timeout=timeout)
-        val = (resp.get("data") or {}).get("value")
-        return default if val is None else val
+        if resp.get("code") == -3 and default is not _UNSET:
+            return default
+        val = (unwrap_reply(resp) or {}).get("value")
+        return default if val is None and default is not _UNSET else val
 
     async def set(self, remote_path: str, value: Any, *, timeout: Optional[float] = None) -> None:
         norm = "/".join(split_path(remote_path))
         reply = await self._request({"op": "set", "params": {"path": norm, "value": value}}, timeout=timeout)
-        self._check_write(reply)
+        unwrap_reply(reply)
         self._apply_incoming_data(norm, value, depth=-1 if isinstance(value, dict) else 0, flags=COPY_DEFAULT)
 
     async def pull(
@@ -536,7 +545,7 @@ class NodeClient:
         if format:
             params["format"] = format
         resp = await self._request({"op": "pull", "params": params}, timeout=timeout)
-        data = resp.get("data") or {}
+        data = unwrap_reply(resp) or {}
         if format:
             return data
         if "tree" in data:
@@ -567,7 +576,7 @@ class NodeClient:
         if flags is not None:
             params["flags"] = flags
         reply = await self._request({"op": "push", "params": params}, timeout=timeout)
-        self._check_write(reply)
+        unwrap_reply(reply)
         # Match the server's merge policy without replaying identical events.
         mask = flags if flags is not None else (
             (COPY_INSERT if insert else 0) | (COPY_REPLACE if replace else 0)
@@ -575,21 +584,12 @@ class NodeClient:
         )
         self._apply_incoming_data(norm, params["tree"], flags=mask)
 
-    @staticmethod
-    def _check_write(reply: Dict[str, Any]) -> None:
-        code = reply.get("code")
-        if not isinstance(code, int) or isinstance(code, bool) or code < 0:
-            err = RuntimeError(reply.get("message") or "Remote write failed")
-            err.code = code if isinstance(code, int) and not isinstance(code, bool) else -1  # type: ignore[attr-defined]
-            err.data = reply.get("data")  # type: ignore[attr-defined]
-            raise err
-
     async def meta(self, remote_path: str = "") -> Optional[Dict[str, Any]]:
         norm = "/".join(split_path(remote_path))
         resp = await self._request({"op": "meta", "params": {"path": norm}})
-        if resp.get("code", -1) != 0:
+        if resp.get("code") == -3:
             return None
-        data = resp.get("data")
+        data = unwrap_reply(resp)
         return data if isinstance(data, dict) else None
 
     async def children(
@@ -614,7 +614,7 @@ class NodeClient:
                 },
             }
         )
-        items = (resp.get("data") or {}).get("children")
+        items = (unwrap_reply(resp) or {}).get("children")
         return items if isinstance(items, list) else []
 
     async def erase(self, remote_path: str) -> bool:
@@ -669,28 +669,28 @@ class NodeClient:
         norm = "/".join(split_path(remote_path))
         if self.service and self.service.http_only:
             raise ValueError("Subscriptions require a streaming transport")
-        self._subscriptions[norm] = (depth, once)
-        resp = await self._request(
-            {
-                "op": "subscribe",
-                "params": {
-                    "path": norm,
-                    "depth": depth,
-                    "immediate": immediate,
-                    "once": once,
-                },
-            }
-        )
-        if resp.get("code", 0) != 0:
-            self._subscriptions.pop(norm, None)
-            raise RuntimeError(resp.get("message") or "Subscription failed")
-        if immediate and "data" in resp:
-            self._apply_incoming_data(norm, resp["data"], depth=depth)
-        return resp.get("data")
+        previous = self._subscriptions.get(norm)
+        current = (depth, once)
+        self._subscriptions[norm] = current
+        try:
+            params = {"path": norm, "depth": depth, "immediate": immediate, "once": once}
+            resp = await self._request({"op": "subscribe", "params": params})
+            snapshot = unwrap_reply(resp)
+            if immediate and "data" in resp:
+                self._apply_incoming_data(resp.get("path", norm), snapshot, depth=depth)
+            return snapshot
+        except BaseException:
+            if self._subscriptions.get(norm) is current:
+                if previous is None:
+                    self._subscriptions.pop(norm, None)
+                else:
+                    self._subscriptions[norm] = previous
+            raise
 
     async def unsubscribe(self, remote_path: str = "") -> None:
         norm = "/".join(split_path(remote_path))
-        self._subscriptions.pop(norm, None)
+        key = self.service.subscription_key(norm) if self.service else norm
+        self._subscriptions.pop(key, None)
         if self.connected:
             await self._request({"op": "unsubscribe", "params": {"path": norm}})
 

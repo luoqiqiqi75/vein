@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import deque
 import gzip
+import zlib
 import struct
 from typing import Any, Callable, Dict, List, Sequence, Tuple, Union
 
@@ -294,10 +295,16 @@ def decode_bin_records(
     if len(raw) == 0:
         raise ValueError("Empty VE bin buffer")
     if is_gzip(raw):
+        expected = int.from_bytes(raw[-4:], "little")
+        if expected > 256 * 1024 * 1024:
+            raise ValueError("GZIP output exceeds limit")
+        inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
         try:
-            raw = gzip.decompress(bytes(raw))
-        except Exception as exc:
+            raw = inflater.decompress(raw, expected + 1)
+        except zlib.error as exc:
             raise ValueError(f"Invalid GZIP VE bin stream: {exc}") from exc
+        if not inflater.eof or inflater.unused_data or len(raw) != expected:
+            raise ValueError("Invalid GZIP length or trailing bytes")
 
     mv = memoryview(raw)
     size = len(mv)
@@ -417,13 +424,18 @@ def decode_bin_records(
                 raise ValueError("Truncated VEBN bytes payload")
             val = bytes(pay_pool[b_start : b_start + blen])
         elif val_type in (BIN_LIST, BIN_DICT):
-            if val_payload + 4 > pay_size:
-                raise ValueError("Corrupt VEBN container payload")
-            (mlen,) = _U32_STRUCT.unpack_from(pay_pool, val_payload)
-            m_start = val_payload + 4
-            if m_start + mlen > pay_size:
-                raise ValueError("Truncated VEBN container payload")
-            val, _ = mp_unpack(pay_pool[m_start : m_start + mlen], 0)
+            if val_payload == BIN_INVALID_IDX:
+                val = {} if val_type == BIN_DICT else []
+            else:
+                if val_payload + 4 > pay_size:
+                    raise ValueError("Corrupt VEBN container payload")
+                (mlen,) = _U32_STRUCT.unpack_from(pay_pool, val_payload)
+                m_start = val_payload + 4
+                if m_start + mlen > pay_size:
+                    raise ValueError("Truncated VEBN container payload")
+                val, end = mp_unpack(pay_pool[m_start : m_start + mlen], 0)
+                if end != mlen:
+                    raise ValueError("Trailing VEBN container bytes")
         else:
             raise ValueError(f"Unknown VEBN value type: {val_type}")
 

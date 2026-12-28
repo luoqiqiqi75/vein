@@ -15,7 +15,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntFlag
-import threading
 from typing import (
     Any,
     Callable,
@@ -24,14 +23,23 @@ from typing import (
     List,
     Optional,
     Sequence,
-    Set,
     Tuple,
     TYPE_CHECKING,
     Union,
     overload,
 )
 
-from .tree_util import format_tree_dump, format_value_preview, search_node_tree
+from .tree_util import (
+    format_tree_dump,
+    node_cd,
+    node_is_ancestor_of,
+    node_parent,
+    node_path,
+    node_repr,
+    node_root,
+    node_to_native,
+    search_node_tree,
+)
 
 if TYPE_CHECKING:
     from .asset import Asset
@@ -80,17 +88,22 @@ class DataEvent:
     origin: Optional[str] = None
 
 
-def parse_key(key: str, key_sep: str = KEY_SEP) -> Tuple[str, int]:
-    """Parse 'name', 'name#N', or '#N' into (name, index)."""
+def parse_key(key: str, key_sep: str = KEY_SEP) -> Optional[Tuple[str, int]]:
+    """Parse 'name', 'name#N', '#N', 'name#', or '#' into (name, index); invalid -> None.
+
+    Aligned with C++ ``node::parseKey`` (non-negative indices only).
+    """
     if not key:
-        return ("", 0)
+        return None
     pos = key.rfind(key_sep)
     if pos == -1:
         return (key, 0)
     suffix = key[pos + 1 :]
-    if suffix and (suffix.isdigit() or (suffix.startswith("-") and suffix[1:].isdigit())):
-        return (key[:pos], int(suffix))
-    return (key, 0)
+    if not suffix:
+        return (key[:pos], 0)
+    if not (suffix.isascii() and suffix.isdigit()):
+        return None
+    return (key[:pos], int(suffix))
 
 
 def to_key(name: str, index: int = -1, key_sep: str = KEY_SEP) -> str:
@@ -113,48 +126,22 @@ def _values_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
-_batch_depth: ContextVar[int] = ContextVar("ve_batch_depth", default=0)
 _batch_origin: ContextVar[Optional[str]] = ContextVar("ve_batch_origin", default=None)
-_batch_flush_lock = threading.Lock()
-_batch_flush_hooks: List[Callable[[], None]] = []
 
 
 @contextmanager
 def batch(origin: Optional[str] = None) -> Iterator[None]:
-    """Coalesce remote sync frames while mutating many Data nodes."""
-    depth_tok = _batch_depth.set(_batch_depth.get() + 1)
+    """Scope a DataEvent origin tag across a block of Data mutations."""
     origin_tok = _batch_origin.set(origin) if origin is not None else None
     try:
         yield
     finally:
         if origin_tok is not None:
             _batch_origin.reset(origin_tok)
-        _batch_depth.reset(depth_tok)
-        if _batch_depth.get() == 0:
-            with _batch_flush_lock:
-                hooks = list(_batch_flush_hooks)
-            for fn in hooks:
-                fn()
-
-
-def _current_batch_depth() -> int:
-    return _batch_depth.get()
 
 
 def _current_origin() -> Optional[str]:
     return _batch_origin.get()
-
-
-def _add_batch_flush_hook(fn: Callable[[], None]) -> Callable[[], None]:
-    with _batch_flush_lock:
-        _batch_flush_hooks.append(fn)
-
-    def remove() -> None:
-        with _batch_flush_lock:
-            if fn in _batch_flush_hooks:
-                _batch_flush_hooks.remove(fn)
-
-    return remove
 
 
 NameSlot = Union[int, List[int]]
@@ -194,48 +181,52 @@ class Data:
         return self._name
 
     def root(self) -> "Data":
-        cur: Data = self
-        while cur._parent is not None:
-            cur = cur._parent
-        return cur
+        return node_root(self)
 
     def parent(self, level: int = 1) -> Optional["Data"]:
-        if level < 0:
-            return None
-        cur: Optional[Data] = self
-        for _ in range(level):
-            if cur is None:
-                return None
-            cur = cur._parent
-        return cur
+        return node_parent(self, level)
 
     def is_ancestor_of(self, other: Optional["Data"]) -> bool:
-        cur = other._parent if other is not None else None
-        while cur is not None:
-            if cur is self:
-                return True
-            cur = cur._parent
-        return False
+        return node_is_ancestor_of(self, other)
 
     def path(self, ancestor: Optional["Data"] = None, path_sep: str = PATH_SEP) -> str:
-        parts: List[str] = []
-        cur: Optional[Data] = self
-        while cur is not None and cur is not ancestor and cur._parent is not None:
-            parts.append(cur._parent.key_of(cur))
-            cur = cur._parent
-        parts.reverse()
-        return path_sep.join(parts)
+        return node_path(self, ancestor, path_sep)
+
+    def reserve(self, child_count: int = 0, unique_name_count: int = -1) -> "Data":
+        """Lazily allocate child storage and optionally name-index storage (aligned with C++ Data::reserve)."""
+        if child_count < 0 and unique_name_count < 0:
+            return self
+        if self._children is None:
+            self._children = []
+        if unique_name_count >= 0 and self._name_index is None:
+            self._name_index = {}
+        return self
+
+    def capacity(self) -> Tuple[int, int]:
+        """Return ``(child_cap, name_cap)`` paired with ``reserve(child_count, unique_name_count)``.
+        ``-1`` means the corresponding storage has not been lazily allocated yet.
+        """
+        return (
+            len(self._children) if self._children is not None else -1,
+            len(self._name_index) if self._name_index is not None else -1,
+        )
 
     def _ensure_index(self) -> Optional[Dict[str, NameSlot]]:
         children = self._children
         if not children:
-            self._name_index = None
+            if self._name_index is not None:
+                self._name_index.clear()
+            self._index_dirty = False
+            self._has_overlap = False
+            return self._name_index
+        if not self._index_dirty:
+            return self._name_index
+        if self._name_index is None:
             self._index_dirty = False
             self._has_overlap = False
             return None
-        if not self._index_dirty and self._name_index is not None:
-            return self._name_index
-        idx: Dict[str, NameSlot] = {}
+        idx = self._name_index
+        idx.clear()
         has_overlap = False
         for i, ch in enumerate(children):
             nm = ch._name
@@ -249,7 +240,6 @@ class Data:
                         idx[nm] = [existing, i]
                     else:
                         existing.append(i)
-        self._name_index = idx
         self._index_dirty = False
         self._has_overlap = has_overlap
         return idx
@@ -332,6 +322,8 @@ class Data:
             return None
         if key == "":
             return self.child(overlap)
+        if overlap < 0:
+            return None
         nidx = self._ensure_index()
         if nidx is None:
             return None
@@ -339,10 +331,8 @@ class Data:
         if slot is None:
             return None
         if type(slot) is int:
-            return children[slot] if overlap == 0 or overlap == -1 else None
-        if overlap < 0:
-            overlap += len(slot)
-        if 0 <= overlap < len(slot):
+            return children[slot] if overlap == 0 else None
+        if overlap < len(slot):
             return children[slot[overlap]]
         return None
 
@@ -497,7 +487,10 @@ class Data:
             if slot is None:
                 return None
             return children[slot] if type(slot) is int else children[slot[0]]
-        name, idx = parse_key(key, key_sep)
+        parsed = parse_key(key, key_sep)
+        if parsed is None:
+            return None
+        name, idx = parsed
         return self.child(idx) if not name else self.child(name, idx)
 
     def _at_key(self, key: Union[int, str], overlap: int = 0, key_sep: str = KEY_SEP) -> "Data":
@@ -523,9 +516,14 @@ class Data:
             assert created is not None
             return created
         if overlap != 0:
+            if overlap < 0:
+                raise IndexError(f"negative overlap out of range: {overlap}")
             name, idx = key, overlap
         else:
-            name, idx = parse_key(key, key_sep)
+            parsed = parse_key(key, key_sep)
+            if parsed is None:
+                raise ValueError(f"invalid key: {key!r}")
+            name, idx = parsed
         if not name:
             return self._at_key(idx, 0, key_sep)
         existing = self.child(name, idx)
@@ -678,11 +676,10 @@ class Data:
         if pos == n:
             children.append(child)
             if nm:
+                if self._name_index is None:
+                    self._name_index = {}
                 if not self._index_dirty:
                     nidx = self._name_index
-                    if nidx is None:
-                        nidx = {}
-                        self._name_index = nidx
                     slot = nidx.get(nm)
                     if slot is None:
                         nidx[nm] = pos
@@ -698,6 +695,8 @@ class Data:
             children.insert(pos, child)
             self._index_dirty = True
             if nm:
+                if self._name_index is None:
+                    self._name_index = {}
                 self._has_overlap = True
 
         if self._should_emit(DATA_ADDED):
@@ -741,11 +740,10 @@ class Data:
                 children.append(c)
                 nm = c._name
                 if nm:
+                    if self._name_index is None:
+                        self._name_index = {}
                     if not self._index_dirty:
                         nidx = self._name_index
-                        if nidx is None:
-                            nidx = {}
-                            self._name_index = nidx
                         slot = nidx.get(nm)
                         if slot is None:
                             nidx[nm] = gi
@@ -761,6 +759,8 @@ class Data:
             for c in batch_list:
                 c._parent = self
                 if c._name:
+                    if self._name_index is None:
+                        self._name_index = {}
                     self._has_overlap = True
             children[pos:pos] = batch_list
             self._index_dirty = True
@@ -862,8 +862,8 @@ class Data:
             self._index_dirty = True
         node._parent = None
         if not children:
-            self._children = None
-            self._name_index = None
+            if self._name_index is not None:
+                self._name_index.clear()
             self._index_dirty = False
             self._has_overlap = False
         if need:
@@ -994,8 +994,9 @@ class Data:
         cnt = len(self._children)
         for ch in self._children:
             ch._parent = None
-        self._children = None
-        self._name_index = None
+        self._children.clear()
+        if self._name_index is not None:
+            self._name_index.clear()
         self._index_dirty = False
         self._has_overlap = False
         if self._should_emit(DATA_REMOVED):
@@ -1003,7 +1004,7 @@ class Data:
 
     # --- copy / native conversion / asset import ---
 
-    def copy(self, other: "Data", copy_flags: int = COPY_DEFAULT, depth: int = -1) -> "Data":
+    def _sync_from(self, other: Union["Data", "Asset"], copy_flags: int, depth: int) -> "Data":
         if other is None or other is self:
             return self
         do_insert = bool(copy_flags & COPY_INSERT)
@@ -1011,63 +1012,64 @@ class Data:
         do_update = bool(copy_flags & COPY_UPDATE)
         do_replace = bool(copy_flags & COPY_REPLACE)
 
+        other_val = other.get()
+        asset_empty: Optional[str] = None
+        if not isinstance(other, Data) and other.empty():
+            if isinstance(other_val, dict) and not other_val:
+                asset_empty = "dict"
+                other_val = None
+            elif isinstance(other_val, list) and not other_val:
+                asset_empty = "list"
+                other_val = None
+
         if depth != 0:
-            other_entries = other.child_entries()
             if do_remove and self._children:
-                other_keys = {k for k, _ in other_entries}
-                to_remove = [ch for k, ch in self.child_entries() if k not in other_keys]
+                to_remove = [
+                    child
+                    for child, match in _pair_children(self, other)
+                    if match is None or child.name() != match.name()
+                ]
                 if len(to_remove) == len(self._children):
                     self.clear()
                 else:
                     for ch in reversed(to_remove):
                         self.take(ch)
 
+            if do_insert:
+                if isinstance(other, Data):
+                    cc, nc = other.capacity()
+                    self.reserve(cc, nc)
+                elif other.count() > 0:
+                    self.reserve(other.count())
+                elif asset_empty == "dict":
+                    self.reserve(0, 0)
+                elif asset_empty == "list":
+                    self.reserve(0)
+
             next_depth = -1 if depth < 0 else depth - 1
-            for k, src_child in other_entries:
-                dst_child = self._find_key(k)
+            for src_child, dst_child in _pair_children(other, self):
                 if dst_child is None:
                     if not do_insert:
                         continue
-                    dst_child = self.append(src_child._name)
+                    dst_child = self.append(src_child.name())
                     assert dst_child is not None
-                dst_child.copy(src_child, copy_flags, next_depth)
+                dst_child._sync_from(src_child, copy_flags, next_depth)
 
         if do_replace or self._value is None:
             if do_update:
-                self.update(other._value)
+                self.update(other_val)
             else:
-                self.set(other._value)
+                self.set(other_val)
         return self
 
+    def copy(self, other: "Data", copy_flags: int = COPY_DEFAULT, depth: int = -1) -> "Data":
+        return self._sync_from(other, copy_flags, depth)
+
     def from_asset(self, src: "Asset", copy_flags: int = COPY_DEFAULT, depth: int = -1) -> "Data":
-        return self.copy(src.to_data(depth), copy_flags, depth)
+        return self._sync_from(src, copy_flags, depth)
 
     def to_native(self, depth: int = -1, auto_ignore: bool = True) -> Any:
-        children = self._children
-        if depth == 0 or not children:
-            return self._value
-        visible = [c for c in children if not (auto_ignore and c._name.startswith("_"))]
-        if not visible:
-            return self._value
-        next_depth = -1 if depth < 0 else depth - 1
-        # First child anonymous => pure list (matches C++ JsonS / VarS)
-        if visible[0]._name == "":
-            return [c.to_native(next_depth, auto_ignore) for c in visible]
-        out: Dict[str, Any] = {}
-        if self._value is not None and not (isinstance(self._value, (dict, list)) and not self._value):
-            out["_value"] = self._value
-        seen: Set[str] = set()
-        anon_tail: List[Any] = []
-        for c in visible:
-            nm = c._name
-            if not nm:
-                anon_tail.append(c.to_native(next_depth, auto_ignore))
-            elif nm not in seen:
-                seen.add(nm)
-                out[nm] = c.to_native(next_depth, auto_ignore)
-        if anon_tail:
-            out[""] = anon_tail
-        return out
+        return node_to_native(self, depth, auto_ignore)
 
     def from_native(self, val: Any, copy_flags: int = COPY_DEFAULT) -> "Data":
         return self.copy(_native_to_data(self._name, val), copy_flags)
@@ -1117,20 +1119,7 @@ class Data:
         """Filesystem-style navigation (unlike ``find``/``at`` which are pure subpath lookups):
         leading ``/`` starts at ``self.root()``, ``.`` stays, ``..`` moves to ``parent()``.
         """
-        if not path or path == ".":
-            return self
-        cur: Optional[Data] = self.root() if path.startswith(path_sep) else self
-        rel = path[len(path_sep) :] if path.startswith(path_sep) else path
-        for seg in rel.split(path_sep):
-            if not seg or seg == ".":
-                continue
-            if cur is None:
-                return None
-            if seg == "..":
-                cur = cur._parent if cur._parent is not None else cur
-            else:
-                cur = cur._find_key(seg, key_sep)
-        return cur
+        return node_cd(self, path, path_sep, key_sep)
 
     def up(self, levels: int = 1) -> Optional["Data"]:
         return self if levels <= 0 else self.parent(levels)
@@ -1363,24 +1352,29 @@ class Data:
             self.activate(signal, self, ev)
 
     def __repr__(self) -> str:
-        p = self.path()
-        label = f"/{p}" if p else (self._name or "/")
-        val = format_value_preview(self._value)
-        cnt = self.size()
-        if cnt == 0:
-            return f"Data({label}{f' = {val}' if val else ''})"
-        preview = ", ".join(self.ls(0, 5))
-        more = f", +{cnt - 5} more" if cnt > 5 else ""
-        return f"Data({label}{f' = {val}' if val else ''}) [{cnt}: {preview}{more}]"
+        return node_repr("Data", self)
 
     def __str__(self) -> str:
         return self.dump(depth=2)
 
 
+def _pair_children(source: Any, target: Any):
+    """Match by name and occurrence even when the displayed key gains or loses #0."""
+    seen: Dict[str, int] = {}
+    for index, child in enumerate(source):
+        name = child.name()
+        if not name:
+            yield child, target.child(index)
+            continue
+        overlap = seen.get(name, 0)
+        seen[name] = overlap + 1
+        yield child, target.child(name, overlap)
+
+
 def _native_to_data(name: str, obj: Any) -> Data:
     node = Data(name)
     if isinstance(obj, dict):
-        node._value = {}
+        node.reserve(len(obj), len(obj))
         ch_list: List[Data] = []
         for k, v in obj.items():
             ks = str(k)
@@ -1401,7 +1395,7 @@ def _native_to_data(name: str, obj: Any) -> Data:
             node._index_dirty = True
             node._has_overlap = True
     elif isinstance(obj, list):
-        node._value = []
+        node.reserve(len(obj))
         ch_list = []
         for v in obj:
             ch = _native_to_data("", v)

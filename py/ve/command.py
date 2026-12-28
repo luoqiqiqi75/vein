@@ -1,14 +1,19 @@
 """Pure Python VE Command & Version Factory layer — aligned with C++ ``ve/factory/*``:
-  - Registered commands project live onto ``d("ve/factory/cmd/<path>/instruction/...")``
-  - Registered versions project live onto ``d("ve/factory/version/<path>")``
+  - Static command instructions live in immutable Asset shards under ``asset:/ve/factory/cmd/...``
+    (mounted via ``cmd.mount(pack)`` / ``cmd.mount(key, pack)``).
+  - Ad-hoc metadata passed to ``reg``/``update`` or edited live lives on ``Data``
+    (``d("ve/factory/cmd/<path>/instruction/...")``) and overlays on top of Asset.
+  - ``unreg`` cleans Data only and never mutates Asset.
+  - Registered versions live on ``d("ve/factory/version/<path>")``.
 """
 
 from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, FrozenSet, List, Optional, Tuple, Union
+from typing import Any, Awaitable, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
+from .asset import Asset, AssetMountTable, asset as global_asset
 from .data import COPY_STRICT, Data, batch, data as global_data
 
 CMD_SEP = "."
@@ -126,33 +131,67 @@ def _analyze_fn(fn: Callable[..., Any]) -> Tuple[Optional[FrozenSet[str]], bool]
 
 
 def _key_to_path(key: str) -> str:
-    return key.replace(CMD_SEP, "/")
+    return "/".join(seg for seg in key.replace(CMD_SEP, "/").split("/") if seg)
+
+
+def _resolve_asset_schema(
+    schema_node: Optional[Asset],
+    shard_root: Optional[Asset],
+    depth: int = 8,
+) -> Optional[Asset]:
+    if schema_node is None or depth <= 0:
+        return schema_node
+    if schema_node.find("properties") is not None:
+        return schema_node
+    ref = schema_node.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/") or shard_root is None:
+        return schema_node
+    target = shard_root.find(ref[2:])
+    if target is None:
+        return schema_node
+    return _resolve_asset_schema(target, shard_root, depth - 1)
+
+
+def _collect_local_refs(node: Any, queue: List[str], seen: Set[str]) -> None:
+    if isinstance(node, list):
+        for item in node:
+            _collect_local_refs(item, queue, seen)
+        return
+    if not isinstance(node, dict):
+        return
+    ref = node.get("$ref")
+    if isinstance(ref, str) and ref.startswith("#/") and len(ref) > 2:
+        p = ref[2:]
+        if p not in seen:
+            seen.add(p)
+            queue.append(p)
+    for k, v in node.items():
+        if k != "$ref":
+            _collect_local_refs(v, queue, seen)
+
+
+def _set_nested_path(target: Dict[str, Any], path: str, value: Any) -> None:
+    parts = [seg for seg in path.split("/") if seg]
+    if not parts:
+        return
+    cur = target
+    for seg in parts[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    cur[parts[-1]] = value
 
 
 @dataclass
-class _CommandEntry:
+class _LocalEntry:
     name: str
-    fn: Optional[Callable[..., Any]]
-    description: str
-    input_schema: Dict[str, Any]
-    output_schema: Dict[str, Any]
-    usage: str = ""
-    origin: str = "local"
+    fn: Callable[..., Any]
     raw: bool = False
     param_names: Optional[FrozenSet[str]] = field(default=None, repr=False)
     is_async: bool = field(default=False, repr=False)
-
-    def to_meta(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {
-            "name": self.name,
-            "description": self.description,
-            "input_schema": self.input_schema,
-            "output_schema": self.output_schema,
-            "origin": self.origin,
-        }
-        if self.usage:
-            out["usage"] = self.usage
-        return out
+    docstring: str = ""
 
 
 CommandParams = Union[Dict[str, Any], List[Any]]
@@ -160,34 +199,113 @@ _RemoteRunner = Callable[[str, CommandParams], Awaitable[Result]]
 
 
 class CommandRegistry:
-    """Data-backed command registry projecting onto ``ve/factory/cmd`` (aligned with C++ ``ve::command``)."""
+    """Command registry backed by immutable Asset instructions + mutable Data overlay."""
 
-    def __init__(self, root_getter: Callable[[], Data] = global_data.root) -> None:
+    def __init__(
+        self,
+        root_getter: Callable[[], Data] = global_data.root,
+        assets: AssetMountTable = global_asset,
+    ) -> None:
         self._root_getter = root_getter
-        self._local: Dict[str, _CommandEntry] = {}
-        self._remote: Dict[str, Dict[str, Tuple[_CommandEntry, _RemoteRunner]]] = {}
+        self._assets = assets
+        self._local: Dict[str, _LocalEntry] = {}
+        self._remote: Dict[str, Dict[str, Tuple[Dict[str, Any], _RemoteRunner]]] = {}
         self._fallbacks: Dict[str, _RemoteRunner] = {}
-        self._listeners: List[Callable[[str, str, Optional[Dict[str, Any]]], None]] = []
+
+    # --- Immutable Asset instruction namespace (`asset:/ve/factory/cmd/...`) ---
+
+    def asset_path(self, key: str = "") -> str:
+        if not key:
+            return "ve/factory/cmd"
+        sub = _key_to_path(key)
+        return f"ve/factory/cmd/{sub}" if sub else "ve/factory/cmd"
+
+    def mount(self, pack_or_key: Union[Asset, str], pack: Optional[Asset] = None) -> bool:
+        if isinstance(pack_or_key, Asset):
+            return self._assets.mount(self.asset_path(), pack_or_key)
+        if pack is None:
+            return False
+        return self._assets.mount(self.asset_path(pack_or_key), pack)
+
+    def unmount(self, key: str = "") -> bool:
+        return self._assets.unmount(self.asset_path(key))
 
     def _factory_root(self, create: bool = True) -> Optional[Data]:
         root = self._root_getter()
         return root.at("ve/factory/cmd") if create else root.find("ve/factory/cmd")
 
-    def _sync_entry_to_data(self, entry: _CommandEntry) -> None:
+    def _read_asset_instruction(self, key: str) -> Optional[Dict[str, Any]]:
+        instr = self._assets.find(f"{self.asset_path(key)}/instruction")
+        if instr is None:
+            return None
+        shard_root = instr.root()
+        raw = instr.to_native(-1, False)
+        out: Dict[str, Any] = dict(raw) if isinstance(raw, dict) else {}
+
+        for slot in ("input_schema", "output_schema"):
+            slot_node = instr.find(slot)
+            if slot_node is not None:
+                resolved = _resolve_asset_schema(slot_node, shard_root)
+                if resolved is not None:
+                    out[slot] = resolved.to_native(-1, False)
+
+        queue: List[str] = []
+        seen: Set[str] = set()
+        _collect_local_refs(out.get("input_schema"), queue, seen)
+        _collect_local_refs(out.get("output_schema"), queue, seen)
+        i = 0
+        while i < len(queue):
+            p = queue[i]
+            i += 1
+            target = shard_root.find(p)
+            if target is None:
+                continue
+            val = target.to_native(-1, False)
+            _set_nested_path(out, p, val)
+            _collect_local_refs(val, queue, seen)
+        return out
+
+    def _sync_data_node(
+        self,
+        key: str,
+        origin: str,
+        *,
+        description: Optional[str] = None,
+        usage: Optional[str] = None,
+        input_schema: Optional[Dict[str, Any]] = None,
+        output_schema: Optional[Dict[str, Any]] = None,
+        reset_instruction: bool = False,
+    ) -> None:
         f_root = self._factory_root(True)
         assert f_root is not None
-        rel_path = _key_to_path(entry.name)
+        rel_path = _key_to_path(key)
+        has_fields = (
+            description is not None
+            or usage is not None
+            or input_schema is not None
+            or output_schema is not None
+        )
         with batch():
             node = f_root.at(rel_path)
-            node.update(entry.origin)
+            node.update(origin)
+            if reset_instruction and not has_fields:
+                node.erase("instruction")
+                return
+            if not has_fields:
+                return
+            if reset_instruction:
+                node.erase("instruction")
             inst = node.at("instruction")
-            inst.update("description", entry.description)
-            if entry.usage:
-                inst.update("usage", entry.usage)
-            inst.at("input_schema").from_native(entry.input_schema, COPY_STRICT)
-            inst.at("output_schema").from_native(entry.output_schema, COPY_STRICT)
+            if description is not None:
+                inst.update("description", description)
+            if usage is not None:
+                inst.update("usage", usage)
+            if input_schema is not None:
+                inst.at("input_schema").from_native(input_schema, COPY_STRICT)
+            if output_schema is not None:
+                inst.at("output_schema").from_native(output_schema, COPY_STRICT)
 
-    def _remove_entry_from_data(self, name: str) -> None:
+    def _remove_from_data(self, name: str) -> None:
         f_root = self._factory_root(False)
         if f_root is None:
             return
@@ -196,51 +314,14 @@ class CommandRegistry:
         if target is None:
             return
         with batch():
-            parent = target.parent()
-            f_root.erase(rel_path)
+            target.update(None)
+            target.erase("instruction")
+            parent = target
             while parent is not None and parent is not f_root and parent.empty() and parent.get() is None:
                 up = parent.parent()
                 if up is not None:
                     up.take(parent)
                 parent = up
-
-    def _read_live_meta(self, entry: _CommandEntry) -> Dict[str, Any]:
-        base = entry.to_meta()
-        f_root = self._factory_root(False)
-        node = f_root.find(_key_to_path(entry.name)) if f_root is not None else None
-        inst = node.find("instruction") if node is not None else None
-        if inst is None:
-            return base
-        desc = inst.get("description")
-        usage = inst.get("usage")
-        in_node = inst.find("input_schema")
-        out_node = inst.find("output_schema")
-        in_schema = in_node.to_native() if in_node is not None else None
-        out_schema = out_node.to_native() if out_node is not None else None
-        if isinstance(desc, str):
-            base["description"] = desc
-        if isinstance(usage, str) and usage:
-            base["usage"] = usage
-        if isinstance(in_schema, dict):
-            base["input_schema"] = in_schema
-        if isinstance(out_schema, dict):
-            base["output_schema"] = out_schema
-        if node is not None and isinstance(node.get(), str):
-            base["origin"] = node.get()
-        return base
-
-    def _notify(self, op: str, name: str, meta: Optional[Dict[str, Any]] = None) -> None:
-        for fn in list(self._listeners):
-            fn(op, name, meta)
-
-    def on_change(self, fn: Callable[[str, str, Optional[Dict[str, Any]]], None]) -> Callable[[], None]:
-        self._listeners.append(fn)
-
-        def unsub() -> None:
-            if fn in self._listeners:
-                self._listeners.remove(fn)
-
-        return unsub
 
     # --- CRUD ---
 
@@ -249,37 +330,46 @@ class CommandRegistry:
         key: str,
         fn: Optional[Callable[..., Any]] = None,
         *,
-        desc: str = "",
-        description: str = "",
-        usage: str = "",
+        desc: Optional[str] = None,
+        description: Optional[str] = None,
+        usage: Optional[str] = None,
         input_schema: Optional[Dict[str, Any]] = None,
         output_schema: Optional[Dict[str, Any]] = None,
         raw: bool = False,
     ) -> Any:
-        """Register a command. Usable directly or as ``@cmd.reg('robot.move', desc='...')``."""
-        final_desc = description or desc
+        """Register a command. Usable directly or as ``@cmd.reg('robot.move', desc='...')``.
+
+        Static instructions live on Asset (``cmd.mount(...)``); explicit ad-hoc options passed here
+        are stored on Data and overlay on top of Asset.
+        """
+        explicit_desc = description if description is not None else desc
+        if explicit_desc == "":
+            explicit_desc = None
+        explicit_usage = usage if (usage is not None and usage != "") else None
 
         def _attach(func: Callable[..., Any]) -> Callable[..., Any]:
             existed = key in self._local
-            schema_in = input_schema if input_schema is not None else (
-                {"type": "object", "properties": {}} if raw else _infer_input_schema(func)
-            )
             param_names, is_async = (None, inspect.iscoroutinefunction(func)) if raw else _analyze_fn(func)
-            entry = _CommandEntry(
+            doc = inspect.getdoc(func)
+            first_doc = doc.splitlines()[0] if doc else ""
+            entry = _LocalEntry(
                 name=key,
                 fn=func,
-                description=final_desc or (inspect.getdoc(func) or "").splitlines()[0] if inspect.getdoc(func) else final_desc,
-                input_schema=schema_in,
-                output_schema=output_schema or {"type": "object"},
-                usage=usage,
-                origin="local",
                 raw=raw,
                 param_names=param_names,
                 is_async=is_async,
+                docstring=first_doc,
             )
             self._local[key] = entry
-            self._sync_entry_to_data(entry)
-            self._notify("update" if existed else "reg", key, entry.to_meta())
+            self._sync_data_node(
+                key,
+                "local",
+                description=explicit_desc,
+                usage=explicit_usage,
+                input_schema=input_schema,
+                output_schema=output_schema,
+                reset_instruction=existed,
+            )
             return func
 
         if fn is not None:
@@ -305,62 +395,65 @@ class CommandRegistry:
             self.reg(
                 key,
                 fn,
-                desc=description or desc or "",
-                usage=usage or "",
+                desc=desc,
+                description=description,
+                usage=usage,
                 input_schema=input_schema,
                 output_schema=output_schema,
                 raw=bool(raw),
             )
             return True
-        cur_meta = self._read_live_meta(existing)
         new_fn = fn if fn is not None else existing.fn
-        assert new_fn is not None
         new_raw = existing.raw if raw is None else raw
-        new_desc = (
-            description
-            if description is not None
-            else (desc if desc is not None else cur_meta.get("description", existing.description))
-        )
-        new_in = (
-            input_schema
-            if input_schema is not None
-            else (_infer_input_schema(new_fn) if (fn is not None and not new_raw) else cur_meta.get("input_schema", existing.input_schema))
-        )
         param_names, is_async = (
             (None, inspect.iscoroutinefunction(new_fn)) if new_raw else _analyze_fn(new_fn)
         )
-        entry = _CommandEntry(
+        doc = inspect.getdoc(new_fn)
+        first_doc = doc.splitlines()[0] if doc else ""
+        self._local[key] = _LocalEntry(
             name=key,
             fn=new_fn,
-            description=new_desc,
-            input_schema=new_in,
-            output_schema=output_schema if output_schema is not None else cur_meta.get("output_schema", existing.output_schema),
-            usage=usage if usage is not None else cur_meta.get("usage", existing.usage),
-            origin="local",
             raw=new_raw,
             param_names=param_names,
             is_async=is_async,
+            docstring=first_doc,
         )
-        self._local[key] = entry
-        self._sync_entry_to_data(entry)
-        self._notify("update", key, entry.to_meta())
+        explicit_desc = description if description is not None else desc
+        self._sync_data_node(
+            key,
+            "local",
+            description=explicit_desc,
+            usage=usage,
+            input_schema=input_schema,
+            output_schema=output_schema,
+            reset_instruction=False,
+        )
         return True
 
     def unreg(self, key: str) -> bool:
+        """Unregister local command and clean Data only (never touches Asset)."""
         if key not in self._local:
             return False
         del self._local[key]
         picked = self._pick_remote(key)
         if picked is not None:
-            self._sync_entry_to_data(picked[0])
+            meta, _ = picked
+            self._sync_data_node(
+                key,
+                str(meta.get("origin", "remote")),
+                description=meta.get("description"),
+                usage=meta.get("usage"),
+                input_schema=meta.get("input_schema"),
+                output_schema=meta.get("output_schema"),
+                reset_instruction=True,
+            )
         else:
-            self._remove_entry_from_data(key)
-        self._notify("unreg", key, None)
+            self._remove_from_data(key)
         return True
 
     # --- internal remote peer command mirroring ---
 
-    def _pick_remote(self, key: str) -> Optional[Tuple[_CommandEntry, _RemoteRunner]]:
+    def _pick_remote(self, key: str) -> Optional[Tuple[Dict[str, Any], _RemoteRunner]]:
         by_origin = self._remote.get(key)
         if not by_origin:
             return None
@@ -368,24 +461,30 @@ class CommandRegistry:
 
     def _reg_remote(self, meta: Dict[str, Any], origin: str, runner: _RemoteRunner) -> None:
         name = meta["name"]
-        entry = _CommandEntry(
-            name=name,
-            fn=None,
-            description=meta.get("description", ""),
-            input_schema=meta.get("input_schema", {"type": "object", "properties": {}}),
-            output_schema=meta.get("output_schema", {"type": "object"}),
-            usage=meta.get("usage", ""),
-            origin=origin,
-        )
+        stored: Dict[str, Any] = {"name": name, "origin": origin}
+        if meta.get("description") is not None:
+            stored["description"] = str(meta["description"])
+        if meta.get("usage") is not None:
+            stored["usage"] = str(meta["usage"])
+        if isinstance(meta.get("input_schema"), dict):
+            stored["input_schema"] = meta["input_schema"]
+        if isinstance(meta.get("output_schema"), dict):
+            stored["output_schema"] = meta["output_schema"]
         by_origin = self._remote.get(name)
-        existed = bool(by_origin)
         if by_origin is None:
             by_origin = {}
             self._remote[name] = by_origin
-        by_origin[origin] = (entry, runner)
+        by_origin[origin] = (stored, runner)
         if name not in self._local:
-            self._sync_entry_to_data(entry)
-        self._notify("update" if existed else "reg", name, entry.to_meta())
+            self._sync_data_node(
+                name,
+                origin,
+                description=stored.get("description"),
+                usage=stored.get("usage"),
+                input_schema=stored.get("input_schema"),
+                output_schema=stored.get("output_schema"),
+                reset_instruction=True,
+            )
 
     def _unreg_remote(self, name: str, origin: Optional[str] = None) -> None:
         by_origin = self._remote.get(name)
@@ -399,12 +498,20 @@ class CommandRegistry:
                 if name not in self._local:
                     nxt = self._pick_remote(name)
                     if nxt is not None:
-                        self._sync_entry_to_data(nxt[0])
+                        m, _ = nxt
+                        self._sync_data_node(
+                            name,
+                            str(m.get("origin", "remote")),
+                            description=m.get("description"),
+                            usage=m.get("usage"),
+                            input_schema=m.get("input_schema"),
+                            output_schema=m.get("output_schema"),
+                            reset_instruction=True,
+                        )
                 return
         del self._remote[name]
         if name not in self._local:
-            self._remove_entry_from_data(name)
-        self._notify("unreg", name, None)
+            self._remove_from_data(name)
 
     def _set_remote_fallback(self, origin: str, runner: _RemoteRunner) -> None:
         self._fallbacks[origin] = runner
@@ -440,13 +547,99 @@ class CommandRegistry:
         return out
 
     def describe(self, key: str, local_only: bool = False) -> Optional[Dict[str, Any]]:
-        if key in self._local:
-            return self._read_live_meta(self._local[key])
-        if not local_only:
-            picked = self._pick_remote(key)
-            if picked is not None:
-                return self._read_live_meta(picked[0])
-        return None
+        """Read effective command metadata:
+          1. Static immutable Asset instruction at ``asset:/ve/factory/cmd/<path>/instruction``
+             (with local ``#/definitions/...`` ``$ref`` expanded) as base.
+          2. Ad-hoc Data fields at ``d("ve/factory/cmd/<path>/instruction")`` overlaid on top.
+          3. Fallback to Python function docstring / signature inference when neither sets a field.
+        """
+        local = self._local.get(key)
+        rem = None if (local is not None or local_only) else self._pick_remote(key)
+        if local is None and rem is None:
+            return None
+
+        asset_inst = self._read_asset_instruction(key)
+        f_root = self._factory_root(False)
+        node = f_root.find(_key_to_path(key)) if f_root is not None else None
+        data_inst = node.find("instruction") if node is not None else None
+
+        data_desc = data_inst.find("description").get() if (data_inst is not None and data_inst.find("description") is not None) else None
+        asset_desc = asset_inst.get("description") if asset_inst is not None else None
+        if isinstance(data_desc, str):
+            description = data_desc
+        elif isinstance(asset_desc, str):
+            description = asset_desc
+        elif local is not None:
+            description = local.docstring
+        else:
+            description = str(rem[0].get("description", "")) if rem is not None else ""
+
+        data_usage = data_inst.find("usage").get() if (data_inst is not None and data_inst.find("usage") is not None) else None
+        asset_usage = asset_inst.get("usage") if asset_inst is not None else None
+        if isinstance(data_usage, str) and data_usage:
+            usage = data_usage
+        elif isinstance(asset_usage, str) and asset_usage:
+            usage = asset_usage
+        elif rem is not None and isinstance(rem[0].get("usage"), str):
+            usage = rem[0]["usage"]
+        else:
+            usage = ""
+
+        data_in_node = data_inst.find("input_schema") if data_inst is not None else None
+        data_in = data_in_node.to_native() if data_in_node is not None else None
+        asset_in = asset_inst.get("input_schema") if asset_inst is not None else None
+        if isinstance(data_in, dict):
+            input_schema = data_in
+        elif isinstance(asset_in, dict):
+            input_schema = asset_in
+        elif local is not None:
+            input_schema = {"type": "object", "properties": {}} if local.raw else _infer_input_schema(local.fn)
+        elif rem is not None and isinstance(rem[0].get("input_schema"), dict):
+            input_schema = rem[0]["input_schema"]
+        else:
+            input_schema = {"type": "object", "properties": {}}
+
+        data_out_node = data_inst.find("output_schema") if data_inst is not None else None
+        data_out = data_out_node.to_native() if data_out_node is not None else None
+        asset_out = asset_inst.get("output_schema") if asset_inst is not None else None
+        if isinstance(data_out, dict):
+            output_schema = data_out
+        elif isinstance(asset_out, dict):
+            output_schema = asset_out
+        elif rem is not None and isinstance(rem[0].get("output_schema"), dict):
+            output_schema = rem[0]["output_schema"]
+        else:
+            output_schema = {"type": "object"}
+
+        data_defs_node = data_inst.find("definitions") if data_inst is not None else None
+        data_defs = data_defs_node.to_native() if data_defs_node is not None else None
+        asset_defs = asset_inst.get("definitions") if asset_inst is not None else None
+        definitions = (
+            data_defs
+            if isinstance(data_defs, dict)
+            else (asset_defs if isinstance(asset_defs, dict) else None)
+        )
+
+        live_origin = node.get() if node is not None else None
+        if isinstance(live_origin, str):
+            origin = live_origin
+        elif local is not None:
+            origin = "local"
+        else:
+            origin = str(rem[0].get("origin", "remote")) if rem is not None else "remote"
+
+        out: Dict[str, Any] = {
+            "name": key,
+            "description": description,
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "origin": origin,
+        }
+        if usage:
+            out["usage"] = usage
+        if definitions is not None:
+            out["definitions"] = definitions
+        return out
 
     def clear(self) -> None:
         self._local.clear()
@@ -475,15 +668,17 @@ class CommandRegistry:
             return Result.fail("cannot mix positional and named params", -2)
         merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
-        if key in self._local:
-            return await self._run_local(self._local[key], merged)
-        picked = self._pick_remote(key)
-        if picked is not None:
-            _entry, runner = picked
-            return await runner(key, merged)
-        for runner in self._fallbacks.values():
-            return await runner(key, merged)
-        return await self.run_local(key, merged)
+        if key in self._local or key == "search":
+            return await self.run_local(key, merged)
+        runners = {origin: pair[1] for origin, pair in self._remote.get(key, {}).items()}
+        for origin, runner in self._fallbacks.items():
+            runners.setdefault(origin, runner)
+        result = Result.fail(f"command not found: {key}", -3)
+        for runner in runners.values():
+            result = await runner(key, merged)
+            if result.code != -3:
+                break
+        return result
 
     async def batch(
         self,
@@ -519,10 +714,8 @@ class CommandRegistry:
         except ValueError as exc:
             return Result.fail(str(exc), -2)
 
-    async def _run_local(self, entry: _CommandEntry, params: CommandParams) -> Result:
+    async def _run_local(self, entry: _LocalEntry, params: CommandParams) -> Result:
         fn = entry.fn
-        if fn is None:
-            return Result.fail(f"command has no handler: {entry.name}")
         try:
             if entry.raw:
                 ctx = Data("_ctx")
