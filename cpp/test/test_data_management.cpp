@@ -838,7 +838,7 @@ VE_TEST(data_reserve_and_bounded_slices) {
 
     VE_ASSERT_EQ(root.count(), 256);
     VE_ASSERT_EQ(root.count("dup"), 30);
-    VE_ASSERT_EQ(root.count(""), 256);
+    VE_ASSERT_EQ(root.count(""), 26);
 
     auto head = root.children(0, 5);
     VE_ASSERT_EQ(head.size(), 5u);
@@ -1077,4 +1077,16 @@ VE_TEST(data_reorder_then_copy_stays_pure_key_based) {
     VE_ASSERT_EQ(dst3.get("a#1").toInt(), 100);
     VE_ASSERT_EQ(dst3.get("b").toInt(), 300);
     VE_ASSERT_EQ(dst3.get("c").toInt(), 400);
+}
+
+VE_TEST(data_from_list_grows_and_trims) {
+    Data data;
+    data.fromList(Ints{1, 2, 3});
+    auto* first = data.child(0);
+    VE_ASSERT_EQ(data.get(2).toInt(), 3);
+    data.fromList(Ints{4});
+    VE_ASSERT_EQ(data.count(), 1);
+    VE_ASSERT(first == data.child(0) && first->getInt() == 4);
+    data.fromList(Ints{});
+    VE_ASSERT(data.empty());
 }

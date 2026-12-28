@@ -604,6 +604,7 @@ VE_TEST(factory_bind_resolves_local_ref_and_isolates_plugins)
         },
         "bind_ref": {
             "instruction": {
+                "description": "plug A bind",
                 "usage": "_test_plug_a.bind_ref <name>",
                 "input_schema": { "$ref": "#/definitions/selector" }
             }
@@ -674,14 +675,23 @@ VE_TEST(factory_bind_resolves_local_ref_and_isolates_plugins)
     }));
     VE_ASSERT(saw_schema);
 
-    // Inline description passed to command::reg lives in immutable Asset, not Data.
-    Data* d_node = command::reg("_test_inline_desc", []() {}, "inline asset doc");
-    VE_ASSERT(d_node && d_node->find("instruction") == nullptr);
-    VE_ASSERT_EQ(command::description("_test_inline_desc"), std::string("inline asset doc"));
+    // Inline description passed to command::reg lives on Data, not Asset.
+    Data* d_node = command::reg("_test_inline_desc", []() {}, "inline data doc");
+    VE_ASSERT(d_node && d_node->find("instruction/description") != nullptr);
+    VE_ASSERT(!asset::mounted(f.assetPath("_test_inline_desc.instruction")));
+    VE_ASSERT(command::hasInstruction("_test_inline_desc"));
+    VE_ASSERT_EQ(command::description("_test_inline_desc"), std::string("inline data doc"));
+
+    // Data ad-hoc instruction overlays on top of static Asset instruction without mutating Asset.
+    VE_ASSERT_EQ(command::description(f, "_test_plug_a.bind_ref"), std::string("plug A bind"));
+    a_node->at("instruction/description")->set("overlaid doc");
+    VE_ASSERT_EQ(command::description(f, "_test_plug_a.bind_ref"), std::string("overlaid doc"));
+    VE_ASSERT_EQ(command::usage(f, "_test_plug_a.bind_ref"), std::string("_test_plug_a.bind_ref <name>"));
+    a_node->erase("instruction");
+    VE_ASSERT_EQ(command::description(f, "_test_plug_a.bind_ref"), std::string("plug A bind"));
 
     VE_ASSERT(f.unmount("_test_plug_a"));
     VE_ASSERT(f.unmount("_test_plug_b"));
-    VE_ASSERT(f.unmount("_test_inline_desc.instruction"));
 }
 
 VE_TEST(result_convert_to_node)

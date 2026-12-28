@@ -20,17 +20,8 @@ bool nodeStructEqual(const Data* a, const Data* b)
     if (a->count() != b->count()) {
         return false;
     }
-    const Var av = a->get();
-    const Var bv = b->get();
-    if (av != bv) {
-        // Non-leaf containers imported from JSON/Var carry an empty Dict/List value,
-        // whereas manually constructed Data branches default to NONE.
-        const bool both_empty_hint_or_null = !a->empty()
-            && (av.isNull() || ((av.isDict() || av.isList()) && av.isEmpty()))
-            && (bv.isNull() || ((bv.isDict() || bv.isList()) && bv.isEmpty()));
-        if (!both_empty_hint_or_null) {
-            return false;
-        }
+    if (a->get() != b->get()) {
+        return false;
     }
     for (int i = 0; i < a->count(); ++i) {
         if (a->child(i)->name() != b->child(i)->name()) {
@@ -580,8 +571,7 @@ VE_TEST(data_serialize_custom_convert_chain) {
 }
 
 VE_TEST(data_serialize_json_root_values_and_copy_flags) {
-    for (const auto& value : {Var{}, Var(false), Var(0), Var(-12.5), Var(""), Var("a\n\"b\\c"),
-                              Var(Var::ListV{}), Var(Var::DictV{})}) {
+    for (const auto& value : {Var{}, Var(false), Var(0), Var(-12.5), Var(""), Var("a\n\"b\\c")}) {
         const std::string json = " \n" + impl::json::stringify(value) + "\t";
         Data dst;
         dst.set(42);
@@ -599,6 +589,28 @@ VE_TEST(data_serialize_json_root_values_and_copy_flags) {
         VE_ASSERT(schema::JsonS::toData(&dst, json, Data::COPY_STRICT));
         VE_ASSERT(dst.get() == value && dst.empty());
     }
+    // Empty root containers [] and {} keep null value on Data (reserve/capacity) and type() on Asset.
+    for (const auto& [json, expected_t] : {std::pair<std::string, Var::Type>{"[]", Var::LIST},
+                                           std::pair<std::string, Var::Type>{"{}", Var::DICT}}) {
+        const bool is_dict = (expected_t == Var::DICT);
+        const std::string padded = " \n" + json + "\t";
+        Data fresh;
+        VE_ASSERT(schema::JsonS::toData(&fresh, padded));
+        VE_ASSERT(fresh.get().isNull() && fresh.empty());
+        VE_ASSERT(fresh.capacity().first >= 0 && (fresh.capacity().second >= 0) == is_dict);
+        VE_ASSERT_EQ(schema::JsonS::fromNode(&fresh, schema::JsonS::compact()), json);
+        auto pack = schema::JsonS::toAsset(padded);
+        VE_ASSERT(pack.valid() && pack.root()->type() == expected_t);
+        VE_ASSERT_EQ(schema::JsonS::fromNode(pack.root(), schema::JsonS::compact()), json);
+
+        Data scalar;
+        scalar.set(42);
+        VE_ASSERT(schema::JsonS::toData(&scalar, padded, Data::COPY_INSERT));
+        VE_ASSERT_EQ(scalar.getInt(), 42);
+        VE_ASSERT(schema::JsonS::toData(&scalar, padded, Data::COPY_STRICT));
+        VE_ASSERT(scalar.get().isNull() && scalar.empty());
+        VE_ASSERT(scalar.capacity().first >= 0 && (scalar.capacity().second >= 0) == is_dict);
+    }
     for (auto bad : {"", "nul", "0oops", "true false", "null 1", R"("bad\q")", R"({"a":1} {})"}) {
         Data dst;
         dst.set(42);
@@ -614,11 +626,12 @@ VE_TEST(data_serialize_empty_containers_distinguished) {
 
     Data d("root");
     VE_ASSERT(schema::toData<schema::JsonS>(&d, raw));
-    VE_ASSERT(d.find("obj")->get().isDict() && d.find("obj")->get().isEmpty());
-    VE_ASSERT(d.find("arr")->get().isList() && d.find("arr")->get().toList().empty());
-    VE_ASSERT(d.find("nil")->get().isNull());
-    VE_ASSERT(d.find("nonempty")->get().isDict());
-    VE_ASSERT(d.find("nums")->get().isList());
+    // Container nodes keep clean null values; shape lives in lazy children/indices storage.
+    VE_ASSERT(d.find("obj")->get().isNull() && d.find("obj")->capacity().second >= 0);
+    VE_ASSERT(d.find("arr")->get().isNull() && d.find("arr")->capacity().first >= 0 && d.find("arr")->capacity().second < 0);
+    VE_ASSERT(d.find("nil")->get().isNull() && d.find("nil")->capacity().first < 0);
+    VE_ASSERT(d.find("nonempty")->get().isNull() && d.find("nonempty")->capacity().second >= 0);
+    VE_ASSERT(d.find("nums")->get().isNull() && d.find("nums")->capacity().first >= 0 && d.find("nums")->capacity().second < 0);
 
     // Round-trip preserves {}, [], null without polluting nonempty objects with "_value": {}.
     const std::string out = schema::fromNode<schema::JsonS>(&d, schema::JsonS::compact());
@@ -634,6 +647,8 @@ VE_TEST(data_serialize_empty_containers_distinguished) {
     auto pack = schema::toAsset<schema::JsonS>(raw);
     VE_ASSERT(pack.valid());
     VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(pack.root(), schema::JsonS::compact()), out);
+    VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(pack.root(), shallow),
+                 R"({"obj": {},"arr": [],"nil": null,"nonempty": {},"nums": []})");
 
     // VarS round-trip preserves empty DictV / ListV / NONE.
     Var v = schema::fromNode<schema::VarS>(&d);
@@ -643,20 +658,46 @@ VE_TEST(data_serialize_empty_containers_distinguished) {
     VE_ASSERT(v.toDict()["nil"].isNull());
     VE_ASSERT(!v.toDict()["nonempty"].toDict().has("_value"));
 
+    // COPY_INSERT without COPY_REPLACE fills null node values (including empty reserved nodes)
+    // while preserving non-null scalars (e.g. "").
+    Data merge_dst("dst");
+    VE_ASSERT(schema::toData<schema::JsonS>(&merge_dst, R"({"nil":null,"str":"","list":[],"dict":{}})"));
+    VE_ASSERT(schema::toData<schema::JsonS>(&merge_dst, R"({"nil":1,"str":2,"list":3,"dict":4,"added":5})",
+                                            Data::COPY_INSERT));
+    VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(&merge_dst, schema::JsonS::compact()),
+                 R"({"nil": 1,"str": "","list": 3,"dict": 4,"added": 5})");
+
     // Clearing all children preserves original container type ({} / []).
     d.find("nonempty")->remove("a");
     d.find("nums")->clear();
     VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(d.find("nonempty"), schema::JsonS::compact()), std::string("{}"));
     VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(d.find("nums"), schema::JsonS::compact()), std::string("[]"));
 
-    // Normal set/copy freely overwrites empty DictV with any value (no Var-level restriction).
+    // Normal set/copy freely overwrites empty container node with any scalar value.
     d.find("obj")->set(0);
     VE_ASSERT_EQ(d.find("obj")->getInt(), 0);
+    VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(d.find("obj"), schema::JsonS::compact()), std::string("0"));
 
-    // Children still dictate export shape even when own value has a Dict container value.
+    // Children still dictate export shape even when indices was previously allocated.
     Data anon_under_dict("x");
-    anon_under_dict.set(Var(Var::DictV{}));
+    anon_under_dict.reserve(0, 0);
     anon_under_dict.append()->set(10);
     anon_under_dict.append()->set(20);
     VE_ASSERT_EQ(schema::fromNode<schema::JsonS>(&anon_under_dict, schema::JsonS::compact()), std::string("[10,20]"));
+}
+
+VE_TEST(data_text_export_omits_container_markers)
+{
+    const std::string raw = R"({"parent":{"name":"item","empty":{},"rows":[]}})";
+    Data root("root");
+    VE_ASSERT(schema::JsonS::toData(&root, raw));
+    auto pack = schema::JsonS::toAsset(raw);
+    VE_ASSERT(pack.valid());
+    for (const auto& text : {schema::fromData<schema::XmlS>(&root),
+                             schema::fromData<schema::MdS>(&root),
+                             schema::fromAsset<schema::XmlS>(pack.root()),
+                             schema::fromAsset<schema::MdS>(pack.root())}) {
+        VE_ASSERT(text.find("item") != std::string::npos);
+        VE_ASSERT(text.find("{}") == std::string::npos && text.find("[]") == std::string::npos);
+    }
 }

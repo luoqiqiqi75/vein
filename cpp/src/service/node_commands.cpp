@@ -2,7 +2,7 @@
 //
 // Command implementations registered in factory::at("service/op").
 // resolveCmd() reads "op" (std factory) or "cmd" (command factory) from ctx.
-// finalizeReply() mutates a Pipeline's contextData into reply format.
+// formatReply() mutates a Pipeline's contextData into reply format.
 
 #include "node_commands.h"
 
@@ -47,9 +47,13 @@ static Result set(Data* ctx, Data* params, Data* data)
     Data* vn = params->find("value");
     if (!vn) return Result::fail(ERR_INVALID, "value required");
     Data* target = r->at(params->get("path").toString());
-    // Schema import expands arrays into anonymous children. A set writes the
-    // array as one value, while a push keeps its elements as tree nodes.
-    if (vn->get().isList())
+    if (!target) return Result::fail(ERR_INVALID, "invalid path");
+    // Schema import expands arrays into anonymous children (or reserves LIST).
+    // A set writes the array as one value, while a push keeps its elements as tree nodes.
+    const auto [vn_cc, vn_nc] = vn->capacity();
+    const bool is_list = vn->get().isList()
+        || (vn->get().isNull() && vn_cc >= 0 && vn_nc < 0);
+    if (is_list)
         target->set(schema::VarS::fromNode(vn, {false}));
     else
         target->copy(vn);
@@ -68,6 +72,7 @@ static Result push(Data* ctx, Data* params, Data* data)
               | (params->get("update").toBool(false)  ? Data::COPY_UPDATE  : 0);
     if (params->find("flags")) flags = params->get("flags").toInt(flags);
     Data* target = r->at(params->get("path").toString());
+    if (!target) return Result::fail(ERR_INVALID, "invalid path");
     target->copy(tree, flags);
     data->set("path", target->path(r));
     return Result::ok();
@@ -119,10 +124,9 @@ static Result children(Data* ctx, Data* params, Data* out)
     const bool with_value = params->get("value").toBool(false);
     const bool with_meta  = params->get("meta").toBool(false);
     Data* list = out->at("children");
-    list->set(Var(Var::ListV{}));
     auto entries = target->childEntries(offset, limit);
+    list->reserve(entries.sizeAsInt());
     if (entries.empty()) return Result::ok();
-    list->reserve(entries.sizeAsInt(), 0);
     for (const auto& entry : entries) {
         Data* item = list->append();
         item->set("key", entry.key);
@@ -230,15 +234,17 @@ static Result trigger(Data* ctx, Data* params, Data*)
 static Result subscribe(Data* ctx, Data* params, Data* data)
 {
     Session* s = session(ctx);
-    if (!s->send) return Result::fail(ERR_UNSUPPORTED, "subscribe not supported");
+    if (!s || !s->send) return Result::fail(ERR_UNSUPPORTED, "subscribe not supported");
     Data* r = s->root;
     std::string path = normalizePath(params->get("path").toString());
     Data* target = path.empty() ? r : r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     const int depth = params->get("depth").toInt(-1);
     const std::string target_path = target->path(r);
+    if (path != target_path && !ctx->find("batch")) ctx->set("path", target_path);
+    target->disconnect(s);
     auto alive = s->aliveToken();
-    Loop* notify_loop = s->event_loop;
+    std::weak_ptr<Loop> notify_loop = s->event_loop;
     auto send_fn = s->send;
 
     auto deliver = [r, target_path, depth, alive, send_fn = std::move(send_fn)](const Var& new_v) {
@@ -256,10 +262,12 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
     };
 
     auto emit = [notify_loop, alive, deliver](const Var& new_v, const Var&) {
+        // Hold the loop throughout post, even if disconnect retires the session.
+        auto destination = notify_loop.lock();
         if (!alive->load(std::memory_order_acquire)) return;
-        if (notify_loop && loop::current() != notify_loop) {
+        if (destination && loop::current() != destination.get()) {
             // Keep RT/publisher threads free of tree copies, serialization, and socket I/O.
-            notify_loop->post([deliver, v = new_v]() { deliver(v); });
+            destination->post([deliver, v = new_v]() { deliver(v); });
             return;
         }
         deliver(new_v);
@@ -280,6 +288,7 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
 static Result unsubscribe(Data* ctx, Data* params, Data*)
 {
     Session* s = session(ctx);
+    if (!s) return Result::fail(ERR_UNSUPPORTED, "unsubscribe not supported");
     Data* r = s->root;
     std::string path = normalizePath(params->get("path").toString());
     Data* target = path.empty() ? r : r->find(path);
@@ -291,8 +300,9 @@ static Result unsubscribe(Data* ctx, Data* params, Data*)
 static Result commandList(Data*, Data*, Data* data)
 {
     Data* commands = data->at("commands");
-    commands->set(Var(Var::ListV{}));
-    for (const auto& key : command::factory().keys()) {
+    auto keys = command::factory().keys();
+    commands->reserve(keys.sizeAsInt());
+    for (const auto& key : keys) {
         Data* item = commands->append();
         item->set("name", key);
         item->set("help", command::description(key));
@@ -323,6 +333,11 @@ static Result describe(Data*, Data* params, Data* data)
         // Expand local #/definitions $ref against this shard's root so clients see concrete schemas.
         command::resolveSchemas(data, root);
     });
+    if (const Data* cmd_d = owner->data(name, VE_FACTORY_KEY_SEP)) {
+        if (const Data* di = cmd_d->find("instruction")) {
+            data->copy(di);
+        }
+    }
     return Result::ok();
 }
 
@@ -353,6 +368,18 @@ VE_API void registerNodeCommands(Factory& op_f)
     R("describe",    op::describe);
 }
 
+void runForeground(Command& command)
+{
+    if (!command.loop() || command.loop() == loop::current()) {
+        command.run();
+        return;
+    }
+    std::promise<void> completed;
+    auto finished = completed.get_future();
+    command.call([&completed](Command&) { completed.set_value(); });
+    finished.get();
+}
+
 CmdRef resolveCmd(Data* ctx)
 {
     std::string op = ctx->get("op").toString();
@@ -366,18 +393,6 @@ CmdRef resolveCmd(Data* ctx)
         return {f.has(cmd) ? &f : nullptr, cmd};
     }
     return {nullptr, {}};
-}
-
-void runForeground(Command& command)
-{
-    if (!command.loop() || command.loop() == loop::current()) {
-        command.run();
-        return;
-    }
-    std::promise<void> completed;
-    auto finished = completed.get_future();
-    command.call([&completed](Command&) { completed.set_value(); });
-    finished.get();
 }
 
 // Stop at the failing step. Only that step's output belongs to the error.
@@ -395,9 +410,8 @@ static Result stepResult(const Command& step)
     return result;
 }
 
-static bool formatReply(Data* ctx, const Result& result)
+static void formatReply(Data* ctx, const Result& result)
 {
-    if (result.isAccepted()) return false;
     ctx->erase("op");
     ctx->erase("cmd");
     ctx->erase("batch");
@@ -408,15 +422,8 @@ static bool formatReply(Data* ctx, const Result& result)
         if (Data* d = ctx->find("data"); d && d->empty() && d->get().isNull()) {
             ctx->erase("data");
         }
-        if (!result.message().empty())
-            ctx->set("message", result.message());
     }
-    return true;
-}
-
-bool finalizeReply(Pipeline& pipe)
-{
-    return formatReply(pipe.contextData(), pipe.result());
+    if (!result.message().empty()) ctx->set("message", result.message());
 }
 
 Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session, NodeReply reply,
@@ -456,12 +463,15 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
     };
     ctx->erase("data");
     if (Data* batch = ctx->find("batch")) {
-        // Native callers may construct lists directly with append().
+        // Native callers may construct lists directly with append() or reserve(0).
         const auto items = batch->children();
-        if (!batch->get().isList() && !(batch->get().isNull() && !items.empty()))
+        const auto [b_cc, b_nc] = batch->capacity();
+        const bool is_list = batch->get().isList()
+            || (batch->get().isNull() && ((b_cc >= 0 && b_nc < 0) || !items.empty()));
+        if (!is_list)
             return reject(Result::fail(ERR_INVALID, "batch must be a list"));
         Data* out = ctx->at("data");
-        if (items.empty()) out->set(Var(Var::ListV{}));
+        out->reserve(items.sizeAsInt());
         for (auto* item : items) {
             if (!item->name().empty()) return reject(Result::fail(ERR_INVALID, "batch must be a list"));
             auto result = add(item, out->append());
@@ -481,7 +491,8 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
             result = stepResult(command);
             if (!result.isSuccess()) break;
         }
-        if (formatReply(ctx, result)) reply(*ctx);
+        formatReply(ctx, result);
+        reply(*ctx);
         return result;
     }
 
@@ -490,8 +501,10 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
     NodeReply result_reply = push_async_result ? reply : NodeReply{};
     auto token = session->beginAsync();
     pipe.onFinished(nullptr, [session, token, result_reply](Pipeline& pipe) {
-        if (result_reply && finalizeReply(pipe))
+        if (result_reply) {
+            formatReply(pipe.contextData(), pipe.result());
             result_reply(*pipe.contextData());
+        }
     });
     Data accepted;
     if (auto id = ctx->find("id")) accepted.at("id")->copy(id);

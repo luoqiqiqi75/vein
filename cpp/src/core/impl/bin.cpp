@@ -133,31 +133,6 @@ static Var unpackVar(const msgpack::object& obj)
 // Public Var & Unified Tree API
 // ============================================================================
 
-void writeVar(const Var& v, Bytes& buf)
-{
-    msgpack::sbuffer sbuf;
-    msgpack::packer<msgpack::sbuffer> pk(&sbuf);
-    packVar(v, pk);
-    buf.insert(buf.end(), sbuf.data(), sbuf.data() + sbuf.size());
-}
-
-Var readVar(const uint8_t*& ptr, const uint8_t* end)
-{
-    if (!ptr || ptr >= end) {
-        return Var();
-    }
-    try {
-        size_t offset = 0;
-        msgpack::object_handle oh = msgpack::unpack(reinterpret_cast<const char*>(ptr), end - ptr, offset);
-        const msgpack::object& obj = oh.get();
-        ptr += offset;
-        return unpackVar(obj);
-    } catch (...) {
-        ptr = nullptr;
-        return Var();
-    }
-}
-
 Bytes exportTree(const Data* d, bool auto_ignore, bool compress, bool checksum)
 {
     if (!d) return {};
@@ -186,6 +161,34 @@ bool importTree(Data* d, const uint8_t* data, size_t len, int copy_flags)
     if (!pack.valid()) return false;
     d->fromAsset(pack.root(), copy_flags);
     return true;
+}
+
+void writeVar(const Var& v, Bytes& buf)
+{
+    msgpack::sbuffer sbuf;
+    msgpack::packer<msgpack::sbuffer> pk(&sbuf);
+    packVar(v, pk);
+    buf.insert(buf.end(), sbuf.data(), sbuf.data() + sbuf.size());
+}
+
+Var readVar(const uint8_t*& ptr, const uint8_t* end)
+{
+    if (!ptr || ptr >= end) {
+        return Var();
+    }
+    try {
+        size_t offset = 0;
+        const std::size_t size = static_cast<std::size_t>(end - ptr);
+        const msgpack::unpack_limit bounds(size, size / 2, size, size, size, 128);
+        msgpack::object_handle oh = msgpack::unpack(reinterpret_cast<const char*>(ptr), size, offset,
+                                                    nullptr, nullptr, bounds);
+        const msgpack::object& obj = oh.get();
+        ptr += offset;
+        return unpackVar(obj);
+    } catch (...) {
+        ptr = nullptr;
+        return Var();
+    }
 }
 
 } // namespace ve::impl::bin

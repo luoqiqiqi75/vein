@@ -490,6 +490,12 @@ VE_TEST(asset_and_bins_unified_with_compression)
     VE_ASSERT(gz_bin.size() > 18);
     VE_ASSERT(gz_bin[0] == 0x1Fu && gz_bin[1] == 0x8Bu);
     VE_ASSERT(gz_bin.size() < raw_bin.size());
+    // Reject output exceeding either the trailer or the decompression budget.
+    Bytes inconsistent = gz_bin;
+    std::fill(inconsistent.end() - 4, inconsistent.end(), 0);
+    VE_ASSERT(!Asset::fromBytes(inconsistent.data(), inconsistent.size()));
+    inconsistent.back() = 0x11;
+    VE_ASSERT(!Asset::fromBytes(inconsistent.data(), inconsistent.size()));
 
     // Both Asset::fromBytes and BinS::toData auto-detect GZIP transparently!
     auto pack_from_gz = Asset::fromBytes(gz_bin.data(), gz_bin.size());
@@ -617,4 +623,46 @@ VE_TEST(asset_schema_from_and_to_all_formats)
     VE_ASSERT_EQ(schema::schemaFromAsset("json", reg_pack.root(), &opts),
                  schema::fromData<schema::JsonS>(&json_data, schema::JsonS::compact()));
     VE_ASSERT(!schema::schemaFromAsset("dump", reg_pack.root()).empty());
+}
+
+VE_TEST(asset_empty_containers_and_anonymous_count)
+{
+    Data src("root");
+    src.at("obj")->reserve(0, 0);
+    src.at("arr")->reserve(0);
+    src.at("nil");
+    src.at("mixed")->append("named")->set(1);
+    src.at("mixed")->append("")->set(2);
+    src.at("mixed")->append("")->set(3);
+
+    auto pack = Asset::fromData(&src);
+    VE_ASSERT(pack.valid());
+    const Asset* r = pack.root();
+
+    // Empty containers in immutable Asset use Asset::type() (Var::DICT / Var::LIST) directly with null get().
+    VE_ASSERT_EQ(r->find("obj")->type(), Var::DICT);
+    VE_ASSERT(r->find("obj")->get().isNull());
+    VE_ASSERT_EQ(r->find("arr")->type(), Var::LIST);
+    VE_ASSERT(r->find("arr")->get().isNull());
+    VE_ASSERT(r->find("nil")->isNull());
+    VE_ASSERT_EQ(r->find("nil")->type(), Var::NONE);
+    // Non-empty Asset nodes keep clean null own-value.
+    VE_ASSERT(r->find("mixed")->isNull());
+
+    // count("") / children("") return anonymous children only; count() / children() return all.
+    const Asset* mixed = r->find("mixed");
+    VE_ASSERT_EQ(mixed->count(), 3);
+    VE_ASSERT_EQ(mixed->count(""), 2);
+    VE_ASSERT_EQ(mixed->count("named"), 1);
+    VE_ASSERT_EQ(mixed->children().sizeAsInt(), 3);
+    VE_ASSERT_EQ(mixed->children("").sizeAsInt(), 2);
+    VE_ASSERT_EQ(mixed->children("named").sizeAsInt(), 1);
+
+    // Data::fromAsset restores empty containers via reserve without polluting value.
+    Data dst;
+    dst.fromAsset(r);
+    VE_ASSERT(dst.find("obj")->get().isNull() && dst.find("obj")->capacity().second >= 0);
+    VE_ASSERT(dst.find("arr")->get().isNull() && dst.find("arr")->capacity().first >= 0
+              && dst.find("arr")->capacity().second < 0);
+    VE_ASSERT(dst.find("nil")->get().isNull() && dst.find("nil")->capacity().first < 0);
 }

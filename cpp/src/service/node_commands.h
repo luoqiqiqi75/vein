@@ -25,7 +25,7 @@ struct Session : Object
 
     Data*  root = nullptr;
     Data*  current = nullptr;
-    Loop*  event_loop = nullptr;
+    std::shared_ptr<Loop> event_loop;
     SendFn send;
 
     explicit Session(Data* r_d, Data* c_d, SendFn s = {})
@@ -53,6 +53,12 @@ struct Session : Object
         });
     }
 
+    bool hasPendingAsync() const
+    {
+        std::lock_guard<std::mutex> lock(_async->mutex);
+        return _async->pending != 0;
+    }
+
     void waitAsync()
     {
         auto state = _async;
@@ -77,10 +83,6 @@ void runForeground(Command& command);
 
 struct CmdRef { Factory* factory = nullptr; std::string key; };
 VE_API CmdRef resolveCmd(Data* ctx);
-
-// Mutate pipe.contextData() into reply format (erase cmd/params, set code/message).
-// Returns true if reply should be sent; false = accepted.
-VE_API bool finalizeReply(Pipeline& pipe);
 
 using NodeReply = std::function<void(const Data&)>;
 // Executes an already parsed envelope. Foreground requests stay serial on the

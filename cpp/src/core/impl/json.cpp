@@ -135,18 +135,36 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
     const std::string pad  = padding(depth);
     const std::string pad1 = padding(depth + 1);
 
-    auto emitValue = [&]() {
+    auto emitLeaf = [&](bool truncated) {
         const Var v = d->get();
         if (!v.isNull()) {
             varToJson(v, out, options);
-        } else {
-            out += "null";
+            return;
         }
+        if (truncated && !d->empty()) {
+            for (const auto* c : impl::exportChildren(d)) {
+                if (!c) continue;
+                const auto nm = c->name();
+                if (options.auto_ignore && !nm.empty() && nm[0] == '_') continue;
+                out += nm.empty() ? "[]" : "{}";
+                return;
+            }
+        }
+        if constexpr (std::is_same_v<NodeT, Data>) {
+            const auto [cc, nc] = d->capacity();
+            if (nc >= 0) { out += "{}"; return; }
+            if (cc >= 0) { out += "[]"; return; }
+        } else {
+            const Var::Type t = d->type();
+            if (t == Var::DICT) { out += "{}"; return; }
+            if (t == Var::LIST) { out += "[]"; return; }
+        }
+        out += "null";
     };
 
-    // Depth limit reached: own value only, same as tree export
+    // Depth limit reached: own value or container shape only
     if (options.depth >= 0 && currentDepth >= options.depth) {
-        emitValue();
+        emitLeaf(true);
         return;
     }
 
@@ -154,7 +172,7 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
     const int nch = visible_children.sizeAsInt();
 
     if (nch == 0) {
-        emitValue();
+        emitLeaf(false);
         return;
     }
 
@@ -173,8 +191,7 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
     }
 
     const Var self_val = d->get();
-    const bool hasVal = !self_val.isNull()
-        && !((self_val.isDict() || self_val.isList()) && self_val.isEmpty());
+    const bool hasVal = !self_val.isNull();
     out += "{" + nl;
     Strings names;
     Hash<const NodeT*> first_by_name;
@@ -226,37 +243,6 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
     }
 
     out += pad + "}";
-}
-
-// ============================================================================
-// Public stringify API
-// ============================================================================
-
-std::string stringify(const Var& v)
-{
-    std::string out;
-    varToJson(v, out, JsonOpts{});
-    return out;
-}
-
-std::string exportTree(const Data* d, const ExportOpts& opts)
-{
-    if (!d) return "null";
-    std::string out;
-    out.reserve(256);
-    nodeToJsonImpl(d, out, opts, 0, 0);
-    out += opts.tail;
-    return out;
-}
-
-std::string exportTree(const Asset* a, const ExportOpts& opts)
-{
-    if (!a) return "null";
-    std::string out;
-    out.reserve(256);
-    nodeToJsonImpl(a, out, opts, 0, 0);
-    out += opts.tail;
-    return out;
 }
 
 // ============================================================================
@@ -367,12 +353,12 @@ static void domToData(JsonValue&& val, Data* d)
 {
     auto t = val.type().value();
     if (t == simdjson::ondemand::json_type::object) {
-        d->set(Var(Var::DictV{}));
+        d->reserve(0, 0);
         for (auto field : val.get_object()) {
             importObjectField(d, std::string(field.unescaped_key().value()), field.value());
         }
     } else if (t == simdjson::ondemand::json_type::array) {
-        d->set(Var(Var::ListV{}));
+        d->reserve(0);
         for (auto elem : val.get_array()) {
             auto* c = d->append();
             domToData(elem.value(), c);
@@ -383,8 +369,15 @@ static void domToData(JsonValue&& val, Data* d)
 }
 
 // ============================================================================
-// Public parse API
+// Public JSON API (matches json.h order)
 // ============================================================================
+
+std::string stringify(const Var& v)
+{
+    std::string out;
+    varToJson(v, out, JsonOpts{});
+    return out;
+}
 
 Var parse(const std::string& json)
 {
@@ -403,6 +396,26 @@ Var parse(const std::string& json)
         // exception cross the JSON adapter boundary.
         return Var();
     }
+}
+
+std::string exportTree(const Data* d, const ExportOpts& opts)
+{
+    if (!d) return "null";
+    std::string out;
+    out.reserve(256);
+    nodeToJsonImpl(d, out, opts, 0, 0);
+    out += opts.tail;
+    return out;
+}
+
+std::string exportTree(const Asset* a, const ExportOpts& opts)
+{
+    if (!a) return "null";
+    std::string out;
+    out.reserve(256);
+    nodeToJsonImpl(a, out, opts, 0, 0);
+    out += opts.tail;
+    return out;
 }
 
 bool importTree(Data* d, const std::string& json)

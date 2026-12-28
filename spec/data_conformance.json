@@ -129,24 +129,24 @@
     },
     {
       "id": "copy_insert_only_fills_null_values",
-      "description": "Empty strings, lists and dictionaries are non-null. INSERT fills only null targets and adds missing children.",
+      "description": "Non-null scalars (empty string, zero, false) are preserved; lazy empty containers keep null node values and are filled by INSERT along with missing children.",
       "steps": [
-        { "op": "from_native", "path": "src", "value": {"nil": 1, "str": 2, "list": 3, "dict": 4, "added": 5} },
-        { "op": "from_native", "path": "dst", "value": {"nil": null, "str": "", "list": [], "dict": {}} },
+        { "op": "from_native", "path": "src", "value": {"nil": 1, "str": 2, "zero": 3, "flag": 4, "list": 5, "dict": 6, "added": 7} },
+        { "op": "from_native", "path": "dst", "value": {"nil": null, "str": "", "zero": 0, "flag": false, "list": [], "dict": {}} },
         { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_INSERT" },
-        { "op": "expect_to_native", "path": "dst", "expected": {"nil": 1, "str": "", "list": [], "dict": {}, "added": 5} }
+        { "op": "expect_to_native", "path": "dst", "expected": {"nil": 1, "str": "", "zero": 0, "flag": false, "list": 5, "dict": 6, "added": 7} }
       ]
     },
     {
       "id": "copy_replace_includes_null_and_empty_values",
-      "description": "REPLACE writes every source value. Only INSERT and REMOVE affect unmatched children.",
+      "description": "REPLACE writes every source node value; INSERT mirrors child capacity and adds unmatched children; REMOVE drops unmatched children.",
       "steps": [
         { "op": "from_native", "path": "src", "value": {"nil": null, "list": [], "dict": {}, "str": "", "added": 3} },
         { "op": "from_native", "path": "dst", "value": {"nil": 42, "list": 42, "dict": 42, "str": 42, "keep": 7} },
         { "op": "mark_ref", "path": "dst/nil", "ref": "nil" },
         { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_REPLACE" },
         { "op": "expect_same_ref", "path": "dst/nil", "ref": "nil" },
-        { "op": "expect_to_native", "path": "dst", "expected": {"nil": null, "list": [], "dict": {}, "str": "", "keep": 7} },
+        { "op": "expect_to_native", "path": "dst", "expected": {"nil": null, "list": null, "dict": null, "str": "", "keep": 7} },
         { "op": "set", "path": "dst/str", "value": "keep" },
         { "op": "copy", "from": "src", "to": "dst", "flags": "COPY_INSERT" },
         { "op": "expect_get", "path": "dst/str", "expected": "keep" },

@@ -12,6 +12,7 @@
 
 #include "ve/core/var.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -329,12 +330,12 @@ inline bool gzipDecompress(const uint8_t* src, std::size_t len, Bytes& out)
     }
     if (pos + 8 > len) return false;
 
-    // Pre-reserve using trailer ISIZE hint (capped safely to avoid zip-bomb OOM on corrupt headers)
-    uint32_t hint_isize = 0;
+    // ISIZE is untrusted. Bound both the reservation and every output write.
+    constexpr std::size_t maxOutput = 256u * 1024u * 1024u;
+    uint32_t hint_isize;
     std::memcpy(&hint_isize, src + len - 4, 4);
-    if (hint_isize > 0 && hint_isize <= 256u * 1024u * 1024u) {
-        out.reserve(hint_isize);
-    }
+    if (hint_isize > maxOutput) return false;
+    out.reserve(std::min<std::size_t>(hint_isize, 1024u * 1024u));
 
     detail::BitReader br{src + pos, len - pos - 8};
     detail::HuffTable fixed_lit, fixed_dist;
@@ -357,6 +358,7 @@ inline bool gzipDecompress(const uint8_t* src, std::size_t len, Bytes& out)
             br.bit_buf = 0;
             br.bit_cnt = 0;
             const std::size_t old_sz = out.size();
+            if (blen > hint_isize - old_sz) return false;
             out.resize(old_sz + blen);
             if (blen > 0) std::memcpy(out.data() + old_sz, br.data + cur_byte, blen);
             continue;
@@ -443,6 +445,7 @@ inline bool gzipDecompress(const uint8_t* src, std::size_t len, Bytes& out)
             uint16_t sym = 0;
             if (!lit_tab->decode(br, sym)) return false;
             if (sym < 256) {
+                if (out.size() >= hint_isize) return false;
                 out.push_back(static_cast<uint8_t>(sym));
             } else if (sym == 256) {
                 break;
@@ -462,6 +465,7 @@ inline bool gzipDecompress(const uint8_t* src, std::size_t len, Bytes& out)
                 if (match_dist == 0 || match_dist > out.size()) return false;
                 const std::size_t start_off = out.size() - match_dist;
                 const std::size_t old_sz = out.size();
+                if (match_len > hint_isize - old_sz) return false;
                 out.resize(old_sz + match_len);
                 uint8_t* dst = out.data();
                 if (match_dist >= match_len) {

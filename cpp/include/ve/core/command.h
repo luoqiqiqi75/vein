@@ -269,20 +269,15 @@ namespace command {
 
 VE_API Factory& factory();
 
-// Mount an immutable one-line description shard at asset:/ve/factory/{name}/{key}/instruction.
-VE_API bool mountDescription(Factory& f, const std::string& key, const std::string& description);
-
 // Register any callable: plain functions/lambdas are adapted to Proc via
-// convert::parse(F, Proc&) above (Proc-shaped callables pass straight through).
-// An optional description is mounted as immutable Asset metadata under
-// asset:/ve/factory/{name}/{key}/instruction.
+// convert::parse(F, Proc&). Optional description overlays immutable Asset instructions.
 template<typename F>
 inline Data* reg(Factory& f, const std::string& key, F&& fn, const std::string& description = {}, Loop* lr = nullptr)
 {
     Proc p;
     convert::parse(std::forward<F>(fn), p);
     Data* n = f.reg(key, Var::callable(std::move(p)), lr);
-    if (n && !description.empty()) mountDescription(f, key, description);
+    if (n && !description.empty()) n->at("instruction/description")->set(description);
     return n;
 }
 template<typename F>

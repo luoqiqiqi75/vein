@@ -131,13 +131,52 @@ VE_TEST(data_anonymous_children) {
     Data* c2 = root.append("");
 
     VE_ASSERT_EQ(root.count(), 3);
-    VE_ASSERT_EQ(root.count(""), 3);   // count("") = count() = 3
+    VE_ASSERT_EQ(root.count(""), 3);
+    VE_ASSERT_EQ(root.children("").sizeAsInt(), 3);
     VE_ASSERT_EQ(c0->name(), "");
 
     // child("", n) = child(n) — global index
     VE_ASSERT_EQ(root.child("", 0), c0);
     VE_ASSERT_EQ(root.child("", 1), c1);
     VE_ASSERT_EQ(root.child("", 2), c2);
+
+    // Mix named + anonymous: count() returns all, count("") returns anonymous only.
+    Data* named = root.append("named");
+    VE_ASSERT_EQ(root.count(), 4);
+    VE_ASSERT_EQ(root.count(""), 3);
+    VE_ASSERT_EQ(root.count("named"), 1);
+    VE_ASSERT_EQ(root.children().sizeAsInt(), 4);
+    VE_ASSERT_EQ(root.children("").sizeAsInt(), 3);
+    VE_ASSERT_EQ(root.children("named").sizeAsInt(), 1);
+    VE_ASSERT_EQ(root.children("named")[0], named);
+}
+
+VE_TEST(data_lazy_container_reserve_and_persistence) {
+    Data leaf("leaf");
+    VE_ASSERT_EQ(leaf.capacity().first, -1);
+    VE_ASSERT_EQ(leaf.capacity().second, -1);
+    leaf.reserve(-1, -1);
+    VE_ASSERT_EQ(leaf.capacity().first, -1);
+    VE_ASSERT_EQ(leaf.capacity().second, -1);
+
+    Data list("list");
+    list.reserve(8);
+    VE_ASSERT(list.capacity().first >= 8 && list.capacity().second < 0);
+    VE_ASSERT(list.get().isNull());
+    list.append()->set(1);
+    VE_ASSERT(list.capacity().first >= 8 && list.capacity().second < 0);
+    list.clear();
+    VE_ASSERT(list.capacity().first >= 8 && list.capacity().second < 0);
+
+    Data dict("dict");
+    dict.reserve(4, 4);
+    VE_ASSERT(dict.capacity().first >= 4 && dict.capacity().second >= 4);
+    VE_ASSERT(dict.get().isNull());
+    dict.append("a")->set(1);
+    dict.remove("a");
+    VE_ASSERT(dict.capacity().first >= 4 && dict.capacity().second >= 4);
+    dict.clear();
+    VE_ASSERT(dict.capacity().first >= 4 && dict.capacity().second >= 4);
 }
 
 // ============================================================================

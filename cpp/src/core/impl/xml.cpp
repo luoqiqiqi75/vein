@@ -26,7 +26,7 @@ static void nodeToXmlNode(const NodeT* ve_d, pugi::xml_node& xml_node, bool auto
 
     // value as text content
     const Var v = ve_d->get();
-    if (v.type() != Var::NONE && !v.isNull()) {
+    if (!v.isNull()) {
         xml_node.text().set(v.toString().c_str());
     }
 
@@ -41,7 +41,7 @@ static void nodeToXmlNode(const NodeT* ve_d, pugi::xml_node& xml_node, bool auto
         if (!child_name.empty() && child_name[0] == '@') {
             std::string attr_name = child_name.substr(1);
             const Var attr_val = child->get();
-            if (attr_val.type() != Var::NONE && !attr_val.isNull()) {
+            if (!attr_val.isNull()) {
                 xml_node.append_attribute(attr_name.c_str()) = attr_val.toString().c_str();
             }
         } else if (depth != 0) {

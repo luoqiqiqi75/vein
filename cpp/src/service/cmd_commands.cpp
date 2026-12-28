@@ -266,7 +266,8 @@ static Result search(Data* ctx, Data* in, Data* out)
     if (auto r = parseSearchOpts(in, o); r.isError()) return r;
 
     auto* s = ctx->get("_session").as<Session*>();
-    Data* start = o.root.empty() ? s->root : s->root->find(o.root);
+    Data* root = s ? s->root : data::root();
+    Data* start = o.root.empty() ? root : root->find(o.root);
     if (!start) return Result::fail(ERR_NOT_FOUND, "not found: " + o.root);
 
     std::vector<std::string> paths;
@@ -274,7 +275,7 @@ static Result search(Data* ctx, Data* in, Data* out)
     collect(start, o, paths);
 
     Data* matches = out->at("matches");
-    matches->set(Var(Var::ListV{}));
+    matches->reserve(static_cast<int>(paths.size()));
     for (auto& p : paths) matches->append()->set(p);
     out->set("count", static_cast<int64_t>(paths.size()));
     return Result::ok();

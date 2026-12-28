@@ -17,8 +17,8 @@ class Asset;
 
 // --- Data ------------------------------------------------------------------
 //
-// children : Vector<Data*>            flat array, true insertion order
-//            Hash<SmallVector<int>>   name → [indices into vector]
+// children : Vector<Data*>*           flat array, true insertion order (lazy)
+// indices  : Hash<SmallVector<int>>*  name → [indices into vector] (lazy)
 //
 // name  = real child name (no # no /)
 // key   = name | name#N | #N
@@ -84,8 +84,8 @@ public:
 
     Strings childNames() const; // unique non-empty names, insertion order
 
-    // Pre-allocate child storage (used by schema importers and batch builders).
     void reserve(int child_count, int unique_name_count = -1);
+    std::pair<int, int> capacity() const;
 
     // --- child management (by name, no # no /) ---
     // index: 0 = prepend, -1 = append, negative wraps via (index + count + 1)
@@ -317,12 +317,9 @@ public:
 
     template<typename ListT> Data* fromList(const ListT& l)
     {
-        for (std::size_t i = 0; i < l.size(); i++) {
-            set(l.size() - i - 1, l[l.size() - i - 1]);
-        }
-        while (count() > static_cast<int>(l.size())) {
-            erase(count() - 1);
-        }
+        int index = 0;
+        for (const auto& item : l) set(index++, item);
+        while (count() > index) remove(count() - 1);
         return set(get());
     }
     template<typename ListT> Data* fromList(const std::string& path, const ListT& l) { return at(path)->fromList(l); }

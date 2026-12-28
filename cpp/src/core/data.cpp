@@ -15,154 +15,163 @@ struct Data::Private
 {
     using SharedLock = std::shared_lock<std::shared_mutex>;
     using UniqueLock = std::unique_lock<std::shared_mutex>;
+    using Indices    = Hash<SmallVector<int>>;
 
-    Data* parent = nullptr;
+    Data*                     parent = nullptr;
+    mutable std::shared_mutex children_mtx;
+    std::atomic<int>          child_count{0};
+    Vector<Data*>*            children = nullptr;  // all children, true insertion order
+    Indices*                  indices  = nullptr;  // name → [global indices in children]
+    Var                       value;
 
-    struct Children {
-        Hash<SmallVector<int>> indices;   // name → [global indices in datas]
-        Vector<Data*>          datas;     // all children, true insertion order
-
-        void reserve(int child_count, int unique_name_count)
-        {
-            if (child_count > 0) datas.reserve(static_cast<size_t>(child_count));
-            const int hash_cap = unique_name_count >= 0 ? unique_name_count : child_count;
-            if (hash_cap > 0) indices.reserve(static_cast<size_t>(hash_cap));
+    Vector<Data*>* ensureChildren()
+    {
+        if (!children) {
+            children = new Vector<Data*>();
         }
+        return children;
+    }
 
-        int indexOf(const Data* child_data, int guess) const
-        {
-            const int sz = datas.sizeAsInt();
-            if (guess >= 0 && guess < sz && datas.at(guess) == child_data) return guess;
+    Indices* ensureIndices()
+    {
+        ensureChildren();
+        if (!indices) {
+            indices = new Indices();
+        }
+        return indices;
+    }
 
-            if (!child_data->name().empty()) {
-                if (const auto* iv = indices.ptr(child_data->name()); iv) {
+    int indexOfLocked(const Data* child_data, int guess) const
+    {
+        if (!children) return -1;
+        const int sz = children->sizeAsInt();
+        if (guess >= 0 && guess < sz && children->at(guess) == child_data) return guess;
+
+        if (!child_data->name().empty()) {
+            if (indices) {
+                if (const auto* iv = indices->ptr(child_data->name()); iv) {
                     for (const int i : *iv)
-                        if (datas.value(i, nullptr) == child_data) return i;
+                        if (children->value(i, nullptr) == child_data) return i;
                 }
-                return -1;
-            }
-
-            // anonymous: linear scan — use guess for bidirectional expansion
-            if (guess >= 0 && guess < sz) {
-                for (int d = 1; d < sz; ++d) {
-                    const int lo = guess - d;
-                    const int hi = guess + d;
-                    if (lo >= 0 && datas.at(lo) == child_data) return lo;
-                    if (hi < sz && datas.at(hi) == child_data) return hi;
-                    if (lo < 0 && hi >= sz) break;
-                }
-            } else {
-                for (int i = 0; i < sz; ++i)
-                    if (datas.at(i) == child_data) return i;
             }
             return -1;
         }
 
-        std::string keyOf(const Data* child_data, int guess) const
-        {
-            const int gi = indexOf(child_data, guess);
-            if (gi < 0) return "";
-            const auto& nm = child_data->name();
-            if (nm.empty()) return Data::toKey("", gi);
-            const auto* iv = indices.ptr(nm);
-            if (!iv || iv->sizeAsInt() <= 1) return nm;
-            auto it = std::lower_bound(iv->begin(), iv->end(), gi);
-            return Data::toKey(nm, static_cast<int>(it - iv->begin()));
+        // anonymous: linear scan — use guess for bidirectional expansion
+        if (guess >= 0 && guess < sz) {
+            for (int d = 1; d < sz; ++d) {
+                const int lo = guess - d;
+                const int hi = guess + d;
+                if (lo >= 0 && children->at(lo) == child_data) return lo;
+                if (hi < sz && children->at(hi) == child_data) return hi;
+                if (lo < 0 && hi >= sz) break;
+            }
+        } else {
+            for (int i = 0; i < sz; ++i)
+                if (children->at(i) == child_data) return i;
         }
-
-        // shift every recorded index that is >= 'from' by 'delta'
-        void shift(int from, int delta)
-        {
-            for (auto& [_, ivec] : indices)
-                for (auto& idx : ivec)
-                    if (idx >= from) idx += delta;
-        }
-
-        void rebuildIndices()
-        {
-            for (auto& [_, ivec] : indices) {
-                ivec.clear();
-            }
-            const int sz = datas.sizeAsInt();
-            for (int i = 0; i < sz; ++i) {
-                const auto& nm = datas[i]->name();
-                if (!nm.empty()) indices[nm].push_back(i);
-            }
-        }
-
-        int resolveKeyIndex(std::string_view key, char key_sep) const
-        {
-            std::string_view nm;
-            int idx = 0;
-            if (!Data::parseKey(key, nm, idx, key_sep)) return -1;
-            const int sz = datas.sizeAsInt();
-            if (nm.empty()) {
-                if (idx < 0) idx += sz;
-                return (idx >= 0 && idx < sz) ? idx : -1;
-            }
-            if (idx < 0) return -1;
-            const auto* iv = indices.ptr(std::string(nm));
-            if (!iv || idx >= iv->sizeAsInt()) return -1;
-            return (*iv)[idx];
-        }
-
-        bool applyOrder(const Ints& picked)
-        {
-            const int sz = datas.sizeAsInt();
-            if (sz <= 1 || picked.empty()) return false;
-
-            Vector<uint8_t> used(static_cast<size_t>(sz), 0);
-            Datas next;
-            next.reserve(static_cast<size_t>(sz));
-            for (int idx : picked) {
-                if (idx < 0) idx += sz;
-                if (idx < 0 || idx >= sz || used[idx]) continue;
-                used[idx] = 1;
-                next.push_back(datas[idx]);
-            }
-            if (next.empty()) return false;
-            for (int i = 0; i < sz; ++i) {
-                if (!used[i]) next.push_back(datas[i]);
-            }
-            bool changed = false;
-            for (int i = 0; i < sz; ++i) {
-                if (next[i] != datas[i]) { changed = true; break; }
-            }
-            if (!changed) return false;
-            datas = std::move(next);
-            rebuildIndices();
-            return true;
-        }
-    };
-
-    mutable std::shared_mutex children_mtx;
-    std::atomic<int>          child_count{0};
-    Children*                 children = nullptr;
-    Var                       value;
-
-    Children* ensureChildren()
-    {
-        return children ? children : (children = new Children());
+        return -1;
     }
 
-    static void destroyChildren(Children* ch, bool auto_delete)
+    std::string keyOfLocked(const Data* child_data, int guess) const
     {
-        if (!ch) return;
-        for (const auto* c : ch->datas)
-            if (c) { c->_p->parent = nullptr; if (auto_delete) delete c; }
-        delete ch;
+        const int gi = indexOfLocked(child_data, guess);
+        if (gi < 0) return "";
+        const auto& nm = child_data->name();
+        if (nm.empty()) return Data::toKey("", gi);
+        const auto* iv = indices ? indices->ptr(nm) : nullptr;
+        if (!iv || iv->sizeAsInt() <= 1) return nm;
+        auto it = std::lower_bound(iv->begin(), iv->end(), gi);
+        return Data::toKey(nm, static_cast<int>(it - iv->begin()));
     }
 
-    void clearChildren(bool auto_delete)
+    // shift every recorded index that is >= 'from' by 'delta'
+    void shiftLocked(int from, int delta)
     {
-        Children* ch = nullptr;
+        if (!indices) return;
+        for (auto& [_, ivec] : *indices)
+            for (auto& idx : ivec)
+                if (idx >= from) idx += delta;
+    }
+
+    void rebuildIndicesLocked()
+    {
+        if (!indices) return;
+        for (auto& [_, ivec] : *indices) {
+            ivec.clear();
+        }
+        if (!children) return;
+        const int sz = children->sizeAsInt();
+        for (int i = 0; i < sz; ++i) {
+            const auto& nm = (*children)[i]->name();
+            if (!nm.empty()) (*indices)[nm].push_back(i);
+        }
+    }
+
+    int resolveKeyIndexLocked(std::string_view key, char key_sep) const
+    {
+        if (!children) return -1;
+        std::string_view nm;
+        int idx = 0;
+        if (!Data::parseKey(key, nm, idx, key_sep)) return -1;
+        const int sz = children->sizeAsInt();
+        if (nm.empty()) {
+            if (idx < 0) idx += sz;
+            return (idx >= 0 && idx < sz) ? idx : -1;
+        }
+        if (idx < 0 || !indices) return -1;
+        const auto* iv = indices->ptr(std::string(nm));
+        if (!iv || idx >= iv->sizeAsInt()) return -1;
+        return (*iv)[idx];
+    }
+
+    bool applyOrderLocked(const Ints& picked)
+    {
+        if (!children) return false;
+        const int sz = children->sizeAsInt();
+        if (sz <= 1 || picked.empty()) return false;
+
+        Vector<uint8_t> used(static_cast<size_t>(sz), 0);
+        Datas next;
+        next.reserve(static_cast<size_t>(sz));
+        for (int idx : picked) {
+            if (idx < 0) idx += sz;
+            if (idx < 0 || idx >= sz || used[idx]) continue;
+            used[idx] = 1;
+            next.push_back((*children)[idx]);
+        }
+        if (next.empty()) return false;
+        for (int i = 0; i < sz; ++i) {
+            if (!used[i]) next.push_back((*children)[i]);
+        }
+        bool changed = false;
+        for (int i = 0; i < sz; ++i) {
+            if (next[i] != (*children)[i]) { changed = true; break; }
+        }
+        if (!changed) return false;
+        *children = std::move(next);
+        rebuildIndicesLocked();
+        return true;
+    }
+
+    void destroyAll()
+    {
+        Vector<Data*>* ch  = nullptr;
+        Indices*       idx = nullptr;
         {
             UniqueLock lk(children_mtx);
             ch = children;
+            idx = indices;
             children = nullptr;
+            indices = nullptr;
             child_count.store(0, std::memory_order_release);
         }
-        destroyChildren(ch, auto_delete);
+        if (ch) {
+            for (const auto* c : *ch)
+                if (c) { c->_p->parent = nullptr; delete c; }
+            delete ch;
+        }
+        delete idx;
     }
 };
 
@@ -175,7 +184,39 @@ static_assert(sizeof(Data) == sizeof(Object) + sizeof(std::unique_ptr<void*>),
 // ============================================================================
 
 Data::Data(const std::string& name) : Object(name), _p(std::make_unique<Private>()) {}
-Data::~Data() { _p->clearChildren(true); }
+Data::~Data() { _p->destroyAll(); }
+
+// ============================================================================
+// Data — value (set / update)
+// ============================================================================
+
+Data* Data::set(const Var& v)
+{
+    Var old = _p->value.exchangeConcurrent(Var(v));
+    trigger<DATA_CHANGED>(v, std::move(old));
+    if (isWatching()) activate(DATA_CHANGED, this);
+    return this;
+}
+
+Data* Data::set(Var&& v)
+{
+    const bool notify = !isSilent() && hasConnection(DATA_CHANGED);
+    Var cur;
+    if (notify) cur = v;
+    Var old = _p->value.exchangeConcurrent(std::move(v));
+    if (notify) trigger(DATA_CHANGED, Var(Var::ListV{std::move(cur), std::move(old)}));
+    if (isWatching()) activate(DATA_CHANGED, this);
+    return this;
+}
+
+bool Data::update(const Var& v)
+{
+    Var old(v);
+    if (!_p->value.updateConcurrent(old)) return false;
+    trigger<DATA_CHANGED>(v, std::move(old));
+    if (isWatching()) activate(DATA_CHANGED, this);
+    return true;
+}
 
 // ============================================================================
 // Data — tree navigation
@@ -191,19 +232,19 @@ Data* Data::child(int index) const
 {
     Private::SharedLock lk(_p->children_mtx);
     if (!_p->children) return nullptr;
-    const int sz = _p->children->datas.sizeAsInt();
+    const int sz = _p->children->sizeAsInt();
     if (index < 0) index += sz;
     if (index < 0 || index >= sz) return nullptr;
-    return _p->children->datas.at(index);
+    return _p->children->at(index);
 }
 
 Data* Data::child(const std::string& name, int overlap) const
 {
     if (name.empty()) return child(overlap);
     Private::SharedLock lk(_p->children_mtx);
-    if (!_p->children || overlap < 0) return nullptr;
-    if (const auto* iv = _p->children->indices.ptr(name); iv) {
-        return _p->children->datas.value((*iv).value(overlap, -1), nullptr);
+    if (!_p->children || !_p->indices || overlap < 0) return nullptr;
+    if (const auto* iv = _p->indices->ptr(name); iv) {
+        return _p->children->value((*iv).value(overlap, -1), nullptr);
     }
     return nullptr;
 }
@@ -212,7 +253,7 @@ int Data::indexOf(const Data* child_d, int guess) const
 {
     if (!child_d) return -1;
     Private::SharedLock lk(_p->children_mtx);
-    return _p->children ? _p->children->indexOf(child_d, guess) : -1;
+    return _p->indexOfLocked(child_d, guess);
 }
 
 int Data::count() const
@@ -222,10 +263,18 @@ int Data::count() const
 
 int Data::count(const std::string& name) const
 {
-    if (name.empty()) return count();
     Private::SharedLock lk(_p->children_mtx);
     if (!_p->children) return 0;
-    if (const auto* iv = _p->children->indices.ptr(name)) return iv->sizeAsInt();
+    if (name.empty()) {
+        if (!_p->indices) return _p->children->sizeAsInt();
+        int n = 0;
+        for (const auto* c : *_p->children) {
+            if (c && c->name().empty()) ++n;
+        }
+        return n;
+    }
+    if (!_p->indices) return 0;
+    if (const auto* iv = _p->indices->ptr(name)) return iv->sizeAsInt();
     return 0;
 }
 
@@ -233,14 +282,14 @@ Vector<Data*> Data::children() const
 {
     Private::SharedLock lk(_p->children_mtx);
     if (!_p->children) return {};
-    return _p->children->datas;
+    return *_p->children;
 }
 
 Vector<Data*> Data::children(int offset, int limit) const
 {
     Private::SharedLock lk(_p->children_mtx);
     if (!_p->children || limit == 0) return {};
-    const auto& datas = _p->children->datas;
+    const auto& datas = *_p->children;
     const int total = datas.sizeAsInt();
     if (offset < 0) offset += total;
     if (offset < 0 || offset >= total) return {};
@@ -253,14 +302,22 @@ Vector<Data*> Data::children(int offset, int limit) const
 
 Vector<Data*> Data::children(const std::string& name) const
 {
-    if (name.empty()) return children();
     Private::SharedLock lk(_p->children_mtx);
     if (!_p->children) return {};
+    if (name.empty()) {
+        if (!_p->indices) return *_p->children;
+        Vector<Data*> out;
+        for (auto* c : *_p->children) {
+            if (c && c->name().empty()) out.push_back(c);
+        }
+        return out;
+    }
+    if (!_p->indices) return {};
     Vector<Data*> out;
-    if (const auto* iv = _p->children->indices.ptr(name); iv) {
+    if (const auto* iv = _p->indices->ptr(name); iv) {
         out.reserve(iv->size());
         for (const int i : *iv)
-            out.push_back(_p->children->datas.value(i, nullptr));
+            out.push_back(_p->children->value(i, nullptr));
     }
     return out;
 }
@@ -269,16 +326,16 @@ Data::ChildEntries Data::childEntries(int offset, int limit) const
 {
     Private::SharedLock lk(_p->children_mtx);
     if (!_p->children || limit == 0) return {};
-    const auto& ch = *_p->children;
-    const int total = ch.datas.sizeAsInt();
+    const auto& datas = *_p->children;
+    const int total = datas.sizeAsInt();
     if (offset < 0) offset += total;
     if (offset < 0 || offset >= total) return {};
     const int end = (limit < 0 || limit > total - offset) ? total : offset + limit;
     ChildEntries out;
     out.reserve(static_cast<size_t>(end - offset));
     for (int i = offset; i < end; ++i) {
-        Data* c = ch.datas.at(i);
-        out.push_back({c, c ? ch.keyOf(c, i) : std::string()});
+        Data* c = datas.at(i);
+        out.push_back({c, c ? _p->keyOfLocked(c, i) : std::string()});
     }
     return out;
 }
@@ -286,11 +343,11 @@ Data::ChildEntries Data::childEntries(int offset, int limit) const
 Strings Data::childNames() const
 {
     Private::SharedLock lk(_p->children_mtx);
-    if (!_p->children) return {};
+    if (!_p->children || !_p->indices) return {};
     Strings out;
     Hash<char> seen;
-    seen.reserve(_p->children->indices.size());
-    for (const auto* n : _p->children->datas) {
+    seen.reserve(_p->indices->size());
+    for (const auto* n : *_p->children) {
         auto& nm = n->name();
         if (!nm.empty() && !seen.count(nm)) {
             seen[nm] = 0;
@@ -300,11 +357,28 @@ Strings Data::childNames() const
     return out;
 }
 
+// Lazily allocate child storage: child_count >= 0 allocates children,
+// unique_name_count >= 0 also allocates indices; both < 0 is a no-op.
 void Data::reserve(int child_count, int unique_name_count)
 {
-    if (child_count <= 0 && unique_name_count <= 0) return;
+    if (child_count < 0 && unique_name_count < 0) return;
     Private::UniqueLock lk(_p->children_mtx);
-    _p->ensureChildren()->reserve(child_count, unique_name_count);
+    auto* datas = _p->ensureChildren();
+    if (child_count > 0) datas->reserve(static_cast<size_t>(child_count));
+    if (unique_name_count >= 0) {
+        auto* idx = _p->ensureIndices();
+        if (unique_name_count > 0) idx->reserve(static_cast<size_t>(unique_name_count));
+    }
+}
+
+// Returns {children capacity, indices bucket_count}; -1 means not yet lazily allocated.
+std::pair<int, int> Data::capacity() const
+{
+    Private::SharedLock lk(_p->children_mtx);
+    return {
+        _p->children ? static_cast<int>(_p->children->capacity()) : -1,
+        _p->indices  ? static_cast<int>(_p->indices->bucket_count()) : -1,
+    };
 }
 
 // ============================================================================
@@ -325,8 +399,7 @@ bool Data::insert(Data* child, int index)
     std::string key;
     {
         Private::UniqueLock lk(_p->children_mtx);
-        auto* ch = _p->ensureChildren();
-        int sz = ch->datas.sizeAsInt();
+        const int sz = _p->children ? _p->children->sizeAsInt() : 0;
 
         // resolve negative index: -1 → append, -2 → before last, ...
         if (index < 0) index += sz + 1;
@@ -335,23 +408,24 @@ bool Data::insert(Data* child, int index)
             return false;
         }
 
+        auto* datas = _p->ensureChildren();
         auto& nm = child->name();
         int oi = -1; // overlap index within same-name group (-1 = sole)
 
         if (index == sz) {
             // append — fast path, no shift needed
-            ch->datas.push_back(child);
+            datas->push_back(child);
             if (!nm.empty()) {
-                auto& iv = ch->indices[nm];
+                auto& iv = (*_p->ensureIndices())[nm];
                 iv.push_back(sz);
                 if (iv.sizeAsInt() > 1) oi = iv.sizeAsInt() - 1;
             }
         } else {
             // insert at position — shift existing indices
-            ch->shift(index, +1);
-            ch->datas.insert(ch->datas.begin() + index, child);
+            _p->shiftLocked(index, +1);
+            datas->insert(datas->begin() + index, child);
             if (!nm.empty()) {
-                auto& iv = ch->indices[nm];
+                auto& iv = (*_p->ensureIndices())[nm];
                 auto it = std::lower_bound(iv.begin(), iv.end(), index);
                 oi = static_cast<int>(it - iv.begin());
                 iv.insert(it, index);
@@ -359,7 +433,7 @@ bool Data::insert(Data* child, int index)
             }
         }
         child->_p->parent = this;
-        _p->child_count.store(ch->datas.sizeAsInt(), std::memory_order_release);
+        _p->child_count.store(datas->sizeAsInt(), std::memory_order_release);
 
         // build key (index already known — no indexOf needed)
         key = toKey(nm, nm.empty() ? index : oi);
@@ -393,8 +467,7 @@ bool Data::insert(const Datas& children, int index)
     int batch = 0;
     {
         Private::UniqueLock lk(_p->children_mtx);
-        auto* ch = _p->ensureChildren();
-        int sz    = ch->datas.sizeAsInt();
+        const int sz = _p->children ? _p->children->sizeAsInt() : 0;
         batch = static_cast<int>(children.size());
 
         // resolve negative index
@@ -404,11 +477,13 @@ bool Data::insert(const Datas& children, int index)
             return false;
         }
 
+        auto* datas = _p->ensureChildren();
+
         // shift existing indices >= pos by batch size (once!)
-        if (index < sz) ch->shift(index, +batch);
+        if (index < sz) _p->shiftLocked(index, +batch);
 
         // bulk-insert into flat vector
-        ch->datas.insert(ch->datas.begin() + index, children.begin(), children.end());
+        datas->insert(datas->begin() + index, children.begin(), children.end());
 
         // update indices + parent for each child in the batch
         int firstOI = -1; // overlap index for first child
@@ -417,14 +492,14 @@ bool Data::insert(const Datas& children, int index)
             int   gi = index + i;
             c->_p->parent = this;
             if (!c->name().empty()) {
-                auto& iv = ch->indices[c->name()];
+                auto& iv = (*_p->ensureIndices())[c->name()];
                 auto  it = std::lower_bound(iv.begin(), iv.end(), gi);
                 if (i == 0) firstOI = static_cast<int>(it - iv.begin());
                 iv.insert(it, gi);
                 if (i == 0 && iv.sizeAsInt() <= 1) firstOI = -1;
             }
         }
-        _p->child_count.store(ch->datas.sizeAsInt(), std::memory_order_release);
+        _p->child_count.store(datas->sizeAsInt(), std::memory_order_release);
 
         // build firstKey (index already known)
         auto& nm = children[0]->name();
@@ -468,23 +543,23 @@ Data* Data::take(Data* child)
 
         if (nm.empty()) {
             // anonymous: linear scan (only way without extra indexing)
-            for (int i = 0; i < _p->children->datas.sizeAsInt(); ++i) {
-                if (_p->children->datas.at(i) == child) { pos = i; break; }
+            for (int i = 0; i < _p->children->sizeAsInt(); ++i) {
+                if (_p->children->at(i) == child) { pos = i; break; }
             }
-        } else {
+        } else if (_p->indices) {
             // named: one-pass → find pos + overlap index + erase from indices
-            auto it = _p->children->indices.find(nm);
-            if (it != _p->children->indices.end()) {
+            auto it = _p->indices->find(nm);
+            if (it != _p->indices->end()) {
                 auto& ivec = it->second;
                 for (uint32_t j = 0; j < ivec.size(); ++j) {
-                    if (_p->children->datas.value(ivec[j], nullptr) == child) {
+                    if (_p->children->value(ivec[j], nullptr) == child) {
                         pos = ivec[j];
                         if (ivec.sizeAsInt() > 1) oi = static_cast<int>(j);
                         ivec.erase(j);
                         break;
                     }
                 }
-                if (ivec.empty()) _p->children->indices.erase(it);
+                if (ivec.empty()) _p->indices->erase(it);
             }
         }
 
@@ -494,11 +569,11 @@ Data* Data::take(Data* child)
         key = nm.empty() ? toKey("", pos) : toKey(nm, oi);
 
         // remove from flat vector + shift remaining indices
-        _p->children->datas.erase(_p->children->datas.begin() + pos);
-        _p->children->shift(pos, -1);
+        _p->children->erase(_p->children->begin() + pos);
+        _p->shiftLocked(pos, -1);
 
         child->_p->parent = nullptr;
-        _p->child_count.store(_p->children->datas.sizeAsInt(), std::memory_order_release);
+        _p->child_count.store(_p->children->sizeAsInt(), std::memory_order_release);
     }
 
     trigger<DATA_REMOVED>(key, 0);
@@ -528,20 +603,19 @@ bool Data::reorder(int from, int to)
     {
         Private::UniqueLock lk(_p->children_mtx);
         if (!_p->children) return false;
-        auto& ch = *_p->children;
-        const int sz = ch.datas.sizeAsInt();
+        auto& v = *_p->children;
+        const int sz = v.sizeAsInt();
         if (sz <= 1) return false;
         if (from < 0) from += sz;
         if (to < 0) to += sz;
         if (from < 0 || from >= sz || to < 0 || to >= sz || from == to) return false;
 
-        auto& v = ch.datas;
         if (from < to) {
             std::rotate(v.begin() + from, v.begin() + from + 1, v.begin() + to + 1);
         } else {
             std::rotate(v.begin() + to, v.begin() + from, v.begin() + from + 1);
         }
-        ch.rebuildIndices();
+        _p->rebuildIndicesLocked();
     }
 
     trigger<DATA_REORDERED>();
@@ -553,7 +627,7 @@ bool Data::reorder(const Ints& indices)
 {
     {
         Private::UniqueLock lk(_p->children_mtx);
-        if (!_p->children || !_p->children->applyOrder(indices)) return false;
+        if (!_p->applyOrderLocked(indices)) return false;
     }
 
     trigger<DATA_REORDERED>();
@@ -566,15 +640,14 @@ bool Data::reorder(const Strings& keys, char key_sep)
     {
         Private::UniqueLock lk(_p->children_mtx);
         if (!_p->children || keys.empty()) return false;
-        auto& ch = *_p->children;
-        if (ch.datas.sizeAsInt() <= 1) return false;
+        if (_p->children->sizeAsInt() <= 1) return false;
         Ints picked;
         picked.reserve(keys.size());
         for (const auto& k : keys) {
-            const int idx = ch.resolveKeyIndex(k, key_sep);
+            const int idx = _p->resolveKeyIndexLocked(k, key_sep);
             if (idx >= 0) picked.push_back(idx);
         }
-        if (!ch.applyOrder(picked)) return false;
+        if (!_p->applyOrderLocked(picked)) return false;
     }
 
     trigger<DATA_REORDERED>();
@@ -587,16 +660,15 @@ bool Data::reorder(const Datas& children)
     {
         Private::UniqueLock lk(_p->children_mtx);
         if (!_p->children || children.empty()) return false;
-        auto& ch = *_p->children;
-        if (ch.datas.sizeAsInt() <= 1) return false;
+        if (_p->children->sizeAsInt() <= 1) return false;
         Ints picked;
         picked.reserve(children.size());
         for (const auto* c : children) {
             if (!c) continue;
-            const int idx = ch.indexOf(c, -1);
+            const int idx = _p->indexOfLocked(c, -1);
             if (idx >= 0) picked.push_back(idx);
         }
-        if (!ch.applyOrder(picked)) return false;
+        if (!_p->applyOrderLocked(picked)) return false;
     }
 
     trigger<DATA_REORDERED>();
@@ -606,17 +678,22 @@ bool Data::reorder(const Datas& children)
 
 void Data::clear(bool auto_delete)
 {
-    Private::Children* ch = nullptr;
-    int cnt = 0;
+    Datas detached;
     {
         Private::UniqueLock lk(_p->children_mtx);
-        if (!_p->children) return;
-        ch = _p->children;
-        cnt = ch->datas.sizeAsInt();
-        _p->children = nullptr;
+        if (!_p->children || _p->children->empty()) return;
+        detached = *_p->children;
+        _p->children->clear();
+        if (_p->indices) _p->indices->clear();
         _p->child_count.store(0, std::memory_order_release);
     }
-    Private::destroyChildren(ch, auto_delete);
+    const int cnt = detached.sizeAsInt();
+    for (Data* c : detached) {
+        if (c) {
+            c->_p->parent = nullptr;
+            if (auto_delete) delete c;
+        }
+    }
     if (cnt > 0) {
         trigger<DATA_REMOVED>(std::string("#0"), cnt - 1);
         if (isWatching()) activate(DATA_REMOVED, this);
@@ -645,26 +722,30 @@ void Data::copy(const Data* other, int copy_flags, int depth)
 {
     if (!other || other == this) return;
 
+    const bool do_insert  = flags::get(copy_flags, COPY_INSERT);
+    const bool do_remove  = flags::get(copy_flags, COPY_REMOVE);
+    const bool do_replace = flags::get(copy_flags, COPY_REPLACE);
+    const bool do_update  = flags::get(copy_flags, COPY_UPDATE);
+
     if (depth != 0) {
         // 1. remove children whose key does not exist in other
-        if (flags::get(copy_flags, COPY_REMOVE))
+        if (do_remove)
             forEachKeyed(children(), [&](Data* d, const std::string& name, int overlap, int index) {
                 // A named child at position i does not own the anonymous key #i.
                 const auto* match = name.empty() ? other->child(index) : other->child(name, overlap);
                 if (!match || (name.empty() && !match->name().empty())) remove(d);
             });
 
-        // 2. each child of other lands on the data at its key — named n#k → the k-th
-        //    child named n, anonymous #i → the i-th child whatever its name — and is
-        //    copied recursively; an unresolved key is appended first (COPY_INSERT)
-        const auto other_children = other->children();
-        if (flags::get(copy_flags, COPY_INSERT) && other_children.sizeAsInt() > count()) {
-            reserve(other_children.sizeAsInt());
+        // 2. reserve matching capacity when inserting, then copy children recursively
+        if (do_insert) {
+            const auto [cc, nc] = other->capacity();
+            reserve(cc, nc);
         }
+        const auto other_children = other->children();
         forEachKeyed(other_children, [&, next = depth > 0 ? depth - 1 : -1] (Data* s, const std::string& name, int overlap, int index) {
             auto* d = name.empty() ? child(index) : child(name, overlap);
             if (!d) {
-                if (!flags::get(copy_flags, COPY_INSERT)) return;
+                if (!do_insert) return;
                 d = append(name);
                 if (!d) return;
             }
@@ -673,8 +754,8 @@ void Data::copy(const Data* other, int copy_flags, int depth)
     }
 
     // 3. Replace the node's own value independently of child insertion/removal.
-    if (flags::get(copy_flags, COPY_REPLACE) || get().isNull()) {
-        if (flags::get(copy_flags, COPY_UPDATE)) {
+    if (do_replace || get().isNull()) {
+        if (do_update) {
             update(other->get());
         } else {
             set(other->get());
@@ -690,37 +771,7 @@ std::string Data::keyOf(const Data* child, int guess) const
 {
     if (!child) return "";
     Private::SharedLock lk(_p->children_mtx);
-    return _p->children ? _p->children->keyOf(child, guess) : "";
-}
-
-// ============================================================================
-// Data — container interface (iterators)
-// ============================================================================
-
-Data::ChildIterator Data::begin() const
-{
-    if (!_p->children || _p->children->datas.empty()) return ChildIterator(nullptr);
-    return ChildIterator(_p->children->datas.data());
-}
-
-Data::ChildIterator Data::end() const
-{
-    if (!_p->children || _p->children->datas.empty()) return ChildIterator(nullptr);
-    auto& v = _p->children->datas;
-    return ChildIterator(v.data() + v.size());
-}
-
-Data::ReverseChildIterator Data::rbegin() const
-{
-    if (!_p->children || _p->children->datas.empty()) return ReverseChildIterator(nullptr);
-    auto& v = _p->children->datas;
-    return ReverseChildIterator(v.data() + v.size());
-}
-
-Data::ReverseChildIterator Data::rend() const
-{
-    if (!_p->children || _p->children->datas.empty()) return ReverseChildIterator(nullptr);
-    return ReverseChildIterator(_p->children->datas.data());
+    return _p->keyOfLocked(child, guess);
 }
 
 // ============================================================================
@@ -743,6 +794,7 @@ Data* Data::atKey(int index)
 
 Data* Data::atKey(std::string_view name, int overlap)
 {
+    if (name.empty()) return atKey(overlap);
     if (Data* c = const_cast<const Data*>(this)->atKey(name, overlap)) return c;
 
     if (overlap < 0) return nullptr;
@@ -793,22 +845,38 @@ bool Data::erase(const std::string& path, bool auto_delete)
 }
 
 // ============================================================================
-// Data — signal bubbling (activate)
+// Data — container interface (iterators)
 // ============================================================================
 
-void Data::activate(SignalT signal, Data* source)
+Data::ChildIterator Data::begin() const
 {
-    if (isSilent()) return;  // silent: suppress emission + stop bubbling
-
-    // Trigger DATA_ACTIVATED on this node with (signal, source)
-    trigger<DATA_ACTIVATED>(Var::ListV{signal, static_cast<void*>(source)});
-
-    // Bubble up to parent only if parent is watching
-    if (auto* p = parent()) {
-        if (p->isWatching())
-            p->activate(signal, source);
-    }
+    if (!_p->children || _p->children->empty()) return ChildIterator(nullptr);
+    return ChildIterator(_p->children->data());
 }
+
+Data::ChildIterator Data::end() const
+{
+    if (!_p->children || _p->children->empty()) return ChildIterator(nullptr);
+    auto& v = *_p->children;
+    return ChildIterator(v.data() + v.size());
+}
+
+Data::ReverseChildIterator Data::rbegin() const
+{
+    if (!_p->children || _p->children->empty()) return ReverseChildIterator(nullptr);
+    auto& v = *_p->children;
+    return ReverseChildIterator(v.data() + v.size());
+}
+
+Data::ReverseChildIterator Data::rend() const
+{
+    if (!_p->children || _p->children->empty()) return ReverseChildIterator(nullptr);
+    return ReverseChildIterator(_p->children->data());
+}
+
+// ============================================================================
+// Data — flags & signal bubbling (watchAll / silentAll / activate)
+// ============================================================================
 
 void Data::watchAll(bool on, int depth)
 {
@@ -826,59 +894,18 @@ void Data::silentAll(bool on, int depth)
     for (auto* c : *this) c->silentAll(on, next);
 }
 
-// ============================================================================
-// Data — value operations
-// ============================================================================
-
-Var Data::value() const { return _p->value.loadConcurrent(); }
-
-bool Data::getBool(bool def) const { return _p->value.loadConcurrent(def); }
-int Data::getInt(int def) const { return _p->value.loadConcurrent(def); }
-int64_t Data::getInt64(int64_t def) const { return _p->value.loadConcurrent(def); }
-double Data::getDouble(double def) const { return _p->value.loadConcurrent(def); }
-std::string Data::getString(const std::string& def) const  { return value().toString(def); }
-
-Data* Data::set(const Var& v)
+void Data::activate(SignalT signal, Data* source)
 {
-    Var old = _p->value.exchangeConcurrent(Var(v));
-    trigger<DATA_CHANGED>(v, std::move(old));
-    if (isWatching()) activate(DATA_CHANGED, this);
-    return this;
-}
+    if (isSilent()) return;  // silent: suppress emission + stop bubbling
 
-Data* Data::set(Var&& v)
-{
-    const bool notify = !isSilent() && hasConnection(DATA_CHANGED);
-    Var cur;
-    if (notify) cur = v;
-    Var old = _p->value.exchangeConcurrent(std::move(v));
-    if (notify) trigger(DATA_CHANGED, Var(Var::ListV{std::move(cur), std::move(old)}));
-    if (isWatching()) activate(DATA_CHANGED, this);
-    return this;
-}
+    // Trigger DATA_ACTIVATED on this node with (signal, source)
+    trigger<DATA_ACTIVATED>(Var::ListV{signal, static_cast<void*>(source)});
 
-bool Data::update(const Var& v)
-{
-    Var old(v);
-    if (!_p->value.updateConcurrent(old)) return false;
-    trigger<DATA_CHANGED>(v, std::move(old));
-    if (isWatching()) activate(DATA_CHANGED, this);
-    return true;
-}
-
-// ============================================================================
-// Data — global data tree
-// ============================================================================
-
-namespace data {
-
-Data* root() { static auto* s = new Data(); return s; }
-
-}
-
-Data* d(const std::string& path, bool auto_create)
-{
-    return auto_create ? data::root()->at(path) : data::root()->find(path);
+    // Bubble up to parent only if parent is watching
+    if (auto* p = parent()) {
+        if (p->isWatching())
+            p->activate(signal, source);
+    }
 }
 
 // ============================================================================
@@ -944,6 +971,33 @@ static std::string dumpImpl(const Data* n, bool color, int depth, int indent, in
 std::string Data::dump(int depth, int indent, int tree, bool color) const
 {
     return dumpImpl(this, color, depth, indent, tree);
+}
+
+// ============================================================================
+// Data — typed getters & value()
+// ============================================================================
+
+bool Data::getBool(bool def) const { return _p->value.loadConcurrent(def); }
+int Data::getInt(int def) const { return _p->value.loadConcurrent(def); }
+int64_t Data::getInt64(int64_t def) const { return _p->value.loadConcurrent(def); }
+double Data::getDouble(double def) const { return _p->value.loadConcurrent(def); }
+std::string Data::getString(const std::string& def) const  { return value().toString(def); }
+
+Var Data::value() const { return _p->value.loadConcurrent(); }
+
+// ============================================================================
+// Data — global data tree
+// ============================================================================
+
+namespace data {
+
+Data* root() { static auto* s = new Data(); return s; }
+
+}
+
+Data* d(const std::string& path, bool auto_create)
+{
+    return auto_create ? data::root()->at(path) : data::root()->find(path);
 }
 
 } // namespace ve

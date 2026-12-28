@@ -274,7 +274,7 @@ VE_TEST(data_dispatch_set_replaces_values_and_push_merges_children) {
     };
 
     Data* target = root.at("target");
-    for (std::string value : {"null", R"("")", "[]", "{}", "false", "0",
+    for (std::string value : {"null", R"("")", "[]", "false", "0",
                               R"([1,2,null,{"_key":"x"},["y"]])"}) {
         target->set(42);
         execute(R"({"op":"set","params":{"path":"target","value":)" + value + "}}");
@@ -287,13 +287,27 @@ VE_TEST(data_dispatch_set_replaces_values_and_push_merges_children) {
         VE_ASSERT(data.value("value") == expected);
     }
 
+    // Empty object {} sets a clean null own-value with DICT container shape (pull -> {}).
+    {
+        Data* obj_target = root.at("empty_obj");
+        obj_target->set(42);
+        execute(R"({"op":"set","params":{"path":"empty_obj","value":{}}})");
+        VE_ASSERT(obj_target->empty() && obj_target->get().isNull());
+        VE_ASSERT(obj_target->capacity().second >= 0);
+        auto pull_reply = execute(R"({"op":"pull","params":{"path":"empty_obj"}})");
+        const Var pulled = pull_reply.toDict().value("data").toDict().value("tree");
+        VE_ASSERT(pulled.isDict() && pulled.isEmpty());
+    }
+
     execute(R"({"op":"push","params":{"path":"target","tree":{"x":42,"keep":7}}})");
     execute(R"({"op":"set","params":{"path":"target","value":{"x":null,"added":[]}}})");
     VE_ASSERT(target->find("x") && target->get("x").isNull());
-    VE_ASSERT(target->get("added").isList());
+    VE_ASSERT(target->find("added") && target->get("added").isNull()
+              && target->find("added")->capacity().first >= 0 && target->find("added")->capacity().second < 0);
     VE_ASSERT_EQ(target->get("keep").toInt(), 7);
     execute(R"({"op":"push","params":{"path":"target","tree":{"x":{}},"remove":true}})");
-    VE_ASSERT(target->get("x").isDict());
+    VE_ASSERT(target->find("x") && target->get("x").isNull()
+              && target->find("x")->capacity().second >= 0);
     VE_ASSERT(!target->find("keep") && !target->find("added"));
     execute(R"({"op":"push","params":{"path":"items","tree":[1,2]}})");
     VE_ASSERT_EQ(root.find("items")->count(), 2);
@@ -902,8 +916,8 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
     root.set("sensor/temp", 20);
     root.set("sensor/deep/x", 1);
 
-    EventLoop connLoop("test.sub.conn");
-    VE_ASSERT(connLoop.start());
+    auto connLoop = std::make_shared<EventLoop>("test.sub.conn");
+    VE_ASSERT(connLoop->start());
 
     std::mutex mtx;
     std::condition_variable cv;
@@ -913,7 +927,7 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
 
     {
         auto session = std::make_shared<service::Session>(&root, &root, [&](const Var& ev) {
-            if (loop::current() != &connLoop || std::this_thread::get_id() == publisherTid) {
+            if (loop::current() != connLoop.get() || std::this_thread::get_id() == publisherTid) {
                 wrongThread.store(true, std::memory_order_relaxed);
             }
             {
@@ -922,7 +936,7 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
             }
             cv.notify_all();
         });
-        session->event_loop = &connLoop;
+        session->event_loop = connLoop;
 
         // Subscribe to leaf value
         {
@@ -973,12 +987,83 @@ VE_TEST(data_dispatch_subscribe_async_offload_and_direct_var) {
     root.set("sensor/temp", 99);
     std::promise<void> flush;
     auto fut = flush.get_future();
-    connLoop.post([&] { flush.set_value(); });
+    connLoop->post([&] { flush.set_value(); });
     VE_ASSERT(fut.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
     {
         std::lock_guard<std::mutex> lk(mtx);
         VE_ASSERT_EQ(events.size(), before);
     }
 
-    connLoop.stop();
+    connLoop->stop();
+}
+
+VE_TEST(data_dispatch_invalid_write_paths_and_positive_results)
+{
+    Data root;
+    auto session = std::make_shared<service::Session>(&root, &root);
+    for (const char* op : {"set", "push"}) {
+        Pipeline pipe;
+        pipe.contextData()->set("op", op);
+        auto* params = pipe.contextData()->at("params");
+        params->set("path", "bad#abc");
+        params->set("value", 1);
+        params->set("tree", 2);
+        runEnvelope(session, pipe);
+        VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(), int(service::ERR_INVALID));
+        VE_ASSERT(root.empty());
+    }
+    command::reg("_test.queued", [](Data*, Data* out) {
+        out->set("seq", 17);
+        return Result::accept(9, "queued");
+    });
+    Pipeline pipe;
+    pipe.contextData()->set("id", 12);
+    pipe.contextData()->set("cmd", "_test.queued");
+    runEnvelope(session, pipe);
+    auto* reply = pipe.contextData();
+    VE_ASSERT_EQ(reply->get("id").toInt(), 12);
+    VE_ASSERT_EQ(reply->get("code").toInt(), 9);
+    VE_ASSERT_EQ(reply->get("message").toString(), std::string("queued"));
+    VE_ASSERT_EQ(reply->get("data/seq").toInt(), 17);
+    VE_ASSERT(!reply->find("accepted"));
+}
+
+VE_TEST(data_subscribe_alias_and_retired_loop)
+{
+    // Releasing the whole session from within post() must not destroy its loop mid-call.
+    struct RetiringLoop : Loop {
+        std::function<void()> retire;
+        void post(Task task) override {
+            retire();
+            task();
+        }
+    };
+    Data root;
+    root.set("items/tag", 1);
+    bool delivered = false;
+    auto session = std::make_shared<service::Session>(&root, &root, [&](const Var&) { delivered = true; });
+    auto destination = std::make_shared<RetiringLoop>();
+    std::weak_ptr<Loop> weak = destination;
+    bool held = false;
+    destination->retire = [&] {
+        session.reset();
+        held = !weak.expired();
+    };
+    session->event_loop = destination;
+    destination.reset();
+    {
+        Pipeline pipe;
+        auto* ctx = pipe.contextData();
+        ctx->set("op", "subscribe");
+        ctx->set("params/path", "items/#0");
+        ctx->set("params/immediate", true);
+        runEnvelope(session, pipe);
+        VE_ASSERT_EQ(ctx->get("code").toInt(-1), 0);
+        VE_ASSERT_EQ(ctx->get("path").toString(), std::string("items/tag"));
+        VE_ASSERT_EQ(ctx->get("data").toInt(), 1);
+    }
+    root.set("items/tag", 2);
+    VE_ASSERT(held);
+    VE_ASSERT(weak.expired());
+    VE_ASSERT(!delivered);
 }

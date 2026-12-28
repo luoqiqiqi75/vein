@@ -210,14 +210,38 @@ template<typename NodeT>
 static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int current_depth = 0)
 {
     if (!d) return Var();
+
+    auto leafVar = [&](bool truncated) -> Var {
+        const Var v = d->get();
+        if (!v.isNull()) return v;
+        if (truncated && !d->empty()) {
+            for (const auto* c : impl::exportChildren(d)) {
+                if (!c) continue;
+                const auto nm = c->name();
+                if (options.auto_ignore && !nm.empty() && nm[0] == '_') continue;
+                return nm.empty() ? Var(Var::ListV{}) : Var(Var::DictV{});
+            }
+        }
+        if constexpr (std::is_same_v<NodeT, Data>) {
+            const auto [cc, nc] = d->capacity();
+            if (nc >= 0) return Var(Var::DictV{});
+            if (cc >= 0) return Var(Var::ListV{});
+        } else {
+            const Var::Type t = d->type();
+            if (t == Var::DICT) return Var(Var::DictV{});
+            if (t == Var::LIST) return Var(Var::ListV{});
+        }
+        return Var();
+    };
+
     if (options.depth >= 0 && current_depth >= options.depth) {
-        return d->get();
+        return leafVar(true);
     }
 
     const auto visible_children = impl::visibleChildren(d, options.auto_ignore);
     const int nch = visible_children.sizeAsInt();
     if (nch == 0) {
-        return d->get();
+        return leafVar(false);
     }
 
     // First child has empty name => List
@@ -233,7 +257,7 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int
     // Otherwise => Dict
     Var::DictV dict;
     const Var self_val = d->get();
-    if (!self_val.isNull() && !((self_val.isDict() || self_val.isList()) && self_val.isEmpty())) {
+    if (!self_val.isNull()) {
         dict["_value"] = self_val;
     }
 
@@ -325,8 +349,8 @@ static void varToDataImpl(const Var& var, Data* d)
     if (!d) return;
 
     if (var.type() == Var::DICT) {
-        d->set(Var(Var::DictV{}));
-        auto& dict = var.toDict();
+        const auto& dict = var.toDict();
+        d->reserve(static_cast<int>(dict.size()), static_cast<int>(dict.size()));
         for (auto& kv : dict) {
             if (kv.first == "_value") {
                 d->set(kv.second);
@@ -340,20 +364,12 @@ static void varToDataImpl(const Var& var, Data* d)
             } else {
                 Data* c = ensureSchemaChild(d, kv.first);
                 if (!c) continue;
-
-                if (kv.second.type() == Var::LIST) {
-                    c->set(Var(Var::ListV{}));
-                    for (auto& elem : kv.second.toList()) {
-                        varToDataImpl(elem, c->append());
-                    }
-                } else {
-                    varToDataImpl(kv.second, c);
-                }
+                varToDataImpl(kv.second, c);
             }
         }
     } else if (var.type() == Var::LIST) {
-        d->set(Var(Var::ListV{}));
-        auto& list = var.toList();
+        const auto& list = var.toList();
+        d->reserve(static_cast<int>(list.size()));
         for (auto& elem : list) {
             varToDataImpl(elem, d->append());
         }

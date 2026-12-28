@@ -114,18 +114,72 @@ static std::string instructionAssetPath(const Factory& f, const std::string& key
     return base + "/instruction";
 }
 
-bool mountDescription(Factory& f, const std::string& key, const std::string& desc)
+static const Data* dataInstruction(const Factory& f, const std::string& key)
 {
-    std::string path = instructionAssetPath(f, key);
-    if (path.empty()) return false;
-    Data tmp;
-    tmp.set("description", desc);
-    auto pack = Asset::fromData(&tmp);
-    return pack && asset::mount(path, std::move(pack));
+    const Data* n = f.data(key, VE_FACTORY_KEY_SEP);
+    return n ? n->find("instruction") : nullptr;
+}
+
+template<typename NodeT>
+static std::string buildUsageFromSchema(const std::string& key, const NodeT* schema)
+{
+    const NodeT* props = schema ? schema->find("properties") : nullptr;
+    if (!props) return {};
+
+    std::unordered_set<std::string> required;
+    if (const NodeT* req = schema->find("required"))
+        for (const NodeT* c : *req) required.insert(c->get().toString());
+
+    std::string built = key;
+    for (const NodeT* p : *props) {
+        std::string name(p->name());
+        built += required.count(name) ? " <" + name + ">" : " [" + name + "]";
+    }
+    return built;
+}
+
+template<typename NodeT>
+static bool bindFromSchema(const NodeT* schema, const Strings& tokens, Data* in, std::string* err)
+{
+    const NodeT* props = schema ? schema->find("properties") : nullptr;
+    if (!props) return true;
+
+    parse::Flags fl = parse::parseFlags(tokens, 0);
+
+    std::unordered_set<std::string> required;
+    if (const NodeT* req = schema->find("required"))
+        for (const NodeT* c : *req) required.insert(c->get().toString());
+
+    int posCursor = 0;
+    for (const NodeT* p : *props) {
+        std::string name(p->name());
+        Var::Type vt = schemaVarType(p->get("type").toString());
+
+        std::string raw;
+        bool have = false;
+        if (fl.has(name)) {
+            have = true;
+            raw = fl.get(name);
+            if (vt == Var::BOOL && raw.empty()) raw = "true";
+        } else if (posCursor < fl.posCount()) {
+            have = true;
+            raw = fl.pos(posCursor++);
+        }
+        if (have) in->set(name, parse::parseValueAs(raw, vt));
+    }
+
+    for (const auto& r : required) {
+        if (!in->find(r)) {
+            if (err) *err = "missing required argument: " + r;
+            return false;
+        }
+    }
+    return true;
 }
 
 bool hasInstruction(const Factory& f, const std::string& key)
 {
+    if (dataInstruction(f, key)) return true;
     std::string path = instructionAssetPath(f, key);
     if (path.empty()) return false;
     return asset::with(path, [](Asset*) {});
@@ -143,6 +197,10 @@ bool withInstruction(const Factory& f, const std::string& key,
 
 std::string description(const Factory& f, const std::string& key)
 {
+    if (const Data* di = dataInstruction(f, key)) {
+        std::string desc = di->get("description").toString();
+        if (!desc.empty()) return desc;
+    }
     std::string desc;
     withInstruction(f, key, [&](const Asset* instr, const Asset*) {
         desc = instr->get("description").toString();
@@ -152,6 +210,15 @@ std::string description(const Factory& f, const std::string& key)
 
 std::string usage(const Factory& f, const std::string& key)
 {
+    const Data* di = dataInstruction(f, key);
+    if (di) {
+        std::string u = di->get("usage").toString();
+        if (!u.empty()) return u;
+        if (const Data* ds = di->find("input_schema")) {
+            std::string built = buildUsageFromSchema(key, ds);
+            if (!built.empty()) return built;
+        }
+    }
     std::string out = key;
     withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
         std::string u = instr->get("usage").toString();
@@ -159,22 +226,9 @@ std::string usage(const Factory& f, const std::string& key)
             out = std::move(u);
             return;
         }
-
         // Follow local $ref so usage matches terminal bind.
-        const Asset* schema = inputSchema(instr, root);
-        const Asset* props  = schema ? schema->find("properties") : nullptr;
-        if (!props) return;
-
-        std::unordered_set<std::string> required;
-        if (const Asset* req = schema->find("required"))
-            for (const Asset* c : *req) required.insert(c->get().toString());
-
-        std::string built = key;
-        for (const Asset* p : *props) {
-            std::string name(p->name());
-            built += required.count(name) ? " <" + name + ">" : " [" + name + "]";
-        }
-        out = std::move(built);
+        std::string built = buildUsageFromSchema(key, inputSchema(instr, root));
+        if (!built.empty()) out = std::move(built);
     });
     return out;
 }
@@ -183,45 +237,17 @@ bool bind(const Factory& f, const std::string& key, const Strings& tokens, Data*
 {
     if (!in) { if (err) *err = "no input node"; return false; }
 
+    if (const Data* di = dataInstruction(f, key)) {
+        if (const Data* ds = di->find("input_schema"); ds && ds->find("properties")) {
+            return bindFromSchema(ds, tokens, in, err);
+        }
+    }
+
     bool ok = true;
     withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
         // inputSchema() resolves #/definitions/... against the shard root so
         // instruction authors can keep JSON Schema $ref without breaking REPL bind.
-        const Asset* schema = inputSchema(instr, root);
-        const Asset* props  = schema ? schema->find("properties") : nullptr;
-        if (!props) return;
-
-        parse::Flags fl = parse::parseFlags(tokens, 0);
-
-        std::unordered_set<std::string> required;
-        if (const Asset* req = schema->find("required"))
-            for (const Asset* c : *req) required.insert(c->get().toString());
-
-        int posCursor = 0;
-        for (const Asset* p : *props) {
-            std::string name(p->name());
-            Var::Type vt = schemaVarType(p->get("type").toString());
-
-            std::string raw;
-            bool have = false;
-            if (fl.has(name)) {
-                have = true;
-                raw = fl.get(name);
-                if (vt == Var::BOOL && raw.empty()) raw = "true";
-            } else if (posCursor < fl.posCount()) {
-                have = true;
-                raw = fl.pos(posCursor++);
-            }
-            if (have) in->set(name, parse::parseValueAs(raw, vt));
-        }
-
-        for (const auto& r : required) {
-            if (!in->find(r)) {
-                if (err) *err = "missing required argument: " + r;
-                ok = false;
-                return;
-            }
-        }
+        ok = bindFromSchema(inputSchema(instr, root), tokens, in, err);
     });
     return ok;
 }

@@ -140,7 +140,7 @@ inline void appendBytes(Bytes& out, const void* src, std::size_t len)
 }
 
 // ============================================================================
-// VEBN image validator (O(1) header + root check; optional checksum check)
+// VEBN image validator (O(1) header + root check + optional checksum)
 // ============================================================================
 
 bool validateBinImage(const uint8_t* buf, std::size_t size) noexcept
@@ -186,25 +186,9 @@ bool validateBinImage(const uint8_t* buf, std::size_t size) noexcept
         if (actual != hdr->checksum) return false;
     }
 
-    // Validate root node (index 0)
+    // O(1) root record sanity check (preserves lazy zero-copy mmap paging)
     const auto* root = reinterpret_cast<const BinNodeRecord*>(buf + sizeof(BinHeader));
-    if (root->self_id != 0) return false;
-    if (root->parent_id != BIN_INVALID_IDX) return false;
-    if (root->child_count > 0) {
-        if (root->child_start >= hdr->node_count) return false;
-        if (root->child_count > hdr->node_count - root->child_start) return false;
-    }
-    if (root->name_len > 0) {
-        if (root->name_off > hdr->string_pool_size || root->name_len > hdr->string_pool_size - root->name_off)
-            return false;
-    }
-    if (root->hash_pow2 != 0) {
-        if (root->hash_pow2 > 30) return false;
-        const uint64_t cap = uint64_t(1u) << root->hash_pow2;
-        if (root->hash_off > hdr->hash_entry_count || cap > hdr->hash_entry_count - root->hash_off)
-            return false;
-    }
-
+    if (root->self_id != 0 || root->parent_id != BIN_INVALID_IDX) return false;
     return true;
 }
 
@@ -347,60 +331,6 @@ void Asset::Pack::reset()
 // Asset factories: open / fromBytes / fromData
 // ============================================================================
 
-Asset::Pack Asset::fromBytes(Bytes&& bytes)
-{
-    Pack pack;
-    if (impl::gzip::isGzip(bytes.data(), bytes.size())) {
-        Bytes raw;
-        if (!impl::gzip::gzipDecompress(bytes.data(), bytes.size(), raw)) return pack;
-        bytes = std::move(raw);
-    }
-    if (bytes.size() < sizeof(BinHeader)) return pack;
-
-    auto impl = std::make_unique<Pack::Impl>();
-    const std::size_t sz = bytes.size();
-    if ((reinterpret_cast<std::uintptr_t>(bytes.data()) & 7u) == 0) {
-        impl->owned_bytes = std::move(bytes);
-        impl->data = impl->owned_bytes.data();
-        impl->size = sz;
-    } else {
-        const std::size_t words = (sz + 7u) / 8u;
-        impl->aligned_fallback = std::make_unique<uint64_t[]>(words);
-        std::memcpy(impl->aligned_fallback.get(), bytes.data(), sz);
-        impl->data = reinterpret_cast<const uint8_t*>(impl->aligned_fallback.get());
-        impl->size = sz;
-    }
-    impl->is_mapped = false;
-
-    if (!validateBinImage(impl->data, impl->size)) return pack;
-    pack._impl = std::move(impl);
-    return pack;
-}
-
-Asset::Pack Asset::fromBytes(const void* bytes, std::size_t size)
-{
-    Pack pack;
-    if (!bytes || size == 0) return pack;
-    if (impl::gzip::isGzip(static_cast<const uint8_t*>(bytes), size)) {
-        Bytes raw;
-        if (!impl::gzip::gzipDecompress(static_cast<const uint8_t*>(bytes), size, raw)) return pack;
-        return fromBytes(std::move(raw));
-    }
-    if (size < sizeof(BinHeader)) return pack;
-
-    auto impl = std::make_unique<Pack::Impl>();
-    const std::size_t words = (size + 7u) / 8u;
-    impl->aligned_fallback = std::make_unique<uint64_t[]>(words);
-    std::memcpy(impl->aligned_fallback.get(), bytes, size);
-    impl->data = reinterpret_cast<const uint8_t*>(impl->aligned_fallback.get());
-    impl->size = size;
-    impl->is_mapped = false;
-
-    if (!validateBinImage(impl->data, impl->size)) return pack;
-    pack._impl = std::move(impl);
-    return pack;
-}
-
 Asset::Pack Asset::open(const std::string& filepath, bool use_mmap)
 {
     Pack pack;
@@ -452,6 +382,60 @@ Asset::Pack Asset::open(const std::string& filepath, bool use_mmap)
     if (sz < sizeof(BinHeader)) return pack;
     impl->data = raw_ptr;
     impl->size = sz;
+    impl->is_mapped = false;
+
+    if (!validateBinImage(impl->data, impl->size)) return pack;
+    pack._impl = std::move(impl);
+    return pack;
+}
+
+Asset::Pack Asset::fromBytes(const void* bytes, std::size_t size)
+{
+    Pack pack;
+    if (!bytes || size == 0) return pack;
+    if (impl::gzip::isGzip(static_cast<const uint8_t*>(bytes), size)) {
+        Bytes raw;
+        if (!impl::gzip::gzipDecompress(static_cast<const uint8_t*>(bytes), size, raw)) return pack;
+        return fromBytes(std::move(raw));
+    }
+    if (size < sizeof(BinHeader)) return pack;
+
+    auto impl = std::make_unique<Pack::Impl>();
+    const std::size_t words = (size + 7u) / 8u;
+    impl->aligned_fallback = std::make_unique<uint64_t[]>(words);
+    std::memcpy(impl->aligned_fallback.get(), bytes, size);
+    impl->data = reinterpret_cast<const uint8_t*>(impl->aligned_fallback.get());
+    impl->size = size;
+    impl->is_mapped = false;
+
+    if (!validateBinImage(impl->data, impl->size)) return pack;
+    pack._impl = std::move(impl);
+    return pack;
+}
+
+Asset::Pack Asset::fromBytes(Bytes&& bytes)
+{
+    Pack pack;
+    if (impl::gzip::isGzip(bytes.data(), bytes.size())) {
+        Bytes raw;
+        if (!impl::gzip::gzipDecompress(bytes.data(), bytes.size(), raw)) return pack;
+        bytes = std::move(raw);
+    }
+    if (bytes.size() < sizeof(BinHeader)) return pack;
+
+    auto impl = std::make_unique<Pack::Impl>();
+    const std::size_t sz = bytes.size();
+    if ((reinterpret_cast<std::uintptr_t>(bytes.data()) & 7u) == 0) {
+        impl->owned_bytes = std::move(bytes);
+        impl->data = impl->owned_bytes.data();
+        impl->size = sz;
+    } else {
+        const std::size_t words = (sz + 7u) / 8u;
+        impl->aligned_fallback = std::make_unique<uint64_t[]>(words);
+        std::memcpy(impl->aligned_fallback.get(), bytes.data(), sz);
+        impl->data = reinterpret_cast<const uint8_t*>(impl->aligned_fallback.get());
+        impl->size = sz;
+    }
     impl->is_mapped = false;
 
     if (!validateBinImage(impl->data, impl->size)) return pack;
@@ -597,8 +581,36 @@ static BuiltBinImage buildImageFromNode(const NodeT* root, bool with_checksum, b
         rec.child_count = ch_count;
         rec.hash_off    = BIN_INVALID_IDX;
         rec.hash_pow2   = 0;
+        rec.flags       = 0u;
         internName(cur.node->name(), rec.name_off, rec.name_len);
-        encodeNodeValue(cur.node->get(), rec.val_type, rec.val_payload);
+        const Var node_val = cur.node->get();
+        if (ch_count == 0 && node_val.isNull()) {
+            if constexpr (std::is_same_v<NodeT, Data>) {
+                const auto [cc, nc] = cur.node->capacity();
+                if (nc >= 0) {
+                    rec.val_type = BIN_DICT;
+                    rec.val_payload = BIN_INVALID_IDX;
+                } else if (cc >= 0) {
+                    rec.val_type = BIN_LIST;
+                    rec.val_payload = BIN_INVALID_IDX;
+                } else {
+                    encodeNodeValue(node_val, rec.val_type, rec.val_payload);
+                }
+            } else {
+                const Var::Type t = cur.node->type();
+                if (t == Var::DICT) {
+                    rec.val_type = BIN_DICT;
+                    rec.val_payload = BIN_INVALID_IDX;
+                } else if (t == Var::LIST) {
+                    rec.val_type = BIN_LIST;
+                    rec.val_payload = BIN_INVALID_IDX;
+                } else {
+                    encodeNodeValue(node_val, rec.val_type, rec.val_payload);
+                }
+            }
+        } else {
+            encodeNodeValue(node_val, rec.val_type, rec.val_payload);
+        }
 
         // Build per-node open-addressing child hash table when child_count > BIN_HASH_THRESHOLD
         if (ch_count > BIN_HASH_THRESHOLD) {
@@ -775,34 +787,6 @@ Var::Type Asset::type() const
     }
 }
 
-std::string_view Asset::getStringView() const
-{
-    if (_val_type != BIN_STRING) return {};
-    const uint8_t* base = assetBase(this, _self_id);
-    const auto* hdr = reinterpret_cast<const BinHeader*>(base);
-    const uint64_t pool_sz = hdr->payload_pool_size;
-    if (_val_payload > pool_sz || pool_sz - _val_payload < 4) return {};
-    const uint8_t* p = base + hdr->payload_pool_off + _val_payload;
-    uint32_t len = 0;
-    std::memcpy(&len, p, 4);
-    if (len > pool_sz - _val_payload - 4) return {};
-    return std::string_view(reinterpret_cast<const char*>(p + 4), len);
-}
-
-Bytes Asset::getBin() const
-{
-    if (_val_type != BIN_BYTES) return get().toBin();
-    const uint8_t* base = assetBase(this, _self_id);
-    const auto* hdr = reinterpret_cast<const BinHeader*>(base);
-    const uint64_t pool_sz = hdr->payload_pool_size;
-    if (_val_payload > pool_sz || pool_sz - _val_payload < 4) return {};
-    const uint8_t* p = base + hdr->payload_pool_off + _val_payload;
-    uint32_t len = 0;
-    std::memcpy(&len, p, 4);
-    if (len > pool_sz - _val_payload - 4) return {};
-    return Bytes(p + 4, p + 4 + len);
-}
-
 Var Asset::get() const
 {
     switch (_val_type) {
@@ -828,6 +812,7 @@ Var Asset::get() const
             return Var(getBin());
         case BIN_LIST:
         case BIN_DICT: {
+            if (_val_payload == BIN_INVALID_IDX) return Var();
             const uint8_t* base = assetBase(this, _self_id);
             const auto* hdr = reinterpret_cast<const BinHeader*>(base);
             const uint64_t pool_sz = hdr->payload_pool_size;
@@ -892,6 +877,34 @@ std::string Asset::getString(const std::string& def) const
     if (_val_type == BIN_STRING) return std::string(getStringView());
     if (_val_type == BIN_NONE) return def;
     return get().toString(def);
+}
+
+std::string_view Asset::getStringView() const
+{
+    if (_val_type != BIN_STRING) return {};
+    const uint8_t* base = assetBase(this, _self_id);
+    const auto* hdr = reinterpret_cast<const BinHeader*>(base);
+    const uint64_t pool_sz = hdr->payload_pool_size;
+    if (_val_payload > pool_sz || pool_sz - _val_payload < 4) return {};
+    const uint8_t* p = base + hdr->payload_pool_off + _val_payload;
+    uint32_t len = 0;
+    std::memcpy(&len, p, 4);
+    if (len > pool_sz - _val_payload - 4) return {};
+    return std::string_view(reinterpret_cast<const char*>(p + 4), len);
+}
+
+Bytes Asset::getBin() const
+{
+    if (_val_type != BIN_BYTES) return get().toBin();
+    const uint8_t* base = assetBase(this, _self_id);
+    const auto* hdr = reinterpret_cast<const BinHeader*>(base);
+    const uint64_t pool_sz = hdr->payload_pool_size;
+    if (_val_payload > pool_sz || pool_sz - _val_payload < 4) return {};
+    const uint8_t* p = base + hdr->payload_pool_off + _val_payload;
+    uint32_t len = 0;
+    std::memcpy(&len, p, 4);
+    if (len > pool_sz - _val_payload - 4) return {};
+    return Bytes(p + 4, p + 4 + len);
 }
 
 // ============================================================================
@@ -1035,12 +1048,22 @@ int Asset::count() const
 
 int Asset::count(std::string_view name) const
 {
-    if (name.empty()) return count();
     if (_child_count == 0) return 0;
 
     const uint8_t* base = assetBase(this, _self_id);
     const auto* hdr = reinterpret_cast<const BinHeader*>(base);
     const Asset* nodes = assetRoot(this, _self_id);
+
+    if (name.empty()) {
+        if (_child_start >= hdr->node_count || _child_count > hdr->node_count - _child_start)
+            return 0;
+        const Asset* first = nodes + _child_start;
+        int cnt = 0;
+        for (uint32_t i = 0; i < _child_count; ++i) {
+            if (first[i]._name_len == 0) ++cnt;
+        }
+        return cnt;
+    }
 
     if (_hash_pow2 != 0 && _hash_pow2 <= 30 && _hash_off != BIN_INVALID_IDX) {
         const uint32_t cap = 1u << _hash_pow2;
@@ -1096,13 +1119,22 @@ Asset::Assets Asset::children(int offset, int limit) const
 
 Asset::Assets Asset::children(std::string_view name) const
 {
-    if (name.empty()) return children();
     if (_child_count == 0) return {};
 
     const uint8_t* base = assetBase(this, _self_id);
     const auto* hdr = reinterpret_cast<const BinHeader*>(base);
     const Asset* nodes = assetRoot(this, _self_id);
     Assets out;
+
+    if (name.empty()) {
+        if (_child_start >= hdr->node_count || _child_count > hdr->node_count - _child_start)
+            return out;
+        const Asset* first = nodes + _child_start;
+        for (uint32_t i = 0; i < _child_count; ++i) {
+            if (first[i]._name_len == 0) out.push_back(const_cast<Asset*>(first + i));
+        }
+        return out;
+    }
 
     if (_hash_pow2 != 0 && _hash_pow2 <= 30 && _hash_off != BIN_INVALID_IDX) {
         const uint32_t cap = 1u << _hash_pow2;
@@ -1453,9 +1485,16 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
 {
     if (!src) return this;
 
+    const bool do_insert  = flags::get(copy_flags, COPY_INSERT);
+    const bool do_remove  = flags::get(copy_flags, COPY_REMOVE);
+    const bool do_replace = flags::get(copy_flags, COPY_REPLACE);
+    const bool do_update  = flags::get(copy_flags, COPY_UPDATE);
+
+    const Var src_val = src->get();
+
     if (depth != 0) {
         // 1. COPY_REMOVE: remove children here whose key does not exist in src
-        if (flags::get(copy_flags, COPY_REMOVE)) {
+        if (do_remove) {
             Hash<int> seen;
             const auto cur_children = children();
             for (int i = 0; i < cur_children.sizeAsInt(); ++i) {
@@ -1468,10 +1507,16 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
             }
         }
 
-        // 2. Sync each child of src in insertion order
-        const int src_cnt = src->count();
-        if (flags::get(copy_flags, COPY_INSERT) && src_cnt > count()) {
-            reserve(src_cnt);
+        // 2. Reserve child storage when inserting, then sync each child in insertion order
+        if (do_insert) {
+            const int src_cnt = src->count();
+            if (src_cnt > 0) {
+                reserve(src_cnt);
+            } else if (src_val.isNull()) {
+                const Var::Type src_t = src->type();
+                if (src_t == Var::DICT) reserve(0, 0);
+                else if (src_t == Var::LIST) reserve(0);
+            }
         }
         const int next_depth = depth > 0 ? depth - 1 : -1;
         Hash<int> seen;
@@ -1482,7 +1527,7 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
             const int overlap = nm.empty() ? 0 : seen[nm_str]++;
             Data* dst = nm.empty() ? child(idx) : child(nm_str, overlap);
             if (!dst) {
-                if (!flags::get(copy_flags, COPY_INSERT)) {
+                if (!do_insert) {
                     ++idx;
                     continue;
                 }
@@ -1497,12 +1542,12 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
         }
     }
 
-    // 3. Own value (mirror Data::copy semantics)
-    if (flags::get(copy_flags, COPY_REPLACE) || get().isNull()) {
-        if (flags::get(copy_flags, COPY_UPDATE)) {
-            update(src->get());
+    // 3. Own value (identical to Data::copy)
+    if (do_replace || get().isNull()) {
+        if (do_update) {
+            update(src_val);
         } else {
-            set(src->get());
+            set(src_val);
         }
     }
     return this;

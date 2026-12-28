@@ -93,8 +93,8 @@ static void exportNodeRecursive(const NodeT* d, std::ostringstream& oss, int par
     }
 
     // Write content from node value
-    if (!d->get().isNull()) {
-        std::string content = d->get().toString();
+    if (const Var value = d->get(); !value.isNull()) {
+        std::string content = value.toString();
         if (!content.empty()) {
             oss << content;
             if (content.back() != '\n') {
@@ -135,8 +135,8 @@ static std::string exportTreeImpl(const NodeT* d, bool auto_ignore, int depth)
     std::ostringstream oss;
 
     // Root node value as preamble (before first heading)
-    if (!d->get().isNull() && !d->find("_level")) {
-        std::string preamble = d->get().toString();
+    if (const Var value = d->get(); !value.isNull() && !d->find("_level")) {
+        std::string preamble = value.toString();
         if (!preamble.empty()) {
             oss << preamble;
             if (preamble.back() != '\n') {

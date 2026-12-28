@@ -361,3 +361,10 @@ VE_TEST(search_target_value_via_named_flag) {
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("host"));
 }
+
+VE_TEST(search_without_session_uses_global_root) {
+    auto cmd = command::create("search");
+    cmd.inputData()->set("pattern", "ve");
+    VE_ASSERT(cmd.run().result().isSuccess());
+    VE_ASSERT(cmd.outputData()->find("matches") != nullptr);
+}
