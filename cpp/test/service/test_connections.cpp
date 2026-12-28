@@ -644,6 +644,16 @@ void checkHttpRoutes(uint16_t port, Gate& gate)
     peer.request("/a/http_cat", "", HTTP_GET);
     peer.expect("asset not found");
 
+    peer.request("/d/read_probe/item%231", "", HTTP_GET);
+    peer.expect("second");
+    peer.request("/d/read_probe/item:1", "", HTTP_GET);
+    peer.expect("second");
+    peer.request("/data/http_host/127.0.0.1:12000", R"({"v":77})", HTTP_PUT);
+    peer.request("/d/http_host/127.0.0.1:12000/v", "", HTTP_GET);
+    peer.expect("77");
+    require(data::root()->find("http_host/127.0.0.1:12000/v") != nullptr, "PUT /data must keep literal ':' key name");
+    peer.request("/data/http_host", "", HTTP_DELETE);
+
     peer.request("/cmd", "", HTTP_GET);
     peer.expect("_test.service.bound");
     peer.request("/command/get", "", HTTP_GET);

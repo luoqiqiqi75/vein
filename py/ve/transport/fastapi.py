@@ -32,9 +32,8 @@ def _flag(val: Optional[str]) -> bool:
     return val in ("1", "true", "True")
 
 
-def _http_norm_and_sep(raw_path: str) -> Tuple[str, str]:
-    norm = "/".join(split_path(raw_path))
-    return norm, (":" if (":" in norm and "#" not in norm) else "#")
+def _http_norm(raw_path: str) -> str:
+    return "/".join(split_path(raw_path))
 
 
 def attach_to(
@@ -111,8 +110,10 @@ def attach_to(
     # 3. Data: /d (GET read-only) & /data (GET / PUT / POST / DELETE)
     def _read_data(path: str) -> JSONResponse:
         root = root_getter()
-        norm, key_sep = _http_norm_and_sep(path)
-        node = root if not norm else root.find(norm, key_sep=key_sep)
+        norm = _http_norm(path)
+        node = root if not norm else root.find(norm, key_sep="#")
+        if node is None and norm and ":" in norm and "#" not in norm:
+            node = root.find(norm, key_sep=":")
         if node is None:
             return JSONResponse({"error": "data not found"}, status_code=404)
         return JSONResponse(node.to_native(auto_ignore=True))
@@ -137,28 +138,30 @@ def attach_to(
         except Exception:
             return JSONResponse({"error": "invalid json"}, status_code=400)
         root = root_getter()
-        norm, key_sep = _http_norm_and_sep(path)
-        node = root if not norm else root.at(norm, key_sep=key_sep)
+        norm = _http_norm(path)
+        node = root if not norm else root.at(norm, key_sep="#")
         node.from_native(body, COPY_STRICT if req.method == "POST" else COPY_DEFAULT)
         return Response(status_code=200)
 
     @app.delete("/data")
     @app.delete("/data/{path:path}")
     async def ve_data_delete(path: str = "") -> Response:
-        norm, key_sep = _http_norm_and_sep(path)
+        norm = _http_norm(path)
         if not norm:
             return JSONResponse({"error": "cannot delete root"}, status_code=403)
-        target = root_getter().find(norm, key_sep=key_sep)
+        target = root_getter().find(norm, key_sep="#")
         if target is None or target.parent() is None or target.parent().take(target) is None:
             return JSONResponse({"error": "data not found"}, status_code=404)
         return Response(status_code=200)
 
     # 4. Asset: /a (GET read-only, default JSON) & /asset (GET default .bin / PUT / POST / DELETE)
     def _read_asset(path: str, req: Request, default_bin: bool) -> Response:
-        norm, key_sep = _http_norm_and_sep(path)
+        norm = _http_norm(path)
         if not norm:
             return JSONResponse(assets.mounts())
-        node = assets.find(norm, key_sep=key_sep)
+        node = assets.find(norm, key_sep="#")
+        if node is None and ":" in norm and "#" not in norm:
+            node = assets.find(norm, key_sep=":")
         if node is None:
             return JSONResponse({"error": "asset not found"}, status_code=404)
         fmt = req.query_params.get("format", "")
@@ -181,7 +184,7 @@ def attach_to(
     @app.put("/asset/{mount_path:path}")
     @app.post("/asset/{mount_path:path}")
     async def ve_asset_write(mount_path: str, req: Request) -> Response:
-        norm, _ = _http_norm_and_sep(mount_path)
+        norm = _http_norm(mount_path)
         raw = await req.body()
         if not norm or not raw:
             return JSONResponse({"error": "invalid asset"}, status_code=400)
@@ -195,7 +198,7 @@ def attach_to(
 
     @app.delete("/asset/{mount_path:path}")
     async def ve_asset_delete(mount_path: str) -> Response:
-        norm, _ = _http_norm_and_sep(mount_path)
+        norm = _http_norm(mount_path)
         if not norm or not assets.unmount(norm):
             return JSONResponse({"error": "asset not found"}, status_code=404)
         return Response(status_code=200)

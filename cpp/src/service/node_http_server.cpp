@@ -21,7 +21,32 @@
 namespace ve {
 namespace service {
 
-static constexpr char HTTP_KEY_SEP = ':';
+static bool decodeUrlPath(std::string_view raw, std::string& out)
+{
+    out.clear();
+    out.reserve(raw.size());
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%') {
+            if (i + 2 >= raw.size()) return false;
+            int hi = hexVal(raw[i + 1]);
+            int lo = hexVal(raw[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            char ch = static_cast<char>((hi << 4) | lo);
+            if (ch == '\0') return false;
+            out.push_back(ch);
+            i += 2;
+        } else {
+            out.push_back(raw[i]);
+        }
+    }
+    return true;
+}
 
 static bool matchPrefix(std::string_view path, std::string_view prefix)
 {
@@ -94,7 +119,12 @@ struct NodeHttpServer::Private
     void handleRequest(const transport::HttpRequest& req, transport::HttpResponse& rep,
                        const std::shared_ptr<NodeConnection>& state)
     {
-        const auto path = req.path();
+        std::string decoded_path;
+        if (!decodeUrlPath(req.path(), decoded_path)) {
+            rep.fillJson("{\"error\":\"invalid url\"}", HTTP_STATUS_BAD_REQUEST);
+            return;
+        }
+        const std::string_view path = decoded_path;
         const auto method = req.method;
 
         if (!cors_origin.empty()) {
@@ -116,10 +146,14 @@ struct NodeHttpServer::Private
         }
 
         // 2. Data: /d (GET read-only) & /data (GET / PUT / POST / DELETE)
+        // '#' is the canonical key separator (URL-encoded as %23); GET falls back to ':' for curl convenience.
         if (method == HTTP_GET && (matchPrefix(path, "/d") || matchPrefix(path, "/data"))) {
             const std::size_t pfx = matchPrefix(path, "/data") ? 5 : 2;
             auto sv = subPath(path, pfx);
-            const Data* tar = sv.empty() ? root : root->find(sv, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            const Data* tar = sv.empty() ? root : root->find(sv, VE_NODE_PATH_SEP, VE_NODE_KEY_SEP);
+            if (!tar && !sv.empty() && sv.find(':') != std::string_view::npos && sv.find(VE_NODE_KEY_SEP) == std::string_view::npos) {
+                tar = root->find(sv, VE_NODE_PATH_SEP, ':');
+            }
             if (!tar) {
                 rep.fillJson("{\"error\":\"data not found\"}", HTTP_STATUS_NOT_FOUND);
                 return;
@@ -134,7 +168,7 @@ struct NodeHttpServer::Private
                 return;
             }
             auto sv = subPath(path, 5);
-            Data* tar = sv.empty() ? root : root->atPath(sv, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            Data* tar = sv.empty() ? root : root->atPath(sv, VE_NODE_PATH_SEP, VE_NODE_KEY_SEP);
             tar->copy(&tmp, method == HTTP_PUT ? Data::COPY_DEFAULT : Data::COPY_STRICT);
             rep.fillJson("");
             return;
@@ -145,7 +179,7 @@ struct NodeHttpServer::Private
                 rep.fillJson("{\"error\":\"cannot delete root\"}", HTTP_STATUS_FORBIDDEN);
                 return;
             }
-            Data* tar = root->find(sv, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            Data* tar = root->find(sv, VE_NODE_PATH_SEP, VE_NODE_KEY_SEP);
             if (!tar || !tar->parent() || !tar->parent()->remove(tar)) {
                 rep.fillJson("{\"error\":\"data not found\"}", HTTP_STATUS_NOT_FOUND);
                 return;
@@ -169,7 +203,7 @@ struct NodeHttpServer::Private
             const std::string fmtStr(fmt);
             const bool asBin = fmt.empty() ? isLong : (fmt == "bin");
             const bool gz = queryFlag(req.query(), "compress");
-            bool found = asset::with(sv, [&](Asset* a) {
+            auto writeAsset = [&](Asset* a) {
                 if (asBin) {
                     auto raw = schema::fromAsset<schema::BinS>(a, schema::BinS::ExportOptions{false, gz, false});
                     rep.fillText(std::string(reinterpret_cast<const char*>(raw.data()), raw.size()),
@@ -179,7 +213,11 @@ struct NodeHttpServer::Private
                 } else {
                     rep.fillJson(schema::fromAsset<schema::JsonS>(a, schema::JsonS::compact()));
                 }
-            }, VE_NODE_PATH_SEP, HTTP_KEY_SEP);
+            };
+            bool found = asset::with(sv, writeAsset, VE_NODE_PATH_SEP, VE_NODE_KEY_SEP);
+            if (!found && sv.find(':') != std::string_view::npos && sv.find(VE_NODE_KEY_SEP) == std::string_view::npos) {
+                found = asset::with(sv, writeAsset, VE_NODE_PATH_SEP, ':');
+            }
             if (!found) rep.fillJson("{\"error\":\"asset not found\"}", HTTP_STATUS_NOT_FOUND);
             return;
         }

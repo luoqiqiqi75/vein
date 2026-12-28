@@ -112,8 +112,12 @@ def test_fastapi_http_and_ws_adapter() -> None:
     d("robot/items").append("tag").set("second")
     assert client.get("/d/robot/items/tag:0").json() == "first"
     assert client.get("/d/robot/items/tag:1").json() == "second"
-    assert client.put("/data/robot/items/tag:1", json="second-updated").status_code == 200
+    assert client.get("/d/robot/items/tag%231").json() == "second"
+    assert client.put("/data/robot/items/tag%231", json="second-updated").status_code == 200
     assert d("robot/items/tag#1").get() == "second-updated"
+    assert client.put("/data/robot/host/127.0.0.1:12000", json=77).status_code == 200
+    assert d("robot/host/127.0.0.1:12000").get() == 77
+    assert client.get("/d/robot/host/127.0.0.1:12000").json() == 77
 
     assert client.post("/data/robot/tmp", json={"a": 1, "b": 2}).status_code == 200
     assert client.post("/data/robot/tmp", json={"a": 9}).status_code == 200

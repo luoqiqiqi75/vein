@@ -109,7 +109,7 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
     const url = new URL(req.url ?? "/", "http://localhost");
     const [route, ...segments] = splitPath(decodeURIComponent(url.pathname));
     const path = segments.join("/");
-    const sep = path.includes(":") && !path.includes("#") ? ":" : "#";
+    const hasColonFallback = path.includes(":") && !path.includes("#");
     const flag = (name: string) => ["1", "true", "yes", "on"].includes(url.searchParams.get(name) ?? "");
     const missing = () => json(res, {error: "not found"}, 404);
     if (method === "GET") {
@@ -118,12 +118,14 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
       }
       if (route === "d" || route === "data") {
         const root = hub.rootGetter();
-        const node = path ? root.find(path, "/", sep) : root;
+        let node = path ? root.find(path, "/", "#") : root;
+        if (!node && path && hasColonFallback) node = root.find(path, "/", ":");
         return node ? json(res, node.toNative()) : missing();
       }
       if (route === "a" || route === "asset") {
         if (!path) return json(res, assets.mounts());
-        const node = assets.find(path, "/", sep);
+        let node = assets.find(path, "/", "#");
+        if (!node && hasColonFallback) node = assets.find(path, "/", ":");
         if (!node) return missing();
         const format = url.searchParams.get("format");
         if (format ? format === "bin" : route === "asset") {
@@ -145,7 +147,7 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
       if (route === "asset") return path && assets.unmount(path) ? empty(res) : missing();
       if (route !== "data") return missing();
       if (!path) return json(res, {error: "cannot delete root"}, 403);
-      const node = hub.rootGetter().find(path, "/", sep);
+      const node = hub.rootGetter().find(path, "/", "#");
       return node?.parent()?.take(node) ? empty(res) : missing();
     }
 
@@ -173,7 +175,7 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
     }
     if (route === "data") {
       const root = hub.rootGetter();
-      const node = path ? root.at(path, 0, "/", sep) : root;
+      const node = path ? root.at(path, 0, "/", "#") : root;
       node.fromNative(payload, method === "POST" ? COPY_STRICT : COPY_DEFAULT);
       return empty(res);
     }
