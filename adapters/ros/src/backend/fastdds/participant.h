@@ -20,7 +20,7 @@ namespace ve::ros::fastdds {
 
 namespace fdds = eprosima::fastdds::dds;
 
-class VE_API Participant
+class Participant
 {
     VE_DECLARE_PRIVATE
 

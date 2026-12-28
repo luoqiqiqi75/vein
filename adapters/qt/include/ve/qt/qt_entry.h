@@ -3,13 +3,13 @@
 // ----------------------------------------------------------------------------
 #pragma once
 
-#include "ve/global.h"
+#include "ve/qt/qt_global.h"
 
 namespace ve::qt {
 
 /// Reads `ve/qt/config` (after JSON setup) and applies Qt application
 /// attributes, environment variables, and PATH-style prepends. Call before constructing
 /// QGuiApplication / QApplication when AA_* flags matter.
-VE_API void applyEarlySettings();
+VE_QT_API void applyEarlySettings();
 
 } // namespace ve::qt

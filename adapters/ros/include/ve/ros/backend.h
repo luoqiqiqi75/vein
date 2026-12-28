@@ -1,12 +1,13 @@
 #pragma once
 
 #include "ve/core/data.h"
+#include "ve/ros/ros_global.h"
 #include "ve/ros/service.h"
 #include "ve/ros/topic.h"
 
 namespace ve::ros {
 
-class VE_API Backend
+class VE_ROS_API Backend
 {
 public:
     virtual ~Backend();
@@ -42,15 +43,15 @@ public:
 
 using BackendPtr = std::shared_ptr<Backend>;
 
-VE_API void registerBackend(BackendPtr backend);
-VE_API bool hasBackend(const std::string& key);
-VE_API BackendPtr backend(const std::string& key);
-VE_API BackendPtr defaultBackend();
-VE_API void backendInfoList(Data* out);
-VE_API Strings backendKeys();
-VE_API bool isBackendStarted(const std::string& key);
+VE_ROS_API void registerBackend(BackendPtr backend);
+VE_ROS_API bool hasBackend(const std::string& key);
+VE_ROS_API BackendPtr backend(const std::string& key);
+VE_ROS_API BackendPtr defaultBackend();
+VE_ROS_API void backendInfoList(Data* out);
+VE_ROS_API Strings backendKeys();
+VE_ROS_API bool isBackendStarted(const std::string& key);
 
-VE_API std::string env(const std::string& name, const std::string& def = "");
-VE_API void envInfo(Data* out);
+VE_ROS_API std::string env(const std::string& name, const std::string& def = "");
+VE_ROS_API void envInfo(Data* out);
 
 } // namespace ve::ros

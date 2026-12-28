@@ -1,20 +1,21 @@
 #pragma once
 
 #include "ve/core/schema.h"
+#include "ve/ros/ros_global.h"
 
 #include <yaml-cpp/yaml.h>
 
 namespace ve::ros::yaml {
 
-VE_API YAML::Node varToYaml(const Var& v);
-VE_API Var        yamlToVar(const YAML::Node& yn);
+VE_ROS_API YAML::Node varToYaml(const Var& v);
+VE_ROS_API Var        yamlToVar(const YAML::Node& yn);
 
-VE_API YAML::Node dataToYaml(Data* n);
-VE_API void       yamlToData(const YAML::Node& yn, Data* n);
+VE_ROS_API YAML::Node dataToYaml(Data* n);
+VE_ROS_API void       yamlToData(const YAML::Node& yn, Data* n);
 
-VE_API std::string encode(const Var& v);
-VE_API std::string encode(Data* n);
-VE_API Var         decode(const std::string& yaml_str);
+VE_ROS_API std::string encode(const Var& v);
+VE_ROS_API std::string encode(Data* n);
+VE_ROS_API Var         decode(const std::string& yaml_str);
 
 } // namespace ve::ros::yaml
 
@@ -42,14 +43,14 @@ struct YamlS
     }
     static std::string fromAsset(const Asset* a, int indent = 2) { return fromNode(a, indent); }
     static std::string fromAsset(const Asset* a, const ExportOptions& options) { return fromNode(a, options); }
-    VE_API static Asset::Pack toAsset(const std::string& data, bool with_checksum = false, bool auto_ignore = false);
-    VE_API static std::string fromData(const Data* d, int indent = 2);
-    VE_API static std::string fromData(const Data* d, const ExportOptions& options);
-    VE_API static bool toData(Data* d, const std::string& data);
-    VE_API static bool toData(Data* d, const std::string& data, int copy_flags);
+    VE_ROS_API static Asset::Pack toAsset(const std::string& data, bool with_checksum = false, bool auto_ignore = false);
+    VE_ROS_API static std::string fromData(const Data* d, int indent = 2);
+    VE_ROS_API static std::string fromData(const Data* d, const ExportOptions& options);
+    VE_ROS_API static bool toData(Data* d, const std::string& data);
+    VE_ROS_API static bool toData(Data* d, const std::string& data, int copy_flags);
 
 private:
-    VE_API static std::string emitYaml(const Var& value, const ExportOptions& options);
+    VE_ROS_API static std::string emitYaml(const Var& value, const ExportOptions& options);
 };
 
 } // namespace ve::schema

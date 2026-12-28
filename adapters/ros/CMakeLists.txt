@@ -56,7 +56,7 @@ set(VE_ROS_LIBRARY ${VE_ROS_LIBRARY} PARENT_SCOPE)
 
 add_library(${VE_ROS_LIBRARY} SHARED)
 target_compile_features(${VE_ROS_LIBRARY} PUBLIC cxx_std_17)
-target_compile_definitions(${VE_ROS_LIBRARY} PRIVATE VE_LIBRARY)
+target_compile_definitions(${VE_ROS_LIBRARY} PRIVATE VE_ROS_LIBRARY)
 
 target_link_libraries(${VE_ROS_LIBRARY} PUBLIC Vein::ve)
 

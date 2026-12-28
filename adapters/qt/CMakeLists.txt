@@ -38,7 +38,7 @@ ve_resolve_library_target_name(VE_QT_LIBRARY veqt)
 add_library(${VE_QT_LIBRARY})
 
 add_library(Vein::veqt ALIAS ${VE_QT_LIBRARY})
-target_compile_definitions(${VE_QT_LIBRARY} PRIVATE VE_LIBRARY)
+target_compile_definitions(${VE_QT_LIBRARY} PRIVATE VE_QT_LIBRARY)
 target_link_libraries(${VE_QT_LIBRARY}
     PUBLIC Vein::ve Qt${QT_VERSION_MAJOR}::Core
     PRIVATE Qt${QT_VERSION_MAJOR}::Widgets

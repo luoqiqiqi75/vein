@@ -2,6 +2,7 @@
 
 #include "ve/core/command.h"
 #include "ve/core/var.h"
+#include "ve/ros/ros_global.h"
 
 namespace ve::ros {
 
@@ -39,11 +40,11 @@ struct TopicOnceRequest {
     QosProfile qos;
 };
 
-VE_API Var::ListV listTopics(const std::string& filter = "");
-VE_API Result topicInfo(const std::string& topic_name, Data* out = nullptr);
-VE_API Result subscribeTopic(const TopicSubscriptionConfig& config, Data* out = nullptr);
-VE_API Result unsubscribeTopic(const std::string& name, Data* out = nullptr);
-VE_API Result publishTopic(const TopicPublishRequest& request, Data* out = nullptr);
-VE_API Result onceTopic(const TopicOnceRequest& request, Data* out = nullptr);
+VE_ROS_API Var::ListV listTopics(const std::string& filter = "");
+VE_ROS_API Result topicInfo(const std::string& topic_name, Data* out = nullptr);
+VE_ROS_API Result subscribeTopic(const TopicSubscriptionConfig& config, Data* out = nullptr);
+VE_ROS_API Result unsubscribeTopic(const std::string& name, Data* out = nullptr);
+VE_ROS_API Result publishTopic(const TopicPublishRequest& request, Data* out = nullptr);
+VE_ROS_API Result onceTopic(const TopicOnceRequest& request, Data* out = nullptr);
 
 } // namespace ve::ros

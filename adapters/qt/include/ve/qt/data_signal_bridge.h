@@ -3,7 +3,7 @@
 // ----------------------------------------------------------------------------
 #pragma once
 
-#include "ve/global.h"
+#include "ve/qt/qt_global.h"
 
 #include <QObject>
 #include <QVariant>
@@ -14,7 +14,7 @@ namespace ve {
 
 class Data;
 
-class VE_API DataSignalBridge
+class VE_QT_API DataSignalBridge
 {
 public:
     using ChangedFn   = std::function<void(const QVariant& newVal, const QVariant& oldVal)>;

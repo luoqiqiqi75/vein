@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ve/core/data.h"
+#include "ve/ros/ros_global.h"
 
 namespace ve::ros {
 
@@ -19,14 +20,14 @@ struct ParserDescriptor {
     ParseFn parse;
 };
 
-VE_API void registerParser(ParserDescriptor parser);
-VE_API bool hasParser(const std::string& key);
-VE_API bool parsePayload(const std::string& key,
+VE_ROS_API void registerParser(ParserDescriptor parser);
+VE_ROS_API bool hasParser(const std::string& key);
+VE_ROS_API bool parsePayload(const std::string& key,
                          const std::string& payload,
                          Data* target,
                          Data* schema,
                          std::string& error);
-VE_API void parserInfoList(Data* out);
-VE_API Strings parserKeys();
+VE_ROS_API void parserInfoList(Data* out);
+VE_ROS_API Strings parserKeys();
 
 } // namespace ve::ros

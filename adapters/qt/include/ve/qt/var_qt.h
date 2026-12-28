@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ve/core/var.h"
+#include "ve/qt/qt_global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>
@@ -21,11 +22,11 @@ inline std::string qStringToUtf8(const QString& s)
     return std::string(b.constData(), static_cast<std::size_t>(b.size()));
 }
 
-VE_API QVariant varToQVariant(const Var& v);
-VE_API Var qVariantToVar(const QVariant& q);
+VE_QT_API QVariant varToQVariant(const Var& v);
+VE_QT_API Var qVariantToVar(const QVariant& q);
 
-VE_API QJsonValue varToQJsonValue(const Var& v);
-VE_API Var qJsonValueToVar(const QJsonValue& j);
+VE_QT_API QJsonValue varToQJsonValue(const Var& v);
+VE_QT_API Var qJsonValueToVar(const QJsonValue& j);
 
 inline QString varToQString(const Var& v) { return varToQVariant(v).toString(); }
 

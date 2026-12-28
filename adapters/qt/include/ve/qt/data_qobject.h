@@ -3,7 +3,7 @@
 // ----------------------------------------------------------------------------
 #pragma once
 
-#include "ve/global.h"
+#include "ve/qt/qt_global.h"
 
 #include <QObject>
 #include <QVariant>
@@ -14,7 +14,7 @@ namespace ve {
 class Data;
 class DataSignalBridge;
 
-class VE_API DataQObject : public QObject
+class VE_QT_API DataQObject : public QObject
 {
     Q_OBJECT
 

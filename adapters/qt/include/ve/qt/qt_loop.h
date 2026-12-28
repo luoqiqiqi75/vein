@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ve/core/loop.h"
+#include "ve/qt/qt_global.h"
 
 class QCoreApplication;
 class QEventLoop;
@@ -13,7 +14,7 @@ namespace ve::qt {
 // QObject timerEvent scheduler shared by both Qt loops (defined in qt_module.cpp).
 class QtTimers;
 
-class VE_API QtLoop : public Loop
+class VE_QT_API QtLoop : public Loop
 {
 public:
     explicit QtLoop(QEventLoop* loop = nullptr, const std::string& name = "qt");
@@ -30,7 +31,7 @@ private:
     std::unique_ptr<QtTimers> timers_;
 };
 
-class VE_API QtMainLoop : public Loop
+class VE_QT_API QtMainLoop : public Loop
 {
 public:
     explicit QtMainLoop(QCoreApplication* app = nullptr, const std::string& name = "qt.main");

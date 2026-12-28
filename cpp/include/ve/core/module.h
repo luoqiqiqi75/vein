@@ -62,6 +62,11 @@ private:
     VE_DECLARE_PRIVATE
 };
 
+template<> VE_API void Module::exeState<Module::INIT>();
+template<> VE_API void Module::exeState<Module::PREPARE>();
+template<> VE_API void Module::exeState<Module::READY>();
+template<> VE_API void Module::exeState<Module::DEINIT>();
+
 namespace module {
 
 // Global module factory (ve/factory/module). The single source of truth for

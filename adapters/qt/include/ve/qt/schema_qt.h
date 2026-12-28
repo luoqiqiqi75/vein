@@ -29,10 +29,10 @@ struct QJsonS
         return VarS::toAsset(qt::qJsonValueToVar(data), with_checksum, auto_ignore);
     }
 
-    VE_API static QJsonValue fromData(const Data* d);
-    VE_API static QJsonValue fromData(const Data* d, const ExportOptions& options);
-    VE_API static bool toData(Data* d, const QJsonValue& data);
-    VE_API static bool toData(Data* d, const QJsonValue& data, int copy_flags);
+    VE_QT_API static QJsonValue fromData(const Data* d);
+    VE_QT_API static QJsonValue fromData(const Data* d, const ExportOptions& options);
+    VE_QT_API static bool toData(Data* d, const QJsonValue& data);
+    VE_QT_API static bool toData(Data* d, const QJsonValue& data, int copy_flags);
 };
 
 struct QVariantS
@@ -51,10 +51,10 @@ struct QVariantS
         return VarS::toAsset(qt::qVariantToVar(data), with_checksum, auto_ignore);
     }
 
-    VE_API static QVariant fromData(const Data* d);
-    VE_API static QVariant fromData(const Data* d, const ExportOptions& options);
-    VE_API static bool toData(Data* d, const QVariant& data);
-    VE_API static bool toData(Data* d, const QVariant& data, int copy_flags);
+    VE_QT_API static QVariant fromData(const Data* d);
+    VE_QT_API static QVariant fromData(const Data* d, const ExportOptions& options);
+    VE_QT_API static bool toData(Data* d, const QVariant& data);
+    VE_QT_API static bool toData(Data* d, const QVariant& data, int copy_flags);
 };
 
 } // namespace ve::schema
