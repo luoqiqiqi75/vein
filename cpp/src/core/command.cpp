@@ -49,8 +49,7 @@ Command& Command::setContextDatas(Data* ctx_d, Data* in_d, Data* out_d)
 
 bool Command::valid() const
 {
-    return data() != nullptr && data()->get().isCallable()
-        && _p->ctx_d != nullptr && _p->in_d != nullptr && _p->out_d != nullptr;
+    return data() && data()->get().isCallable();
 }
 
 Command& Command::run()
@@ -120,46 +119,46 @@ static const Data* dataInstruction(const Factory& f, const std::string& key)
     return n ? n->find("instruction") : nullptr;
 }
 
-template<typename NodeT>
-static std::string buildUsageFromSchema(const std::string& key, const NodeT* schema)
+static std::string buildUsageFromSchema(const std::string& key, const Data* schema)
 {
-    const NodeT* props = schema ? schema->find("properties") : nullptr;
+    const Data* props = schema ? schema->find("properties") : nullptr;
     if (!props) return {};
 
     std::unordered_set<std::string> required;
-    if (const NodeT* req = schema->find("required"))
-        for (const NodeT* c : *req) required.insert(c->get().toString());
+    if (const Data* req = schema->find("required"))
+        for (const Data* c : *req) required.insert(c->get().toString());
 
     std::string built = key;
-    for (const NodeT* p : *props) {
+    for (const Data* p : *props) {
         std::string name(p->name());
         built += required.count(name) ? " <" + name + ">" : " [" + name + "]";
     }
     return built;
 }
 
-template<typename NodeT>
-static bool bindFromSchema(const NodeT* schema, const Strings& tokens, Data* in, std::string* err)
+static bool bindFromSchema(const Data* schema, const Strings& tokens, Data* in, std::string* err)
 {
-    const NodeT* props = schema ? schema->find("properties") : nullptr;
+    const Data* props = schema ? schema->find("properties") : nullptr;
     if (!props) return true;
 
     parse::Flags fl = parse::parseFlags(tokens, 0);
 
     std::unordered_set<std::string> required;
-    if (const NodeT* req = schema->find("required"))
-        for (const NodeT* c : *req) required.insert(c->get().toString());
+    if (const Data* req = schema->find("required"))
+        for (const Data* c : *req) required.insert(c->get().toString());
 
     int posCursor = 0;
-    for (const NodeT* p : *props) {
+    for (const Data* p : *props) {
         std::string name(p->name());
         Var::Type vt = schemaVarType(p->get("type").toString());
 
         std::string raw;
         bool have = false;
-        if (fl.has(name)) {
+        const auto shortName = p->get("short").toString();
+        const char alias = shortName.size() == 1 ? shortName.front() : 0;
+        if (fl.has(name, alias)) {
             have = true;
-            raw = fl.get(name);
+            raw = fl.get(name, alias);
             if (vt == Var::BOOL && raw.empty()) raw = "true";
         } else if (posCursor < fl.posCount()) {
             have = true;
@@ -195,66 +194,49 @@ bool withInstruction(const Factory& f, const std::string& key,
     });
 }
 
+bool instruction(const Factory& f, const std::string& key, Data* out)
+{
+    bool loaded = withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
+        out->fromAsset(instr);
+        resolveSchemas(out, root);
+    });
+    if (const Data* overlay = dataInstruction(f, key)) {
+        out->copy(overlay);
+        loaded = true;
+    }
+    return loaded;
+}
+
 std::string description(const Factory& f, const std::string& key)
 {
-    if (const Data* di = dataInstruction(f, key)) {
-        std::string desc = di->get("description").toString();
-        if (!desc.empty()) return desc;
-    }
-    std::string desc;
-    withInstruction(f, key, [&](const Asset* instr, const Asset*) {
-        desc = instr->get("description").toString();
-    });
-    return desc;
+    Data instr;
+    instruction(f, key, &instr);
+    return instr.get("description").toString();
+}
+
+std::string usage(const Data& instr, const std::string& key)
+{
+    std::string text = instr.get("usage").toString();
+    if (text.empty()) text = buildUsageFromSchema(key, instr.find("input_schema"));
+    return text.empty() ? key : text;
 }
 
 std::string usage(const Factory& f, const std::string& key)
 {
-    const Data* di = dataInstruction(f, key);
-    if (di) {
-        std::string u = di->get("usage").toString();
-        if (!u.empty()) return u;
-        if (const Data* ds = di->find("input_schema")) {
-            std::string built = buildUsageFromSchema(key, ds);
-            if (!built.empty()) return built;
-        }
-    }
-    std::string out = key;
-    withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
-        std::string u = instr->get("usage").toString();
-        if (!u.empty()) {
-            out = std::move(u);
-            return;
-        }
-        // Follow local $ref so usage matches terminal bind.
-        std::string built = buildUsageFromSchema(key, inputSchema(instr, root));
-        if (!built.empty()) out = std::move(built);
-    });
-    return out;
+    Data instr;
+    instruction(f, key, &instr);
+    return usage(instr, key);
 }
 
 bool bind(const Factory& f, const std::string& key, const Strings& tokens, Data* in, std::string* err)
 {
-    if (!in) { if (err) *err = "no input node"; return false; }
-
-    if (const Data* di = dataInstruction(f, key)) {
-        if (const Data* ds = di->find("input_schema"); ds && ds->find("properties")) {
-            return bindFromSchema(ds, tokens, in, err);
-        }
-    }
-
-    bool ok = true;
-    withInstruction(f, key, [&](const Asset* instr, const Asset* root) {
-        // inputSchema() resolves #/definitions/... against the shard root so
-        // instruction authors can keep JSON Schema $ref without breaking REPL bind.
-        ok = bindFromSchema(inputSchema(instr, root), tokens, in, err);
-    });
-    return ok;
+    Data instr;
+    instruction(f, key, &instr);
+    return bindFromSchema(instr.find("input_schema"), tokens, in, err);
 }
 
 bool bindJson(const std::string& json, Data* in, std::string* err)
 {
-    if (!in) { if (err) *err = "no input node"; return false; }
     if (!schema::toData<schema::JsonS>(in, json)) {
         if (err) *err = "invalid JSON";
         return false;

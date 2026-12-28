@@ -59,6 +59,8 @@ public:
 
     Data* set(const Var& v);
     Data* set(Var&& v);
+    using Object::trigger;
+    Data* trigger();
 
     bool update(const Var& v);
 
@@ -320,7 +322,7 @@ public:
         int index = 0;
         for (const auto& item : l) set(index++, item);
         while (count() > index) remove(count() - 1);
-        return set(get());
+        return trigger();
     }
     template<typename ListT> Data* fromList(const std::string& path, const ListT& l) { return at(path)->fromList(l); }
 
@@ -329,7 +331,7 @@ public:
         for (const auto& kv : d) {
             set(kv.first, kv.second);
         }
-        return set(get());
+        return trigger();
     }
     template<typename DictT> Data* fromDict(const std::string& path, const DictT& d) { return at(path)->fromDict(d); }
 

@@ -193,6 +193,11 @@ export class CommandRegistry {
   ) {
     this.#rootGetter = rootGetter;
     this.#assets = assets;
+    this.#registerBuiltins();
+  }
+
+  #registerBuiltins(): void {
+    this.reg("search", (params: CommandParams) => this.#search(params), "Search the data tree");
   }
 
   // --- Immutable Asset instruction namespace (`asset:/ve/factory/cmd/...`) ---
@@ -542,6 +547,7 @@ export class CommandRegistry {
     this.#fallbacks.clear();
     const root = this.#rootGetter();
     root.erase("ve/factory/cmd");
+    this.#registerBuiltins();
   }
 
   // --- execution ---
@@ -550,15 +556,11 @@ export class CommandRegistry {
   async runLocal<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
     const local = this.#local.get(key);
     if (local) return this.#runLocal<T>(local, params);
-    if (key === "search") {
-      if (Array.isArray(params)) return Result.fail("search requires named params", -2);
-      return this.#runBuiltinSearch(params) as Result<T>;
-    }
     return Result.fail<T>("command not found: " + key, -3);
   }
 
   async run<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
-    if (this.#local.has(key) || key === "search") return this.runLocal<T>(key, params);
+    if (this.#local.has(key)) return this.runLocal<T>(key, params);
     const runners = new Map<string, _RemoteRunner>();
     this.#remote.get(key)?.forEach(({ runner }, origin) => runners.set(origin, runner));
     for (const [origin, runner] of this.#fallbacks) {
@@ -582,7 +584,8 @@ export class CommandRegistry {
     return results;
   }
 
-  #runBuiltinSearch(params: Record<string, unknown>): Result<{ matches: string[]; count: number }> {
+  #search(params: CommandParams): Result<{ matches: string[]; count: number }> {
+    if (Array.isArray(params)) return Result.fail("search requires named params", -2);
     const pattern = typeof params.pattern === "string" ? params.pattern : "";
     const rootPath = typeof params.root === "string" ? params.root : "";
     const mode = (params.mode ?? "contains") as "contains" | "glob" | "exact";

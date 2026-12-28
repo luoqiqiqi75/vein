@@ -58,7 +58,7 @@ public:
         if (!data()->get("config/plugin/fixed").toBool(true)) {
             auto& f = command::factory();
             f.mount("plugin", schema::toAsset<schema::JsonS>(std::string(res::read("ve/core/cmd.json"))));
-            f.reg("plugin", Var::callable(Proc(loadPluginCmd)), loop::main());
+            command::reg(f, "plugin", loadPluginCmd, {}, loop::main());
         }
     }
 };

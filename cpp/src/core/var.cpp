@@ -8,6 +8,7 @@
 #include "ve/core/var.h"
 #include "ve/core/convert.h"
 
+#include <exception>
 #include <iomanip>
 #include <cstdio>
 #include <thread>
@@ -318,18 +319,14 @@ Bytes Var::toBin() const {
 Var::ListV Var::toList() && { return _type == LIST ? std::move(*_storage._list) : ListV{}; }
 const Var::ListV& Var::toList() const & { return _type == LIST ? *_storage._list : basic::_t_static_var_helper<ListV>::var; }
 Var::ListV& Var::toList() & {
-    if (_type == LIST) return *_storage._list;
-    thread_local ListV scratch;
-    scratch.clear();
-    return scratch;
+    if (_type != LIST) std::terminate();
+    return *_storage._list;
 }
 Var::DictV Var::toDict() && { return _type == DICT ? std::move(*_storage._dict) : DictV{}; }
 const Var::DictV& Var::toDict() const & { return _type == DICT ? *_storage._dict : basic::_t_static_var_helper<DictV>::var; }
 Var::DictV& Var::toDict() & {
-    if (_type == DICT) return *_storage._dict;
-    thread_local DictV scratch;
-    scratch.clear();
-    return scratch;
+    if (_type != DICT) std::terminate();
+    return *_storage._dict;
 }
 
 void* Var::toPointer() const { return _type == POINTER ? _storage._pointer : nullptr; }
@@ -340,10 +337,8 @@ const Var::CallableV& Var::toCallable() const {
     return (_type == CALLABLE && _storage._callable) ? *_storage._callable : empty_callable;
 }
 Var::CallableV& Var::toCallable() {
-    if (_type == CALLABLE && _storage._callable) return *_storage._callable;
-    thread_local CallableV scratch;
-    scratch = nullptr;
-    return scratch;
+    if (_type != CALLABLE) std::terminate();
+    return *_storage._callable;
 }
 
 // Custom extraction
@@ -352,10 +347,8 @@ const Var::CustomV& Var::toCustom() const {
     return (_type == CUSTOM && _storage._custom) ? _storage._custom->value : empty_custom;
 }
 Var::CustomV& Var::toCustom() {
-    if (_type == CUSTOM && _storage._custom) return _storage._custom->value;
-    thread_local CustomV scratch;
-    scratch.reset();
-    return scratch;
+    if (_type != CUSTOM) std::terminate();
+    return _storage._custom->value;
 }
 
 // value assignment

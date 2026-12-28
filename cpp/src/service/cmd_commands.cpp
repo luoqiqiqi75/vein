@@ -319,9 +319,9 @@ static Result search(Data* ctx, Data* in, Data* out)
 
 void registerCmdCommands(Factory& f)
 {
-    f.reg("save", Var::callable(Proc(cmd::save)));
-    f.reg("load", Var::callable(Proc(cmd::load)));
-    f.reg("search", Var::callable(Proc(cmd::search)));
+    command::reg(f, "save", cmd::save);
+    command::reg(f, "load", cmd::load);
+    command::reg(f, "search", cmd::search);
 }
 
 } // namespace service

@@ -70,7 +70,7 @@ public:
     template<typename RetT = Var, typename... Params>
     static RetT exec(Var v, Params&&... params)
     {
-        if (v.isNull() || !v.isCallable()) return RetT{};
+        if (!v.isCallable()) return RetT{};
         return v.invoke(std::forward<Params>(params)...).template as<RetT>();
     }
 

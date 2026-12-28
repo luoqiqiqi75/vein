@@ -272,7 +272,7 @@ void QuickRootData::trigger(const QString& path) const
     }
     Data* child = _p->d->find(qt::qStringToUtf8(path));
     if (child) {
-        child->set(child->get());
+        child->trigger();
     }
 }
 

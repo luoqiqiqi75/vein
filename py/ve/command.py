@@ -211,6 +211,10 @@ class CommandRegistry:
         self._local: Dict[str, _LocalEntry] = {}
         self._remote: Dict[str, Dict[str, Tuple[Dict[str, Any], _RemoteRunner]]] = {}
         self._fallbacks: Dict[str, _RemoteRunner] = {}
+        self._register_builtins()
+
+    def _register_builtins(self) -> None:
+        self.reg("search", self._search, description="Search the data tree")
 
     # --- Immutable Asset instruction namespace (`asset:/ve/factory/cmd/...`) ---
 
@@ -646,21 +650,18 @@ class CommandRegistry:
         self._remote.clear()
         self._fallbacks.clear()
         self._root_getter().erase("ve/factory/cmd")
+        self._register_builtins()
 
     # --- execution ---
 
     async def run_local(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
-        """Execute only local commands or built-in search (never forward to remote peers)."""
+        """Execute only locally registered commands."""
         if isinstance(params, list) and kwargs:
             return Result.fail("cannot mix positional and named params", -2)
         merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
         if key in self._local:
             return await self._run_local(self._local[key], merged)
-        if key == "search":
-            if isinstance(merged, list):
-                return Result.fail("search requires named params", -2)
-            return self._run_builtin_search(merged)
         return Result.fail(f"command not found: {key}", -3)
 
     async def run(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
@@ -668,7 +669,7 @@ class CommandRegistry:
             return Result.fail("cannot mix positional and named params", -2)
         merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
-        if key in self._local or key == "search":
+        if key in self._local:
             return await self.run_local(key, merged)
         runners = {origin: pair[1] for origin, pair in self._remote.get(key, {}).items()}
         for origin, runner in self._fallbacks.items():
@@ -695,7 +696,9 @@ class CommandRegistry:
             results.append(await self.run(k, p))
         return results
 
-    def _run_builtin_search(self, params: Dict[str, Any]) -> Result:
+    def _search(self, *args: Any, **params: Any) -> Result:
+        if args:
+            return Result.fail("search requires named params", -2)
         pattern = str(params.get("pattern", ""))
         root_path = str(params.get("root", ""))
         base_root = self._root_getter()

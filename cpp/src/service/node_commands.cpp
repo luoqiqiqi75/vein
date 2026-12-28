@@ -35,7 +35,7 @@ static Result get(Data* ctx, Data* params, Data* data)
 {
     Data* r = root(ctx);
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     data->at("value")->set(target->get());
     return Result::ok();
@@ -48,12 +48,7 @@ static Result set(Data* ctx, Data* params, Data* data)
     if (!vn) return Result::fail(ERR_INVALID, "value required");
     Data* target = r->at(params->get("path").toString());
     if (!target) return Result::fail(ERR_INVALID, "invalid path");
-    // Schema import expands arrays into anonymous children (or reserves LIST).
-    // A set writes the array as one value, while a push keeps its elements as tree nodes.
-    const auto [vn_cc, vn_nc] = vn->capacity();
-    const bool is_list = vn->get().isList()
-        || (vn->get().isNull() && vn_cc >= 0 && vn_nc < 0);
-    if (is_list)
+    if (schema::VarS::containerType(vn) == Var::LIST)
         target->set(schema::VarS::fromNode(vn, {false}));
     else
         target->copy(vn);
@@ -82,7 +77,7 @@ static Result pull(Data* ctx, Data* params, Data* data)
 {
     Data* r = root(ctx);
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     std::string format = params->get("format").toString();
     if (!format.empty()) {
@@ -107,7 +102,7 @@ static Result meta(Data* ctx, Data* params, Data* data)
 {
     Data* r = root(ctx);
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     setMeta(data, target);
     return Result::ok();
@@ -117,7 +112,7 @@ static Result children(Data* ctx, Data* params, Data* out)
 {
     Data* r = root(ctx);
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     const int offset = params->get("offset").toInt(0);
     const int limit = params->get("limit").toInt(-1);
@@ -126,12 +121,11 @@ static Result children(Data* ctx, Data* params, Data* out)
     Data* list = out->at("children");
     auto entries = target->childEntries(offset, limit);
     list->reserve(entries.sizeAsInt());
-    if (entries.empty()) return Result::ok();
     for (const auto& entry : entries) {
         Data* item = list->append();
         item->set("key", entry.key);
-        if (with_value && entry.data) item->at("value")->set(entry.data->get());
-        if (with_meta && entry.data) setMeta(item, entry.data);
+        if (with_value) item->at("value")->set(entry.data->get());
+        if (with_meta) setMeta(item, entry.data);
     }
     return Result::ok();
 }
@@ -150,7 +144,7 @@ static Result reorder(Data* ctx, Data* params, Data* data)
 {
     Data* r = root(ctx);
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
 
     const bool hasFrom = params->find("from") != nullptr;
@@ -173,41 +167,21 @@ static Result reorder(Data* ctx, Data* params, Data* data)
         }
         changed = target->reorder(from, to);
     } else if (orderNode) {
+        const auto order = schema::VarS::fromNode(orderNode, {false}).toList();
+        if (order.empty()) return Result::fail(ERR_INVALID, "order must be a non-empty array");
         Data::Datas picked;
-        if (!orderNode->empty()) {
-            if (!orderNode->child(0)->name().empty()) {
-                return Result::fail(ERR_INVALID, "order must be an array");
+        picked.reserve(order.size());
+        const Data* parent = target;
+        for (const auto& value : order) {
+            if (value.isInt()) {
+                if (auto* child = parent->child(value.toInt())) picked.push_back(child);
+            } else if (value.isString()) {
+                const auto key = value.toString();
+                if (key.empty()) continue;
+                if (auto* child = parent->atKey(key)) picked.push_back(child);
+            } else {
+                return Result::fail(ERR_INVALID, "order items must be keys or indices");
             }
-            picked.reserve(static_cast<size_t>(orderNode->count()));
-            for (auto* item : *orderNode) {
-                const Var v = item->get();
-                if (v.isInt()) {
-                    if (auto* c = target->child(v.toInt())) picked.push_back(c);
-                } else if (v.isString()) {
-                    const std::string k = v.toString();
-                    if (!k.empty()) {
-                        if (auto* c = static_cast<const Data*>(target)->atKey(k)) picked.push_back(c);
-                    }
-                } else {
-                    return Result::fail(ERR_INVALID, "order items must be keys or indices");
-                }
-            }
-        } else if (const auto list = orderNode->get().toList(); !list.empty()) {
-            picked.reserve(list.size());
-            for (const auto& v : list) {
-                if (v.isInt()) {
-                    if (auto* c = target->child(v.toInt())) picked.push_back(c);
-                } else if (v.isString()) {
-                    const std::string k = v.toString();
-                    if (!k.empty()) {
-                        if (auto* c = static_cast<const Data*>(target)->atKey(k)) picked.push_back(c);
-                    }
-                } else {
-                    return Result::fail(ERR_INVALID, "order items must be keys or indices");
-                }
-            }
-        } else {
-            return Result::fail(ERR_INVALID, "order must be a non-empty array");
         }
         changed = target->reorder(picked);
     } else {
@@ -225,8 +199,7 @@ static Result trigger(Data* ctx, Data* params, Data*)
     std::string path = params->get("path").toString();
     Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
-    Var value = target->get();
-    target->trigger<Data::DATA_CHANGED>(value, value);
+    target->trigger();
     return Result::ok();
 }
 
@@ -236,7 +209,7 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
     if (!s || !s->send) return Result::fail(ERR_UNSUPPORTED, "subscribe not supported");
     Data* r = s->root;
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     const int depth = params->get("depth").toInt(-1);
     const std::string target_path = target->path(r);
@@ -248,13 +221,13 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
 
     auto deliver = [r, target, target_path, depth, alive, send_fn = std::move(send_fn)](const Var& new_v) {
         if (!alive->load(std::memory_order_acquire)) return;
-        Data* cur = target_path.empty() ? r : r->find(target_path);
+        Data* cur = r->find(target_path);
         // A queued signal from a moved node cannot describe the new occupant of this path.
         if (cur != target) return;
         Var::DictV ev;
         ev["event"] = Var("data.changed");
         ev["path"]  = Var(target_path);
-        if (depth == 0 || cur->capacity().first < 0) {
+        if (depth == 0 || schema::VarS::containerType(cur) == Var::NONE) {
             ev["data"] = new_v;
         } else {
             ev["data"] = schema::fromNode<schema::VarS>(cur, schema::VarS::ExportOptions{true, depth});
@@ -292,7 +265,7 @@ static Result unsubscribe(Data* ctx, Data* params, Data*)
     if (!s) return Result::fail(ERR_UNSUPPORTED, "unsubscribe not supported");
     Data* r = s->root;
     std::string path = normalizePath(params->get("path").toString());
-    Data* target = path.empty() ? r : r->find(path);
+    Data* target = r->find(path);
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     target->disconnect(s);
     return Result::ok();
@@ -320,25 +293,11 @@ static Result describe(Data*, Data* params, Data* data)
 
     const Factory& sf = factory::at("service/op");
     const Factory& cf = command::factory();
-    const Factory* owner = nullptr;
-    if (Data* n = sf.data(name, VE_FACTORY_KEY_SEP); n && n->get().isCallable()) {
-        owner = &sf;
-    } else if (Data* n = cf.data(name, VE_FACTORY_KEY_SEP); n && n->get().isCallable()) {
-        owner = &cf;
-    }
+    const Factory* owner = sf.has(name) ? &sf : cf.has(name) ? &cf : nullptr;
     if (!owner) return Result::fail(ERR_NOT_FOUND, "not found: " + name);
 
+    command::instruction(*owner, name, data);
     data->set("name", name);
-    command::withInstruction(*owner, name, [&](const Asset* instr, const Asset* root) {
-        data->fromAsset(instr);
-        // Expand local #/definitions $ref against this shard's root so clients see concrete schemas.
-        command::resolveSchemas(data, root);
-    });
-    if (const Data* cmd_d = owner->data(name, VE_FACTORY_KEY_SEP)) {
-        if (const Data* di = cmd_d->find("instruction")) {
-            data->copy(di);
-        }
-    }
     return Result::ok();
 }
 
@@ -352,21 +311,19 @@ static Result describe(Data*, Data* params, Data* data)
 // via ve_embed_files and mounted as immutable Asset shards at asset:/ve/factory/{name}.
 VE_API void registerNodeCommands(Factory& op_f)
 {
-    auto R = [&](const char* key, auto callable) { op_f.reg(key, std::move(Var::callable(callable))); };
-
-    R("get",         op::get);
-    R("set",         op::set);
-    R("pull",        op::pull);
-    R("push",        op::push);
-    R("meta",        op::meta);
-    R("children",    op::children);
-    R("erase",       op::erase);
-    R("reorder",     op::reorder);
-    R("trigger",     op::trigger);
-    R("subscribe",   op::subscribe);
-    R("unsubscribe", op::unsubscribe);
-    R("commands",    op::commandList);
-    R("describe",    op::describe);
+    command::reg(op_f, "get",         op::get);
+    command::reg(op_f, "set",         op::set);
+    command::reg(op_f, "pull",        op::pull);
+    command::reg(op_f, "push",        op::push);
+    command::reg(op_f, "meta",        op::meta);
+    command::reg(op_f, "children",    op::children);
+    command::reg(op_f, "erase",       op::erase);
+    command::reg(op_f, "reorder",     op::reorder);
+    command::reg(op_f, "trigger",     op::trigger);
+    command::reg(op_f, "subscribe",   op::subscribe);
+    command::reg(op_f, "unsubscribe", op::unsubscribe);
+    command::reg(op_f, "commands",    op::commandList);
+    command::reg(op_f, "describe",    op::describe);
 }
 
 void runForeground(Command& command)
@@ -422,7 +379,7 @@ static void formatReply(Data* ctx, const Result& result)
     ctx->set("code", static_cast<std::int64_t>(result.code()));
     if (result.isError()) {
         // The dispatcher preallocates data even when the failed command writes nothing.
-        if (Data* d = ctx->find("data"); d && d->capacity().first < 0 && d->get().isNull())
+        if (Data* d = ctx->find("data"); d && schema::VarS::containerType(d) == Var::NONE && d->get().isNull())
             ctx->erase("data");
     }
     if (!result.message().empty()) ctx->set("message", result.message());
@@ -467,17 +424,14 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
     };
     ctx->erase("data");
     if (Data* batch = ctx->find("batch")) {
-        // Native callers may construct lists directly with append() or reserve(0).
-        const auto items = batch->children();
-        const auto [b_cc, b_nc] = batch->capacity();
-        const bool is_list = batch->get().isList()
-            || (batch->get().isNull() && ((b_cc >= 0 && b_nc < 0) || !items.empty()));
-        if (!is_list)
+        const auto value = batch->get();
+        if (value.isList()) schema::VarS::toData(batch, value, Data::COPY_STRICT);
+        else if (!value.isNull() || schema::VarS::containerType(batch) != Var::LIST)
             return reject(Result::fail(ERR_INVALID, "batch must be a list"));
+        const auto items = batch->children();
         Data* out = ctx->at("data");
         out->reserve(items.sizeAsInt());
         for (auto* item : items) {
-            if (!item->name().empty()) return reject(Result::fail(ERR_INVALID, "batch must be a list"));
             auto result = add(item, out->append());
             if (!result) return reject(result);
         }

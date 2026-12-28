@@ -204,7 +204,7 @@ public:
     std::string toString(const std::string& def = "") const;
     Bytes toBin() const;
 
-    // Named Vars expose their storage. A temporary must return an owning container.
+    // Mutable references require the matching type. Temporaries return owning containers.
     const ListV& toList() const &;
     ListV& toList() &;
     ListV toList() &&;

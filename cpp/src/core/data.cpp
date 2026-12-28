@@ -209,6 +209,14 @@ Data* Data::set(Var&& v)
     return this;
 }
 
+Data* Data::trigger()
+{
+    const Var current = get();
+    trigger<DATA_CHANGED>(current, current);
+    if (isWatching()) activate(DATA_CHANGED, this);
+    return this;
+}
+
 bool Data::update(const Var& v)
 {
     Var old(v);
@@ -414,10 +422,7 @@ bool Data::insert(Data* child, int index)
             return false;
         }
     }
-    if (old_parent) {
-        veLogW << "<ve.data> insert child with parent " << child->path() << " to " << path();
-        old_parent->take(child);
-    }
+    if (old_parent) old_parent->take(child);
 
     std::string key;
     {
@@ -494,10 +499,7 @@ bool Data::insert(const Datas& children, int index)
 
     // detach from existing parents (before locking, take() will lock)
     for (auto* c : children) {
-        if (c->parent()) {
-            veLogW << "<ve.data> batch insert child with parent " << c->path() << " to " << path();
-            c->parent()->take(c);
-        }
+        if (auto* parent = c->parent()) parent->take(c);
     }
 
     std::string firstKey;

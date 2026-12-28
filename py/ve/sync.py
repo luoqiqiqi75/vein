@@ -131,7 +131,7 @@ class SyncHub:
             return None
         cmd_name = item.get("cmd")
         if isinstance(cmd_name, str) and cmd_name:
-            if not self._cmd.has(cmd_name, local_only=True) and cmd_name != "search":
+            if not self._cmd.has(cmd_name, local_only=True):
                 return {"code": -3, "message": f"unknown: {cmd_name}"}
             return None
         return {"code": -2, "message": "op or cmd required"}

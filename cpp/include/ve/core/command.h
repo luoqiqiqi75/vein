@@ -304,11 +304,15 @@ inline bool withInstruction(const std::string& key,
                             const std::function<void(const Asset* instr, const Asset* root)>& fn)
 { return withInstruction(factory(), key, fn); }
 
+// Load the Asset instruction, then apply the factory's Data overrides.
+VE_API bool instruction(const Factory& f, const std::string& key, Data* out);
+
 // One-line description from instruction/description
 VE_API std::string description(const Factory& f, const std::string& key);
 inline std::string description(const std::string& key) { return description(factory(), key); }
 
 // Terminal usage line: explicit instruction/usage, else synthesized from input_schema
+VE_API std::string usage(const Data& instruction, const std::string& key);
 VE_API std::string usage(const Factory& f, const std::string& key);
 inline std::string usage(const std::string& key) { return usage(factory(), key); }
 

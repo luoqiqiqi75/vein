@@ -98,7 +98,7 @@ export class SyncHub {
     if (typeof item.op === "string" && item.op) {
       if (!Object.hasOwn(operations, item.op)) return error("unknown: " + item.op, -3);
     } else if (typeof item.cmd === "string" && item.cmd) {
-      if (item.cmd !== "search" && !this.registry.has(item.cmd, true)) return error("unknown: " + item.cmd, -3);
+      if (!this.registry.has(item.cmd, true)) return error("unknown: " + item.cmd, -3);
     } else return error("op or cmd required");
   }
 

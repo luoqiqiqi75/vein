@@ -10,7 +10,8 @@
   - `<key>/instruction/description` — one-line summary
   - `<key>/instruction/usage` — optional CLI usage line (otherwise synthesized from `input_schema`)
   - `<key>/instruction/input_schema` / `output_schema` — JSON Schema (local `$ref` such as `#/definitions/...` resolves strictly against the enclosing `Asset` shard root, isolating plugins from one another)
-  - Because registration (`Data`) and documentation (`Asset`) are separated, registering callables and mounting JSON instruction shards work in any order without clobbering `Var::CALLABLE`.
+  - Use `command::reg(factory, key, fn)` for a specific factory. The default overload registers in `cmd`. Node operations and terminal commands use separate factories, `service/op` and `service/repl`.
+  - `command::instruction(factory, key, out)` loads the mounted instruction, resolves local schema references and copies the factory's `instruction` overrides over it. A command can supply all of its metadata through Data alone. Help, description, usage and CLI binding read the same definition.
 - **Python and JavaScript** store the handler in the registry and expose live instruction metadata under `ve/factory/cmd/<path>/instruction` in the registry's Data tree.
 - All three servers expose `op: "commands"`, `op: "describe"` and HTTP `GET /cmd/<name>` for discovery. A C++ reader can use `command::withInstruction` to keep the Asset shard alive during a read.
 
@@ -44,6 +45,7 @@ All three languages share the same `Result` code convention:
 ### Python & JavaScript (`py/ve/command.py`, `js/src/command.ts`)
 
 - Register ordinary sync/async functions (`@ve.cmd.reg("job.compute")` in Python, `ve.cmd.reg("job.compute", fn)` in JS), or pass `raw=True` to receive `(ctx, in_d, out_d)` `Data` nodes directly.
+- A new registry registers `search` locally. It is listed in `commands`, supports `describe` and can be overridden or unregistered. `clear()` restores the built-in registration.
 - Python infers `input_schema` automatically from type annotations and default values.
 - `cmd.batch(items)` runs a sequence of commands and returns `List[Result]` / `Result[]`.
 

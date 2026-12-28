@@ -206,6 +206,13 @@ Asset::Pack XmlS::toAsset(const std::string& data, bool with_checksum, bool auto
 // VarS
 // ============================================================================
 
+Var::Type VarS::containerType(const Data* d)
+{
+    const auto [children, names] = d->capacity();
+    if (names >= 0) return Var::DICT;
+    return children >= 0 ? Var::LIST : Var::NONE;
+}
+
 template<typename NodeT>
 static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int current_depth = 0)
 {
@@ -222,15 +229,11 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int
                 return nm.empty() ? Var(Var::ListV{}) : Var(Var::DictV{});
             }
         }
-        if constexpr (std::is_same_v<NodeT, Data>) {
-            const auto [cc, nc] = d->capacity();
-            if (nc >= 0) return Var(Var::DictV{});
-            if (cc >= 0) return Var(Var::ListV{});
-        } else {
-            const Var::Type t = d->type();
-            if (t == Var::DICT) return Var(Var::DictV{});
-            if (t == Var::LIST) return Var(Var::ListV{});
-        }
+        Var::Type t;
+        if constexpr (std::is_same_v<NodeT, Data>) t = VarS::containerType(d);
+        else t = d->type();
+        if (t == Var::DICT) return Var(Var::DictV{});
+        if (t == Var::LIST) return Var(Var::ListV{});
         return Var();
     };
 

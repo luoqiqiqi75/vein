@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <optional>
 #include <map>
-#include <unordered_map>
 #include <unordered_set>
 
 namespace ve {
@@ -248,7 +247,6 @@ static std::pair<Data*, size_t> resolveFactoryCommand(const Factory& factory,
 static void prepareContext(Data* ctx,
                            const std::vector<std::string>& args)
 {
-    if (!ctx) return;
     Data* argv = ctx->at("argv");
     for (const auto& arg : args) {
         argv->append()->set(arg);
@@ -257,7 +255,6 @@ static void prepareContext(Data* ctx,
 
 static void updateCurrentFromOut(Data*& current, Data* out)
 {
-    if (!out) return;
     if (auto* cd = out->find("current")) {
         if (auto* p = cd->get().toPointer()) {
             current = static_cast<Data*>(p);
@@ -352,7 +349,6 @@ static Data* resolveNode(Data* root, Data* cur, const std::string& path)
 static std::vector<std::string> argvFromContext(Data* ctx)
 {
     std::vector<std::string> args;
-    if (!ctx) return args;
     if (auto* argv = ctx->find("argv")) {
         for (auto* arg : *argv)
             args.push_back(arg->getString());
@@ -360,25 +356,15 @@ static std::vector<std::string> argvFromContext(Data* ctx)
     return args;
 }
 
-static Data* targetFromArgs(Data* root, Data* cur, const std::vector<std::string>& args, int argIdx = 1)
-{
-    if ((int)args.size() > argIdx && !args[argIdx].empty() && args[argIdx][0] != '-') {
-        auto* n = resolveNode(root, cur, args[argIdx]);
-        if (n) return n;
-    }
-    return cur;
-}
-
 static void setCurrentOut(Data* out, Data* cur, Data* root)
 {
-    if (!out || !cur) return;
     out->at("current")->set(Var::ptr(cur));
     if (root) out->at("path")->set(cur->path(root));
 }
 
 static void setTextOut(Data* out, const std::string& text)
 {
-    if (out && !text.empty()) out->at("text")->set(text);
+    if (!text.empty()) out->at("text")->set(text);
 }
 
 static Result assetReadOnlyError()
@@ -757,9 +743,7 @@ static Result set(Data* ctx, Data* in, Data* out)
             t = resolveNode(s->root, s->current, f.pos(0));
             if (!t) return Result::fail("not found: " + f.pos(0));
         } else return Result::fail("usage: set [path] --trigger");
-        Var value = t->get();
-        t->trigger<Data::DATA_CHANGED>(value, value);
-        if (t->isWatching()) t->activate(Data::DATA_CHANGED, t);
+        t->trigger();
         setTextOut(out, "triggered: " + c.cyan + nodeSummary(t) + c.reset + "\n");
         return Result::ok();
     }
@@ -795,7 +779,9 @@ static Result mk(Data* ctx, Data* in, Data* out)
     auto f = parseFlags(args);
     auto name = f.get("name", 'n');
     if (!name.empty() || f.has("anon", 'a')) {
-        auto* t = targetFromArgs(s->root, s->current, args);
+        auto path = f.pos(0);
+        auto* t = resolveNode(s->root, s->current, path);
+        if (!t) return Result::fail("not found: " + path);
         auto ovStr = f.get("overlap", 'o', "0");
         int overlap = isInt(ovStr) ? std::stoi(ovStr) : 0;
         auto atStr = f.get("at");
@@ -836,7 +822,10 @@ static Result rm(Data* ctx, Data* in, Data* out)
     auto c = C::from(ctx);
     auto args = argvFromContext(ctx);
     auto f = parseFlags(args);
-    auto* t = targetFromArgs(s->root, s->current, args);
+    auto path = f.pos(0);
+    if (path.empty()) path = f.get("clear", 'c');
+    auto* t = resolveNode(s->root, s->current, path);
+    if (!t) return Result::fail("not found: " + path);
     auto resetCurrentIfDeleted = [&](Data* victim) {
         if (!victim) return;
         if (s->current == victim || victim->isAncestorOf(s->current)) {
@@ -876,8 +865,11 @@ static Result rm(Data* ctx, Data* in, Data* out)
     if (f.has("all")) {
         auto nm = f.get("all");
         if (nm.empty()) return Result::fail("usage: rm --all <name>");
-        for (Data* victim : t->children(nm)) resetCurrentIfDeleted(victim);
-        int n = t->remove(nm);
+        int n = 0;
+        for (Data* victim : t->children(nm)) {
+            resetCurrentIfDeleted(victim);
+            if (t->remove(victim)) ++n;
+        }
         setTextOut(out, "removed " + std::to_string(n) + " children named " + c.cyan + "'" + nm + "'" + c.reset + "\n");
         return Result::ok();
     }
@@ -1326,24 +1318,9 @@ static Result help(Data* ctx, Data* in, Data* out)
     // --- Single command help ---
     if (!topic.empty()) {
         Data merged;
-        auto loadInstr = [&](const Factory& f) -> bool {
-            bool has = false;
-            command::withInstruction(f, topic, [&](const Asset* instr, const Asset* root) {
-                merged.fromAsset(instr);
-                command::resolveSchemas(&merged, root);
-                has = true;
-            });
-            if (const Data* cmd_d = f.data(topic, VE_FACTORY_KEY_SEP)) {
-                if (const Data* di = cmd_d->find("instruction")) {
-                    merged.copy(di);
-                    has = true;
-                }
-            }
-            return has;
-        };
-
-        bool found = loadInstr(replF) || loadInstr(cmdF);
-        if (found) {
+        const Factory* owner = replF.has(topic) ? &replF : cmdF.has(topic) ? &cmdF : nullptr;
+        if (!owner) return Result::fail("unknown command: " + topic);
+        if (command::instruction(*owner, topic, &merged)) {
             if (jsonMode) {
                 merged.set("name", topic);
                 setTextOut(out, schema::fromData<schema::JsonS>(&merged) + "\n");
@@ -1356,36 +1333,19 @@ static Result help(Data* ctx, Data* in, Data* out)
             if (!desc.empty()) rendered += " - " + desc;
             rendered += "\n";
 
-            // Only emit Usage/Parameters when the instruction actually carries
-            // structured info — a description-only entry stays a single line.
-            std::string explicitUsage = merged.get("usage").toString();
             const Data* schema = merged.find("input_schema");
             const Data* props = schema ? schema->find("properties") : nullptr;
-            bool hasProps = props && !props->empty();
-
-            if (!explicitUsage.empty() || hasProps) {
-                std::string usage = explicitUsage;
-                if (usage.empty() && props) {
-                    std::unordered_set<std::string> req;
-                    if (const Data* r = schema->find("required"))
-                        for (const Data* ch : *r) req.insert(ch->get().toString());
-                    usage = topic;
-                    for (const Data* p : *props) {
-                        std::string pname(p->name());
-                        usage += req.count(pname) ? " <" + pname + ">" : " [" + pname + "]";
-                    }
-                }
-                rendered += "\n" + c.dim + "Usage:" + c.reset + " " + usage + "\n";
-            }
+            const bool hasProps = props && !props->empty();
+            if (hasProps || !merged.get("usage").toString().empty())
+                rendered += "\n" + c.dim + "Usage:" + c.reset + " " + command::usage(merged, topic) + "\n";
 
             if (hasProps) {
                 std::unordered_set<std::string> req;
                 if (const Data* r = schema->find("required"))
                     for (const Data* ch : *r) req.insert(ch->get().toString());
 
-                bool hasParams = false;
+                rendered += "\n" + c.dim + "Parameters:" + c.reset + "\n";
                 for (const Data* p : *props) {
-                    if (!hasParams) { rendered += "\n" + c.dim + "Parameters:" + c.reset + "\n"; hasParams = true; }
                     std::string pname(p->name());
                     std::string ptype = p->get("type").toString();
                     std::string pdesc = p->get("description").toString();
@@ -1406,15 +1366,6 @@ static Result help(Data* ctx, Data* in, Data* out)
             return Result::ok();
         }
 
-        // No instruction subtree — but the command itself may still be a
-        // registered callable. Treat that as an "(empty)" help entry.
-        Data* cmd_d = replF.data(topic, VE_FACTORY_KEY_SEP);
-        if (!cmd_d || !cmd_d->get().isCallable()) {
-            cmd_d = cmdF.data(topic, VE_FACTORY_KEY_SEP);
-        }
-        if (!cmd_d || !cmd_d->get().isCallable()) {
-            return Result::fail("unknown command: " + topic);
-        }
         setTextOut(out, c.bold + topic + c.reset + "\n  " + c.dim + "(empty)" + c.reset + "\n");
         return Result::ok();
     }
@@ -1425,14 +1376,9 @@ static Result help(Data* ctx, Data* in, Data* out)
         auto addCmds = [&](const Factory& f, const char* source) {
             for (auto& key : f.keys()) {
                 Data* item = listing.at("commands")->append();
+                command::instruction(f, key, item);
                 item->set("name", key);
                 item->set("source", source);
-                command::withInstruction(f, key, [&](const Asset* instr, const Asset*) {
-                    item->fromAsset(instr);
-                });
-                if (const Data* cmd_d = f.data(key, VE_FACTORY_KEY_SEP)) {
-                    if (const Data* di = cmd_d->find("instruction")) item->copy(di);
-                }
             }
         };
         addCmds(replF, "repl");
@@ -1441,100 +1387,42 @@ static Result help(Data* ctx, Data* in, Data* out)
         return Result::ok();
     }
 
-    // Group repl commands by category
-    std::unordered_map<std::string, std::vector<std::string>> groups;
-    std::vector<std::string> uncategorized;
-
-    for (auto& key : replF.keys()) {
-        if (key == "g" || key == "s") continue;
-        std::string cat;
-        command::withInstruction(replF, key, [&](const Asset* instr, const Asset*) {
-            cat = instr->get("category").toString();
-        });
-        if (cat.empty()) uncategorized.push_back(key);
-        else groups[cat].push_back(key);
-    }
-
+    using Group = std::map<std::string, std::string>;
+    auto summary = [&](const std::string& key, const Data& instr) {
+        auto usage = command::usage(instr, key);
+        auto desc = instr.get("description").toString();
+        std::string line = "  " + c.green + usage + c.reset;
+        if (!desc.empty()) line += std::string(usage.size() < 30 ? 30 - usage.size() : 2, ' ') + desc;
+        return line + "\n";
+    };
     std::string text;
-    for (auto& cat : kCategories) {
-        auto it = groups.find(cat.id);
-        if (it == groups.end() || it->second.empty()) continue;
-
-        text += c.bold;
-        text += c.yellow;
-        text += "=== ";
-        text += cat.title;
-        text += " ===";
-        text += c.reset;
+    auto emitGroup = [&](const std::string& title, const Group& group) {
+        if (group.empty()) return;
+        text += c.bold + c.yellow + "=== " + title + " ===" + c.reset + "\n";
+        for (const auto& entry : group) text += entry.second;
         text += "\n";
+    };
 
-        auto& keys = it->second;
-        std::sort(keys.begin(), keys.end());
-        for (auto& key : keys) {
-            std::string usage;
-            std::string desc;
-            command::withInstruction(replF, key, [&](const Asset* instr, const Asset*) {
-                usage = instr->get("usage").toString();
-                desc  = instr->get("description").toString();
-            });
-            if (usage.empty()) usage = key;
-
-            text += "  " + c.green + usage + c.reset;
-            if (!desc.empty()) {
-                int pad = 30 - (int)usage.size();
-                text += std::string(pad > 0 ? pad : 2, ' ') + desc;
-            }
-            text += "\n";
-        }
-        text += "\n";
+    std::map<std::string, Group> groups;
+    for (const auto& key : replF.keys()) {
+        if (key == "g" || key == "s") continue;
+        Data instr;
+        command::instruction(replF, key, &instr);
+        groups[instr.get("category").toString()][key] = summary(key, instr);
     }
+    for (const auto& cat : kCategories) emitGroup(cat.title, groups[cat.id]);
+    emitGroup("Other", groups[""]);
 
-    if (!uncategorized.empty()) {
-        std::sort(uncategorized.begin(), uncategorized.end());
-        text += c.bold + c.yellow + "=== Other ===" + c.reset + "\n";
-        for (auto& key : uncategorized) {
-            auto desc = command::description(replF, key);
-            text += "  " + c.green + key + c.reset;
-            if (!desc.empty()) { int pad = 30 - (int)key.size(); text += std::string(pad > 0 ? pad : 2, ' ') + desc; }
-            text += "\n";
-        }
-        text += "\n";
+    std::map<std::string, Group> modules;
+    for (const auto& key : cmdF.keys()) {
+        Data instr;
+        command::instruction(cmdF, key, &instr);
+        auto dot = key.find('.');
+        auto module = dot == std::string::npos ? std::string{} : key.substr(0, dot);
+        modules[module][key] = summary(key, instr);
     }
-
-    auto userCmds = cmdF.keys();
-    if (!userCmds.empty()) {
-        // Group by top-level prefix (the registering module): "leo.controller.activate"
-        // → "leo"; "save" → "" (no module, surfaced as a "general" bucket).
-        std::map<std::string, std::vector<std::string>> userGroups;
-        for (auto& k : userCmds) {
-            auto dot = k.find('.');
-            std::string mod = dot == std::string::npos ? std::string{} : k.substr(0, dot);
-            userGroups[mod].push_back(k);
-        }
-
-        auto emitGroup = [&](const std::string& title, std::vector<std::string>& keys) {
-            std::sort(keys.begin(), keys.end());
-            text += c.bold + c.yellow + "=== User Commands :: " + title + " ===" + c.reset + "\n";
-            for (auto& k : keys) {
-                std::string usage = command::usage(cmdF, k);
-                std::string desc  = command::description(cmdF, k);
-                text += "  " + c.green + usage + c.reset;
-                if (!desc.empty()) {
-                    int pad = 30 - (int)usage.size();
-                    text += std::string(pad > 0 ? pad : 2, ' ') + desc;
-                }
-                text += "\n";
-            }
-            text += "\n";
-        };
-
-        // No-prefix commands first as "general", then modules alphabetically.
-        if (auto it = userGroups.find(""); it != userGroups.end()) {
-            emitGroup("general", it->second);
-            userGroups.erase(it);
-        }
-        for (auto& [mod, keys] : userGroups) emitGroup(mod, keys);
-    }
+    for (const auto& [name, group] : modules)
+        emitGroup("User Commands :: " + (name.empty() ? std::string("general") : name), group);
 
     text += c.dim + "Type 'help <command>' for details. Use --json for machine-readable output." + c.reset + "\n";
     text += c.dim + "Use async <command> or a <command> to submit asynchronously." + c.reset + "\n";
@@ -1550,35 +1438,35 @@ static Result help(Data* ctx, Data* in, Data* out)
 
 VE_API void registerReplCommands(Factory& f)
 {
-    f.reg("cd",       Var::callable(Proc(repl::cd)));
-    f.reg("pwd",      Var::callable(Proc(repl::pwd)));
-    f.reg("root",     Var::callable(Proc(repl::root)));
-    f.reg("up",       Var::callable(Proc(repl::up)));
-    f.reg("first",    Var::callable(Proc(repl::first)));
-    f.reg("last",     Var::callable(Proc(repl::last)));
-    f.reg("prev",     Var::callable(Proc(repl::prev)));
-    f.reg("next",     Var::callable(Proc(repl::next)));
-    f.reg("sibling",  Var::callable(Proc(repl::sibling)));
-    f.reg("ls",       Var::callable(Proc(repl::ls)));
-    f.reg("get",      Var::callable(Proc(repl::get)));
-    f.reg("set",      Var::callable(Proc(repl::set)));
-    f.reg("mk",       Var::callable(Proc(repl::mk)));
-    f.reg("rm",       Var::callable(Proc(repl::rm)));
-    f.reg("mv",       Var::callable(Proc(repl::mv)));
-    f.reg("reorder",  Var::callable(Proc(repl::reorder)));
-    f.reg("cp",       Var::callable(Proc(repl::cp)));
-    f.reg("schema",   Var::callable(Proc(repl::schema)));
-    f.reg("take",     Var::callable(Proc(repl::take)));
-    f.reg("orphans",  Var::callable(Proc(repl::orphans)));
-    f.reg("adopt",    Var::callable(Proc(repl::adopt)));
-    f.reg("asset",    Var::callable(Proc(repl::assetCmd)));
-    f.reg("data",     Var::callable(Proc(repl::dataCmd)));
-    f.reg("history",  Var::callable(Proc(repl::history)));
-    f.reg("help",     Var::callable(Proc(repl::help)));
+    command::reg(f, "cd",       repl::cd);
+    command::reg(f, "pwd",      repl::pwd);
+    command::reg(f, "root",     repl::root);
+    command::reg(f, "up",       repl::up);
+    command::reg(f, "first",    repl::first);
+    command::reg(f, "last",     repl::last);
+    command::reg(f, "prev",     repl::prev);
+    command::reg(f, "next",     repl::next);
+    command::reg(f, "sibling",  repl::sibling);
+    command::reg(f, "ls",       repl::ls);
+    command::reg(f, "get",      repl::get);
+    command::reg(f, "set",      repl::set);
+    command::reg(f, "mk",       repl::mk);
+    command::reg(f, "rm",       repl::rm);
+    command::reg(f, "mv",       repl::mv);
+    command::reg(f, "reorder",  repl::reorder);
+    command::reg(f, "cp",       repl::cp);
+    command::reg(f, "schema",   repl::schema);
+    command::reg(f, "take",     repl::take);
+    command::reg(f, "orphans",  repl::orphans);
+    command::reg(f, "adopt",    repl::adopt);
+    command::reg(f, "asset",    repl::assetCmd);
+    command::reg(f, "data",     repl::dataCmd);
+    command::reg(f, "history",  repl::history);
+    command::reg(f, "help",     repl::help);
 
     // aliases
-    f.reg("g", Var::callable(Proc(repl::get)));
-    f.reg("s", Var::callable(Proc(repl::set)));
+    command::reg(f, "g", repl::get);
+    command::reg(f, "s", repl::set);
 }
 
 // ============================================================================
