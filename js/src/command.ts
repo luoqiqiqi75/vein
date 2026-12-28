@@ -1,10 +1,14 @@
 /**
  * Pure TypeScript VE Command & Version Factory layer — aligned with C++ `ve/factory/*`:
- *   - Registered commands project live onto `d("ve/factory/cmd/<path>/instruction/...")`
- *   - Registered versions project live onto `d("ve/factory/version/<path>")`
- *   - Internal maps and remote sync hooks use ES2022 `#private` slots.
+ *   - Static command instructions live in immutable Asset shards under `asset:/ve/factory/cmd/...`
+ *     (mounted via `cmd.mount(pack)` / `cmd.mount(key, pack)`).
+ *   - Ad-hoc metadata passed to `reg`/`update` or edited live lives on `Data`
+ *     (`d("ve/factory/cmd/<path>/instruction/...")`) and overlays on top of Asset.
+ *   - `unreg` cleans Data only and never mutates Asset.
+ *   - Registered versions live on `d("ve/factory/version/<path>")`.
  */
 
+import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
 import { COPY_STRICT, Data, batch, data as globalData, type Unsub } from "./data.js";
 
 export const CMD_SEP = ".";
@@ -67,6 +71,7 @@ export interface CommandMeta {
   input_schema: Record<string, unknown>;
   output_schema: Record<string, unknown>;
   origin: string;
+  definitions?: Record<string, unknown>;
 }
 
 export interface CommandRegOptions {
@@ -89,7 +94,6 @@ export type BatchCommandItem =
 export type _RemoteRunner = (key: string, params: CommandParams) => Promise<Result>;
 
 interface LocalEntry {
-  meta: CommandMeta;
   fn: CommandHandler<any> | RawCommandHandler;
   raw: boolean;
 }
@@ -111,13 +115,67 @@ export let _setRemoteFallback!: (reg: CommandRegistry, origin: string, runner: _
 export let _listCommandMeta!: (reg: CommandRegistry, localOnly?: boolean) => CommandMeta[];
 
 function keyToPath(key: string): string {
-  return key.replaceAll(CMD_SEP, "/");
+  return key
+    .replaceAll(CMD_SEP, "/")
+    .split("/")
+    .filter(Boolean)
+    .join("/");
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Uint8Array);
+}
+
+function resolveAssetSchema(
+  schema: Asset | null,
+  root: Asset | null,
+  depth: number = 8
+): Asset | null {
+  if (!schema || depth <= 0) return schema;
+  if (schema.find("properties")) return schema;
+  const ref = schema.get("$ref");
+  if (typeof ref !== "string" || !ref.startsWith("#/") || !root) return schema;
+  const target = root.find(ref.slice(2));
+  if (!target) return schema;
+  return resolveAssetSchema(target, root, depth - 1);
+}
+
+function collectLocalRefs(node: unknown, queue: string[], seen: Set<string>): void {
+  if (Array.isArray(node)) {
+    for (const item of node) collectLocalRefs(item, queue, seen);
+    return;
+  }
+  if (!isPlainObject(node)) return;
+  const ref = node.$ref;
+  if (typeof ref === "string" && ref.startsWith("#/") && ref.length > 2) {
+    const p = ref.slice(2);
+    if (!seen.has(p)) {
+      seen.add(p);
+      queue.push(p);
+    }
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (k !== "$ref") collectLocalRefs(v, queue, seen);
+  }
+}
+
+function setNestedPath(target: Record<string, unknown>, path: string, value: unknown): void {
+  const parts = path.split("/").filter(Boolean);
+  if (parts.length === 0) return;
+  let cur = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const seg = parts[i];
+    if (!isPlainObject(cur[seg])) cur[seg] = {};
+    cur = cur[seg] as Record<string, unknown>;
+  }
+  cur[parts[parts.length - 1]] = value;
 }
 
 export class CommandRegistry {
   #rootGetter: () => Data;
+  #assets: AssetMountTable;
   #local = new Map<string, LocalEntry>();
-  #remote = new Map<string, Map<string, { meta: CommandMeta; runner: _RemoteRunner }>>();
+  #remote = new Map<string, Map<string, { meta: Partial<CommandMeta>; origin: string; runner: _RemoteRunner }>>();
   #fallbacks = new Map<string, _RemoteRunner>();
   #listeners: Array<(op: "reg" | "update" | "unreg", name: string, meta?: CommandMeta) => void> = [];
 
@@ -129,8 +187,33 @@ export class CommandRegistry {
     _listCommandMeta = (reg, localOnly = false) => reg.#listMeta(localOnly);
   }
 
-  constructor(rootGetter: () => Data = globalData.root) {
+  constructor(
+    rootGetter: () => Data = globalData.root,
+    assets: AssetMountTable = globalAsset
+  ) {
     this.#rootGetter = rootGetter;
+    this.#assets = assets;
+  }
+
+  // --- Immutable Asset instruction namespace (`asset:/ve/factory/cmd/...`) ---
+
+  assetPath(key?: string): string {
+    if (!key) return "ve/factory/cmd";
+    const sub = keyToPath(key);
+    return sub ? `ve/factory/cmd/${sub}` : "ve/factory/cmd";
+  }
+
+  mount(pack: Asset): boolean;
+  mount(key: string, pack: Asset): boolean;
+  mount(a: Asset | string, b?: Asset): boolean {
+    if (a instanceof Asset) {
+      return this.#assets.mount(this.assetPath(), a);
+    }
+    return b ? this.#assets.mount(this.assetPath(a), b) : false;
+  }
+
+  unmount(key?: string): boolean {
+    return this.#assets.unmount(this.assetPath(key));
   }
 
   #factoryRoot(create: boolean = true): Data | null {
@@ -138,19 +221,73 @@ export class CommandRegistry {
     return create ? root.at("ve/factory/cmd") : root.find("ve/factory/cmd");
   }
 
-  #syncToData(meta: CommandMeta): void {
+  #readAssetInstruction(key: string): Record<string, unknown> | null {
+    const instr = this.#assets.find(`${this.assetPath(key)}/instruction`);
+    if (!instr) return null;
+    const shardRoot = instr.root();
+    const raw = instr.toNative(-1, false);
+    const out: Record<string, unknown> = isPlainObject(raw) ? { ...raw } : {};
+
+    for (const slot of ["input_schema", "output_schema"] as const) {
+      const slotNode = instr.find(slot);
+      if (slotNode) {
+        const resolved = resolveAssetSchema(slotNode, shardRoot);
+        if (resolved) out[slot] = resolved.toNative(-1, false);
+      }
+    }
+
+    const queue: string[] = [];
+    const seen = new Set<string>();
+    collectLocalRefs(out.input_schema, queue, seen);
+    collectLocalRefs(out.output_schema, queue, seen);
+    for (let i = 0; i < queue.length; i++) {
+      const p = queue[i];
+      const target = shardRoot.find(p);
+      if (!target) continue;
+      const val = target.toNative(-1, false);
+      setNestedPath(out, p, val);
+      collectLocalRefs(val, queue, seen);
+    }
+    return out;
+  }
+
+  #syncDataNode(
+    key: string,
+    origin: string,
+    opts?: CommandRegOptions | Partial<CommandMeta>,
+    resetInstruction: boolean = false
+  ): void {
     const fRoot = this.#factoryRoot(true)!;
-    const relPath = keyToPath(meta.name);
+    const relPath = keyToPath(key);
+    const desc =
+      opts && "description" in opts && opts.description !== undefined
+        ? opts.description
+        : opts && "desc" in opts && opts.desc !== undefined
+          ? opts.desc
+          : undefined;
+    const usage = opts?.usage;
+    const inSchema = opts?.input_schema;
+    const outSchema = opts?.output_schema;
+    const hasFields =
+      desc !== undefined ||
+      usage !== undefined ||
+      inSchema !== undefined ||
+      outSchema !== undefined;
+
     batch(() => {
       const node = fRoot.at(relPath);
-      node.update(meta.origin);
-      const inst = node.at("instruction");
-      inst.update("description", meta.description);
-      if (meta.usage !== undefined) {
-        inst.update("usage", meta.usage);
+      node.update(origin);
+      if (resetInstruction && !hasFields) {
+        node.erase("instruction");
+        return;
       }
-      inst.at("input_schema").fromNative(meta.input_schema, COPY_STRICT);
-      inst.at("output_schema").fromNative(meta.output_schema, COPY_STRICT);
+      if (!hasFields) return;
+      if (resetInstruction) node.erase("instruction");
+      const inst = node.at("instruction");
+      if (desc !== undefined) inst.update("description", desc);
+      if (usage !== undefined) inst.update("usage", usage);
+      if (inSchema !== undefined) inst.at("input_schema").fromNative(inSchema, COPY_STRICT);
+      if (outSchema !== undefined) inst.at("output_schema").fromNative(outSchema, COPY_STRICT);
     });
   }
 
@@ -161,39 +298,15 @@ export class CommandRegistry {
     const target = fRoot.find(relPath);
     if (!target) return;
     batch(() => {
-      let parent = target.parent();
-      fRoot.erase(relPath);
+      target.update(null);
+      target.erase("instruction");
+      let parent: Data | null = target;
       while (parent && parent !== fRoot && parent.empty() && parent.get() === null) {
         const up = parent.parent();
         up?.take(parent);
         parent = up;
       }
     });
-  }
-
-  #readLiveMeta(fallback: CommandMeta): CommandMeta {
-    const fRoot = this.#factoryRoot(false);
-    const node = fRoot?.find(keyToPath(fallback.name));
-    const inst = node?.find("instruction");
-    if (!inst) return fallback;
-    const desc = inst.get<string>("description");
-    const usage = inst.get<string>("usage");
-    const inSchema = inst.find("input_schema")?.toNative();
-    const outSchema = inst.find("output_schema")?.toNative();
-    return {
-      name: fallback.name,
-      description: typeof desc === "string" ? desc : fallback.description,
-      ...(typeof usage === "string" && usage ? { usage } : fallback.usage ? { usage: fallback.usage } : {}),
-      input_schema:
-        inSchema && typeof inSchema === "object" && !Array.isArray(inSchema)
-          ? (inSchema as Record<string, unknown>)
-          : fallback.input_schema,
-      output_schema:
-        outSchema && typeof outSchema === "object" && !Array.isArray(outSchema)
-          ? (outSchema as Record<string, unknown>)
-          : fallback.output_schema,
-      origin: typeof node?.get() === "string" ? (node.get() as string) : fallback.origin,
-    };
   }
 
   #notify(op: "reg" | "update" | "unreg", name: string, meta?: CommandMeta): void {
@@ -219,25 +332,17 @@ export class CommandRegistry {
   reg<P = Record<string, any>>(
     key: string,
     fn: CommandHandler<P> | RawCommandHandler,
-    opts: CommandRegOptions | string = {}
+    opts?: CommandRegOptions | string
   ): this {
-    const options: CommandRegOptions = typeof opts === "string" ? { description: opts } : opts;
+    const options: CommandRegOptions =
+      typeof opts === "string" ? { description: opts } : (opts ?? {});
     const existed = this.#local.has(key);
-    const meta: CommandMeta = {
-      name: key,
-      description: options.description ?? options.desc ?? "",
-      ...(options.usage ? { usage: options.usage } : {}),
-      input_schema: options.input_schema ?? { type: "object", properties: {} },
-      output_schema: options.output_schema ?? { type: "object" },
-      origin: "local",
-    };
     this.#local.set(key, {
-      meta,
       fn: fn as CommandHandler<any> | RawCommandHandler,
       raw: Boolean(options.raw),
     });
-    this.#syncToData(meta);
-    this.#notify(existed ? "update" : "reg", key, meta);
+    this.#syncDataNode(key, "local", options, existed);
+    this.#notify(existed ? "update" : "reg", key, this.describe(key) ?? undefined);
     return this;
   }
 
@@ -253,29 +358,19 @@ export class CommandRegistry {
       this.reg(key, fn as CommandHandler<P>, options as Omit<CommandRegOptions, "raw">);
       return true;
     }
-    const curMeta = this.#readLiveMeta(existing.meta);
-    const meta: CommandMeta = {
-      name: key,
-      description: options.description ?? options.desc ?? curMeta.description,
-      ...((options.usage ?? curMeta.usage) ? { usage: options.usage ?? curMeta.usage } : {}),
-      input_schema: options.input_schema ?? curMeta.input_schema,
-      output_schema: options.output_schema ?? curMeta.output_schema,
-      origin: "local",
-    };
     this.#local.set(key, {
-      meta,
       fn: (fn as CommandHandler<any> | RawCommandHandler) ?? existing.fn,
       raw: options.raw ?? existing.raw,
     });
-    this.#syncToData(meta);
-    this.#notify("update", key, meta);
+    this.#syncDataNode(key, "local", options, false);
+    this.#notify("update", key, this.describe(key) ?? undefined);
     return true;
   }
 
   unreg(key: string): boolean {
     if (!this.#local.delete(key)) return false;
     const rem = this.#pickRemote(key);
-    if (rem) this.#syncToData(rem.meta);
+    if (rem) this.#syncDataNode(key, rem.origin, rem.meta, true);
     else this.#removeFromData(key);
     this.#notify("unreg", key);
     return true;
@@ -283,7 +378,9 @@ export class CommandRegistry {
 
   // --- internal remote peer mirroring ---
 
-  #pickRemote(key: string): { meta: CommandMeta; runner: _RemoteRunner } | undefined {
+  #pickRemote(
+    key: string
+  ): { meta: Partial<CommandMeta>; origin: string; runner: _RemoteRunner } | undefined {
     const byOrigin = this.#remote.get(key);
     if (!byOrigin || byOrigin.size === 0) return undefined;
     for (const v of byOrigin.values()) return v;
@@ -291,12 +388,12 @@ export class CommandRegistry {
   }
 
   #regRemote(meta: CommandMeta, origin: string, runner: _RemoteRunner): void {
-    const fullMeta: CommandMeta = {
+    const stored: Partial<CommandMeta> = {
       name: meta.name,
-      description: meta.description ?? "",
-      ...(meta.usage ? { usage: meta.usage } : {}),
-      input_schema: meta.input_schema ?? { type: "object", properties: {} },
-      output_schema: meta.output_schema ?? { type: "object" },
+      ...(meta.description !== undefined ? { description: meta.description } : {}),
+      ...(meta.usage !== undefined ? { usage: meta.usage } : {}),
+      ...(meta.input_schema !== undefined ? { input_schema: meta.input_schema } : {}),
+      ...(meta.output_schema !== undefined ? { output_schema: meta.output_schema } : {}),
       origin,
     };
     let byOrigin = this.#remote.get(meta.name);
@@ -305,9 +402,9 @@ export class CommandRegistry {
       byOrigin = new Map();
       this.#remote.set(meta.name, byOrigin);
     }
-    byOrigin.set(origin, { meta: fullMeta, runner });
-    if (!this.#local.has(meta.name)) this.#syncToData(fullMeta);
-    this.#notify(existed ? "update" : "reg", meta.name, fullMeta);
+    byOrigin.set(origin, { meta: stored, origin, runner });
+    if (!this.#local.has(meta.name)) this.#syncDataNode(meta.name, origin, stored, true);
+    this.#notify(existed ? "update" : "reg", meta.name, this.describe(meta.name) ?? undefined);
   }
 
   #unregRemote(name: string, origin?: string): void {
@@ -318,7 +415,7 @@ export class CommandRegistry {
       if (byOrigin.size > 0) {
         if (!this.#local.has(name)) {
           const next = this.#pickRemote(name);
-          if (next) this.#syncToData(next.meta);
+          if (next) this.#syncDataNode(name, next.origin, next.meta, true);
         }
         return;
       }
@@ -358,10 +455,85 @@ export class CommandRegistry {
     return prefix ? sorted.filter((k) => k.startsWith(prefix)) : sorted;
   }
 
+  /**
+   * Read effective command metadata:
+   *   1. Static immutable Asset instruction at `asset:/ve/factory/cmd/<path>/instruction`
+   *      (with local `#/definitions/...` `$ref` expanded) as base.
+   *   2. Ad-hoc Data fields at `d("ve/factory/cmd/<path>/instruction")` overlaid on top.
+   */
   describe(key: string): CommandMeta | null {
-    const base = this.#local.get(key)?.meta ?? this.#pickRemote(key)?.meta;
-    if (!base) return null;
-    return this.#readLiveMeta(base);
+    const isLocal = this.#local.has(key);
+    const rem = isLocal ? undefined : this.#pickRemote(key);
+    if (!isLocal && !rem) return null;
+
+    const assetInst = this.#readAssetInstruction(key);
+    const fRoot = this.#factoryRoot(false);
+    const node = fRoot?.find(keyToPath(key));
+    const dataInst = node?.find("instruction");
+
+    const dataDesc = dataInst?.find("description")?.get();
+    const assetDesc = assetInst?.description;
+    const description =
+      typeof dataDesc === "string"
+        ? dataDesc
+        : typeof assetDesc === "string"
+          ? assetDesc
+          : (rem?.meta.description ?? "");
+
+    const dataUsage = dataInst?.find("usage")?.get();
+    const assetUsage = assetInst?.usage;
+    const usage =
+      typeof dataUsage === "string" && dataUsage
+        ? dataUsage
+        : typeof assetUsage === "string" && assetUsage
+          ? assetUsage
+          : rem?.meta.usage;
+
+    const dataIn = dataInst?.find("input_schema")?.toNative();
+    const assetIn = assetInst?.input_schema;
+    const input_schema = isPlainObject(dataIn)
+      ? dataIn
+      : isPlainObject(assetIn)
+        ? assetIn
+        : isPlainObject(rem?.meta.input_schema)
+          ? rem.meta.input_schema
+          : { type: "object", properties: {} };
+
+    const dataOut = dataInst?.find("output_schema")?.toNative();
+    const assetOut = assetInst?.output_schema;
+    const output_schema = isPlainObject(dataOut)
+      ? dataOut
+      : isPlainObject(assetOut)
+        ? assetOut
+        : isPlainObject(rem?.meta.output_schema)
+          ? rem.meta.output_schema
+          : { type: "object" };
+
+    const dataDefs = dataInst?.find("definitions")?.toNative();
+    const assetDefs = assetInst?.definitions;
+    const definitions = isPlainObject(dataDefs)
+      ? dataDefs
+      : isPlainObject(assetDefs)
+        ? assetDefs
+        : undefined;
+
+    const liveOrigin = node?.get();
+    const origin =
+      typeof liveOrigin === "string"
+        ? liveOrigin
+        : isLocal
+          ? "local"
+          : (rem?.origin ?? "remote");
+
+    return {
+      name: key,
+      description,
+      ...(usage ? { usage } : {}),
+      input_schema,
+      output_schema,
+      ...(definitions ? { definitions } : {}),
+      origin,
+    };
   }
 
   clear(): void {
@@ -386,14 +558,18 @@ export class CommandRegistry {
   }
 
   async run<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
-    const local = this.#local.get(key);
-    if (local) return this.#runLocal<T>(local, params);
-    const remote = this.#pickRemote(key);
-    if (remote) return (await remote.runner(key, params)) as Result<T>;
-    for (const runner of this.#fallbacks.values()) {
-      return (await runner(key, params)) as Result<T>;
+    if (this.#local.has(key) || key === "search") return this.runLocal<T>(key, params);
+    const runners = new Map<string, _RemoteRunner>();
+    this.#remote.get(key)?.forEach(({ runner }, origin) => runners.set(origin, runner));
+    for (const [origin, runner] of this.#fallbacks) {
+      if (!runners.has(origin)) runners.set(origin, runner);
     }
-    return this.runLocal<T>(key, params);
+    let result: Result<T> | undefined;
+    for (const runner of runners.values()) {
+      result = (await runner(key, params)) as Result<T>;
+      if (result.code !== -3) return result;
+    }
+    return result ?? this.runLocal<T>(key, params);
   }
 
   async batch(items: readonly BatchCommandItem[]): Promise<Result[]> {

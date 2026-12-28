@@ -309,7 +309,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
 
     const srvVe = await fetch(`http://127.0.0.1:${port}/d/ve/server`).then((r) => r.json());
     assert.equal(srvVe.node.http.runtime.listening, true);
-    assert.equal(srvVe.node.ws.runtime.peers, 1);
+    assert.equal(srvVe.node.ws.runtime.connections, 1);
 
     console.log(
       `\n[VE Py<->JS Envelope v2.2 Proof]\n` +

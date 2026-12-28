@@ -1,10 +1,9 @@
 /**
  * Fine-grained React 18/19 hooks for VE Data, Asset, and Command.
  *
- * Uses useSyncExternalStore + synchronous batch-flush coalescing:
- *  - Single mutations notify synchronously (zero microtask lag, zero tearing).
- *  - Mutations inside `batch(() => ...)` coalesce to a single notification when
- *    the outer batch exits.
+ * Uses useSyncExternalStore + Promise microtask coalescing:
+ *  - Multiple synchronous mutations within one turn coalesce into a single re-render
+ *    via `Promise.resolve().then(...)` with zero custom batch hooks.
  *  - Updating a single leaf node re-renders ONLY components reading that leaf.
  */
 
@@ -17,31 +16,73 @@ import {
   DATA_REMOVED,
   DATA_REORDERED,
   Data,
-  _addBatchFlushHook,
-  _currentBatchDepth,
   d,
+  splitPath,
 } from "./data.js";
 
-function createCoalescedNotify(onStoreChange: () => void): () => void {
-  let pendingInBatch = false;
-  return () => {
-    if (_currentBatchDepth() > 0) {
-      if (pendingInBatch) return;
-      pendingInBatch = true;
-      const unsub = _addBatchFlushHook(() => {
-        unsub();
-        pendingInBatch = false;
-        onStoreChange();
-      });
-      return;
-    }
-    onStoreChange();
+const pendingNotifies = new Set<() => void>();
+let flushScheduled = false;
+
+function scheduleFlush(): void {
+  if (flushScheduled) return;
+  flushScheduled = true;
+  Promise.resolve().then(() => {
+    flushScheduled = false;
+    const fns = [...pendingNotifies];
+    pendingNotifies.clear();
+    for (const fn of fns) fn();
+  });
+}
+
+function createCoalescedNotify(onStoreChange: () => void): {
+  notify: () => void;
+  cancel: () => void;
+} {
+  let disposed = false;
+  const run = () => {
+    if (!disposed) onStoreChange();
+  };
+  return {
+    notify() {
+      if (disposed) return;
+      pendingNotifies.add(run);
+      scheduleFlush();
+    },
+    cancel() {
+      disposed = true;
+      pendingNotifies.delete(run);
+    },
   };
 }
 
-function resolveDataTarget(target: string | Data | null): Data | null {
-  if (target === null) return null;
-  return typeof target === "string" ? d(target, true) : target;
+function useDataTarget(target: string | Data | null): Data | null {
+  const read = useCallback(() => typeof target === "string" ? d(target, false) : target, [target]);
+  const subscribe = useCallback((notify: () => void) => {
+    if (typeof target !== "string") return () => {};
+    // Follow existing ancestors so creating, detaching or reordering a path rebinds the hook.
+    const parts = splitPath(target);
+    const stops: Array<() => void> = [];
+    const clear = () => stops.splice(0).forEach(stop => stop());
+    const bind = () => {
+      clear();
+      let parent = d();
+      for (const part of parts) {
+        const node = parent;
+        const child = node.find(part);
+        const refresh = () => {
+          if (node.find(part) === child) return;
+          bind();
+          notify();
+        };
+        stops.push(node.onAdded(refresh), node.onRemoved(refresh), node.onReordered(refresh));
+        if (!child) break;
+        parent = child;
+      }
+    };
+    bind();
+    return clear;
+  }, [target]);
+  return useSyncExternalStore(subscribe, read, read);
 }
 
 /**
@@ -49,12 +90,16 @@ function resolveDataTarget(target: string | Data | null): Data | null {
  * Sibling or child mutations do NOT re-render this component.
  */
 export function useData<T = unknown>(target: string | Data | null, defaultValue?: T): T {
-  const node = resolveDataTarget(target);
+  const node = useDataTarget(target);
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!node) return () => {};
-      const notify = createCoalescedNotify(onStoreChange);
-      return node.on(DATA_CHANGED, notify);
+      const { notify, cancel } = createCoalescedNotify(onStoreChange);
+      const unsub = node.on(DATA_CHANGED, notify);
+      return () => {
+        cancel();
+        unsub();
+      };
     },
     [node]
   );
@@ -74,7 +119,7 @@ export function useData<T = unknown>(target: string | Data | null, defaultValue?
 export function useChildren(
   target: string | Data | null
 ): Array<{ key: string; data: Data }> {
-  const node = resolveDataTarget(target);
+  const node = useDataTarget(target);
   const cacheRef = useRef<{
     node: Data | null;
     version: number;
@@ -89,7 +134,7 @@ export function useChildren(
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!node) return () => {};
-      const notify = createCoalescedNotify(() => {
+      const { notify, cancel } = createCoalescedNotify(() => {
         versionRef.current += 1;
         onStoreChange();
       });
@@ -97,6 +142,7 @@ export function useChildren(
       const u2 = node.on(DATA_REMOVED, notify);
       const u3 = node.on(DATA_REORDERED, notify);
       return () => {
+        cancel();
         u1();
         u2();
         u3();
@@ -106,12 +152,11 @@ export function useChildren(
   );
 
   const getSnapshot = useCallback(() => {
-    if (!node) return cacheRef.current.list.length === 0 ? cacheRef.current.list : [];
     if (cacheRef.current.node !== node || cacheRef.current.version !== versionRef.current) {
       cacheRef.current = {
         node,
         version: versionRef.current,
-        list: node.childEntries(),
+        list: node?.childEntries() ?? [],
       };
     }
     return cacheRef.current.list;
@@ -126,18 +171,18 @@ export function useChildren(
  * Pass a positive `depth` (e.g. `depth = 1`) only when bounded subtree bubbling is intentionally required.
  */
 export function useWatch(target: string | Data | null, depth: number = 0): number {
-  const node = resolveDataTarget(target);
+  const node = useDataTarget(target);
   const revRef = useRef(0);
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!node) return () => {};
       if (depth === 0) node.watch(true);
       else node.watchAll(true, depth);
-      const notify = createCoalescedNotify(() => {
+      const { notify, cancel } = createCoalescedNotify(() => {
         revRef.current += 1;
         onStoreChange();
       });
-      return node.onActivated((ev) => {
+      const unsub = node.onActivated((ev) => {
         if (depth !== 0 && ev.signal === DATA_ADDED && ev.value instanceof Data) {
           let dist = 1;
           let p = ev.source;
@@ -151,6 +196,10 @@ export function useWatch(target: string | Data | null, depth: number = 0): numbe
         }
         notify();
       });
+      return () => {
+        cancel();
+        unsub();
+      };
     },
     [node, depth]
   );
@@ -188,11 +237,15 @@ export function useCommands(prefix: string = ""): CommandMeta[] {
   const versionRef = useRef(0);
 
   const subscribe = useCallback((onStoreChange: () => void) => {
-    const notify = createCoalescedNotify(() => {
+    const { notify, cancel } = createCoalescedNotify(() => {
       versionRef.current += 1;
       onStoreChange();
     });
-    return cmd.onChange(notify);
+    const unsub = cmd.onChange(notify);
+    return () => {
+      cancel();
+      unsub();
+    };
   }, []);
 
   const getSnapshot = useCallback(() => {

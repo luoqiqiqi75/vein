@@ -133,15 +133,15 @@ test("subscriptions are per peer, once-only and cleaned up on shutdown", async t
   const seen = [];
   await one.subscribe("system/tick", (_, value) => seen.push(value), {once: true, immediate: true});
   await two.subscribe("system/tick", () => {});
-  assert.equal(root.get("ve/server/node/ws/runtime/peers"), 2);
+  assert.equal(root.get("ve/server/node/ws/runtime/connections"), 2);
   await one.set("system/tick", 1);
   await one.trigger("system/tick");
   assert.deepEqual(seen, [0, 1]);
   one.close();
-  for (let i = 0; i < 100 && root.get("ve/server/node/ws/runtime/peers") === 2; i++) await delay(5);
-  assert.equal(root.get("ve/server/node/ws/runtime/peers"), 1);
+  for (let i = 0; i < 100 && root.get("ve/server/node/ws/runtime/connections") === 2; i++) await delay(5);
+  assert.equal(root.get("ve/server/node/ws/runtime/connections"), 1);
   await server.close();
-  assert.equal(root.get("ve/server/node/ws/runtime/peers"), 0);
+  assert.equal(root.get("ve/server/node/ws/runtime/connections"), 0);
   assert.equal(root.get("ve/server/node/http/runtime/listening"), false);
   root.at("system/tick").set(10);
   two.close();
@@ -389,4 +389,71 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   c1.close();
   c2.close();
   assert.equal(stateNode.get(), "disconnected");
+});
+
+test("NodeClient keeps subscriptions across a missing path and matches canonical notifications", async t => {
+  const {root, server} = await fixture(t);
+  const local = new ve.Data("");
+  const link = new ve.rpc.NodeClient(server.wsUrl, "live", {
+    rootGetter: () => local, registry: new CommandRegistry(() => local), reconnect: false,
+  });
+  await link.connect();
+  t.after(() => link.close());
+  for (const op of ["get", "pull", "children"]) {
+    await assert.rejects(link[op]("missing"), {code: -3});
+  }
+  assert.equal(await link.get("missing", false), false);
+  const item = root.at("items/tag");
+  item.set(1);
+  local.at("live/items/tag/nested").set("keep");
+  assert.equal(await link.subscribe("items/#0", {depth: 0}), 1);
+  assert.equal(local.get("live/items/tag"), 1);
+  const other = await veservice.connect(server.wsUrl);
+  t.after(() => other.close());
+  const events = [];
+  const off = await other.subscribe("items/tag#0", (p, v) => events.push([p, v]), {depth: 0});
+  item.set(2);
+  await Promise.all([link.get("items/tag"), other.get("items/tag")]);
+  assert.deepEqual(events, [["items/tag", 2]]);
+  assert.equal(local.get("live/items/tag"), 2);
+  assert.equal(local.get("live/items/tag/nested"), "keep");
+  await off();
+  root.erase("items");
+  await assert.rejects(link.subscribe("items/#0", {depth: 0}), {code: -3});
+  const replacement = await fixture(t);
+  replacement.root.at("items/tag").set(3);
+  link.data().update("config/url", replacement.server.wsUrl);
+  for (let i = 0; i < 150 && !link.connected; i++) await delay(10);
+  assert.equal(link.connected, true);
+  assert.equal(local.get("live/items/tag"), 3);
+  assert.equal(local.get("live/items/tag/nested"), "keep");
+  await link.unsubscribe("items/#0");
+  replacement.root.at("items/tag").set(4);
+  await link.get("items/tag");
+  assert.equal(local.get("live/items/tag"), 3);
+});
+
+test("serve reads per-transport limits and asset text formats from the configured runtime", async t => {
+  const root = new ve.Data("");
+  root.at("ve/server/node/ws/config/max_payload").set(128);
+  root.at("ve/server/node/http/config/max_payload").set(64);
+  const {server, assets} = await fixture(t, {rootGetter: () => root});
+  assert.equal(root.get("ve/server/node/ws/config/max_payload"), 128);
+  const post = await fetch(server.httpUrl + "/ve", {method: "POST", body: "x".repeat(65)});
+  assert.equal(post.status, 413);
+  for (const route of ["/a/", "/asset/"]) {
+    for (const format of ["xml", "md"]) {
+      const response = await fetch(server.httpUrl + route + "catalog?format=" + format);
+      assert.match(response.headers.get("content-type"), /^text\/plain/);
+      assert.equal(await response.text(), ve.schema.fromAsset(format, assets.find("catalog")));
+    }
+  }
+});
+
+test("IPv6 loopback origins match bracketed authorities", async t => {
+  const {server} = await fixture(t, {host: "::1", origins: ["http://[::1]:5173"]});
+  const resp = await fetch(server.httpUrl + "/health", {headers: {origin: server.httpUrl}});
+  assert.equal(resp.status, 200);
+  const allowed = await fetch(server.httpUrl + "/health", {headers: {origin: "http://[::1]:5173"}});
+  assert.equal(allowed.status, 200);
 });

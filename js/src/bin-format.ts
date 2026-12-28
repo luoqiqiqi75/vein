@@ -271,16 +271,16 @@ export function gzipDecompress(src: Uint8Array): Uint8Array {
   const expectedCrc = dvTrailer.getUint32(0, true);
   const expectedISize = dvTrailer.getUint32(4, true);
 
-  const initCap =
-    expectedISize > 0 && expectedISize <= 256 * 1024 * 1024 ? expectedISize : Math.max(256, len * 2);
-  let out = new Uint8Array(initCap);
+  if (expectedISize > 256 * 1024 * 1024) throw new Error("GZIP output exceeds limit");
+  let out = new Uint8Array(Math.min(expectedISize, 1024 * 1024));
   let outLen = 0;
 
   const ensureCap = (extra: number): void => {
+    if (outLen + extra > expectedISize) throw new Error("GZIP output exceeds ISIZE");
     if (outLen + extra <= out.byteLength) return;
     let nextCap = out.byteLength * 2;
     while (nextCap < outLen + extra) nextCap *= 2;
-    const grown = new Uint8Array(nextCap);
+    const grown = new Uint8Array(Math.min(nextCap, expectedISize));
     grown.set(out.subarray(0, outLen));
     out = grown;
   };
@@ -716,115 +716,69 @@ function mpPack(val: unknown, chunks: Uint8Array[]): void {
 }
 
 export function mpUnpack(buf: Uint8Array, dv: DataView, pos: number): [unknown, number] {
-  const b = buf[pos++];
-  if (b <= 0x7f) return [b, pos];
-  if (b >= 0xe0) return [b - 256, pos];
-  if (b >= 0x80 && b <= 0x8f) return mpUnpackMap(buf, dv, pos, b & 0x0f);
-  if (b >= 0x90 && b <= 0x9f) return mpUnpackArray(buf, dv, pos, b & 0x0f);
-  if (b >= 0xa0 && b <= 0xbf) {
-    const n = b & 0x1f;
-    return [textDecoder.decode(buf.subarray(pos, pos + n)), pos + n];
-  }
-  switch (b) {
-    case 0xc0:
-      return [null, pos];
-    case 0xc2:
-      return [false, pos];
-    case 0xc3:
-      return [true, pos];
-    case 0xc4: {
-      const n = buf[pos++];
-      return [buf.slice(pos, pos + n), pos + n];
-    }
-    case 0xc5: {
-      const n = dv.getUint16(pos, false);
-      return [buf.slice(pos + 2, pos + 2 + n), pos + 2 + n];
-    }
-    case 0xc6: {
-      const n = dv.getUint32(pos, false);
-      return [buf.slice(pos + 4, pos + 4 + n), pos + 4 + n];
-    }
-    case 0xca:
-      return [dv.getFloat32(pos, false), pos + 4];
-    case 0xcb:
-      return [dv.getFloat64(pos, false), pos + 8];
-    case 0xcc:
-      return [buf[pos], pos + 1];
-    case 0xcd:
-      return [dv.getUint16(pos, false), pos + 2];
-    case 0xce:
-      return [dv.getUint32(pos, false), pos + 4];
-    case 0xcf: {
-      const big = dv.getBigUint64(pos, false);
-      return [big <= MAX_SAFE_BIG ? Number(big) : big, pos + 8];
-    }
-    case 0xd0:
-      return [dv.getInt8(pos), pos + 1];
-    case 0xd1:
-      return [dv.getInt16(pos, false), pos + 2];
-    case 0xd2:
-      return [dv.getInt32(pos, false), pos + 4];
-    case 0xd3: {
-      const big = dv.getBigInt64(pos, false);
-      return [big >= MIN_SAFE_BIG && big <= MAX_SAFE_BIG ? Number(big) : big, pos + 8];
-    }
-    case 0xd9: {
-      const n = buf[pos++];
-      return [textDecoder.decode(buf.subarray(pos, pos + n)), pos + n];
-    }
-    case 0xda: {
-      const n = dv.getUint16(pos, false);
-      return [textDecoder.decode(buf.subarray(pos + 2, pos + 2 + n)), pos + 2 + n];
-    }
-    case 0xdb: {
-      const n = dv.getUint32(pos, false);
-      return [textDecoder.decode(buf.subarray(pos + 4, pos + 4 + n)), pos + 4 + n];
-    }
-    case 0xdc: {
-      const n = dv.getUint16(pos, false);
-      return mpUnpackArray(buf, dv, pos + 2, n);
-    }
-    case 0xdd: {
-      const n = dv.getUint32(pos, false);
-      return mpUnpackArray(buf, dv, pos + 4, n);
-    }
-    case 0xde: {
-      const n = dv.getUint16(pos, false);
-      return mpUnpackMap(buf, dv, pos + 2, n);
-    }
-    case 0xdf: {
-      const n = dv.getUint32(pos, false);
-      return mpUnpackMap(buf, dv, pos + 4, n);
-    }
-    default:
-      throw new Error(`Unsupported MessagePack tag: 0x${b.toString(16)}`);
-  }
-}
+  if (!Number.isSafeInteger(pos) || pos < 0) throw new RangeError("Invalid MessagePack offset");
+  const take = (size: number) => {
+    if (size > buf.length - pos) throw new RangeError("Truncated MessagePack value");
+    const start = pos;
+    pos += size;
+    return start;
+  };
+  const length = (width: number) => width === 1 ? dv.getUint8(take(1))
+    : width === 2 ? dv.getUint16(take(2)) : dv.getUint32(take(4));
 
-function mpUnpackArray(buf: Uint8Array, dv: DataView, pos: number, count: number): [unknown[], number] {
-  const out: unknown[] = [];
-  for (let i = 0; i < count; i++) {
-    const [v, nextPos] = mpUnpack(buf, dv, pos);
-    out.push(v);
-    pos = nextPos;
+  function read(depth: number): unknown {
+    if (depth > 128) throw new RangeError("MessagePack nesting limit");
+    const b = dv.getUint8(take(1));
+    if (b <= 0x7f) return b;
+    if (b >= 0xe0) return b - 256;
+    if ((b >= 0xa0 && b <= 0xbf) || (b >= 0xd9 && b <= 0xdb)) {
+      const n = b <= 0xbf ? b & 31 : length(1 << (b - 0xd9));
+      return textDecoder.decode(buf.subarray(take(n), pos));
+    }
+    if (b >= 0xc4 && b <= 0xc6) {
+      const n = length(1 << (b - 0xc4));
+      return buf.slice(take(n), pos);
+    }
+    if ((b >= 0x90 && b <= 0x9f) || b === 0xdc || b === 0xdd) {
+      const n = b <= 0x9f ? b & 15 : length(b === 0xdc ? 2 : 4);
+      if (n > buf.length - pos) throw new RangeError("Truncated MessagePack array");
+      const items = [];
+      for (let i = 0; i < n; i++) items.push(read(depth + 1));
+      return items;
+    }
+    if ((b >= 0x80 && b <= 0x8f) || b === 0xde || b === 0xdf) {
+      const n = b <= 0x8f ? b & 15 : length(b === 0xde ? 2 : 4);
+      if (n * 2 > buf.length - pos) throw new RangeError("Truncated MessagePack map");
+      const out: Record<string, unknown> = {};
+      for (let i = 0; i < n; i++) {
+        const key = String(read(depth + 1));
+        Object.defineProperty(out, key, {
+          value: read(depth + 1), enumerable: true, writable: true, configurable: true,
+        });
+      }
+      return out;
+    }
+    switch (b) {
+      case 0xc0: return null;
+      case 0xc2: return false;
+      case 0xc3: return true;
+      case 0xca: return dv.getFloat32(take(4));
+      case 0xcb: return dv.getFloat64(take(8));
+      case 0xcc: return dv.getUint8(take(1));
+      case 0xcd: return dv.getUint16(take(2));
+      case 0xce: return dv.getUint32(take(4));
+      case 0xd0: return dv.getInt8(take(1));
+      case 0xd1: return dv.getInt16(take(2));
+      case 0xd2: return dv.getInt32(take(4));
+      case 0xcf:
+      case 0xd3: {
+        const big = b === 0xcf ? dv.getBigUint64(take(8)) : dv.getBigInt64(take(8));
+        return big >= MIN_SAFE_BIG && big <= MAX_SAFE_BIG ? Number(big) : big;
+      }
+      default: throw new Error("Unsupported MessagePack tag: 0x" + b.toString(16));
+    }
   }
-  return [out, pos];
-}
-
-function mpUnpackMap(
-  buf: Uint8Array,
-  dv: DataView,
-  pos: number,
-  count: number
-): [Record<string, unknown>, number] {
-  const out: Record<string, unknown> = {};
-  for (let i = 0; i < count; i++) {
-    const [k, p1] = mpUnpack(buf, dv, pos);
-    const [v, p2] = mpUnpack(buf, dv, p1);
-    out[String(k)] = v;
-    pos = p2;
-  }
-  return [out, pos];
+  return [read(0), pos];
 }
 
 // ============================================================================
@@ -1143,7 +1097,7 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
   const strPool = raw.subarray(strOff, strOff + strSize);
   const payPool = raw.subarray(payOff, payOff + paySize);
   const payDv = new DataView(payPool.buffer, payPool.byteOffset, payPool.byteLength);
-  const nameCache = new Map<number, string>();
+  const nameCache = new Map<string, string>();
 
   const out: DecodedBinRecord[] = new Array(nodeCount);
 
@@ -1168,10 +1122,11 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
     let name = "";
     if (nameLen > 0) {
       if (nameOff + nameLen > strSize) throw new Error("Corrupt VEBN name offset");
-      let cached = nameCache.get(nameOff);
+      const key = nameOff + ":" + nameLen;
+      let cached = nameCache.get(key);
       if (cached === undefined) {
         cached = textDecoder.decode(strPool.subarray(nameOff, nameOff + nameLen));
-        nameCache.set(nameOff, cached);
+        nameCache.set(key, cached);
       }
       name = cached;
     }
@@ -1211,12 +1166,18 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
       case BIN_LIST:
       case BIN_DICT: {
         const pOff = Number(dv.getBigUint64(recOff + 32, true));
+        if (pOff === BIN_INVALID_IDX) {
+          value = valType === BIN_DICT ? {} : [];
+          break;
+        }
         if (pOff + 4 > paySize) throw new Error("Corrupt VEBN container payload");
         const mlen = payDv.getUint32(pOff, true);
         if (pOff + 4 + mlen > paySize) throw new Error("Truncated VEBN container payload");
         const sub = payPool.subarray(pOff + 4, pOff + 4 + mlen);
         const subDv = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
-        [value] = mpUnpack(sub, subDv, 0);
+        const [decoded, end] = mpUnpack(sub, subDv, 0);
+        if (end !== mlen) throw new Error("Trailing VEBN container bytes");
+        value = decoded;
         break;
       }
       default:

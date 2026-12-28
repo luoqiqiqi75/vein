@@ -74,7 +74,7 @@ export {
 } from "./rpc.js";
 
 import { Asset, a, asset } from "./asset.js";
-import { cmd, command, Result, version } from "./command.js";
+import { cmd, command, Result, version, type CommandParams } from "./command.js";
 import { Data, type SearchOptions, batch, d, data } from "./data.js";
 import { schema } from "./schema.js";
 import * as rpc from "./rpc.js";
@@ -117,7 +117,7 @@ const ve = {
   rm: (path: string) => data.root().erase(path),
   ls: (path: string = "") => d(path, false)?.ls() ?? [],
   tree: (path: string = "", depth: number = -1) => d(path, false)?.dump(depth) ?? "",
-  run: <T = unknown>(key: string, params?: Record<string, unknown>) => cmd.run<T>(key, params),
+  run: <T = unknown>(key: string, params?: CommandParams) => cmd.run<T>(key, params),
 };
 
 if (typeof window !== "undefined" && !("ve" in window)) {

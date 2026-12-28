@@ -1,11 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
+import { isIPv4 } from "node:net";
 import { type Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 
 import { Asset, AssetMountTable, asset } from "../asset.js";
 import { type CommandRegistry } from "../command.js";
 import { COPY_DEFAULT, COPY_STRICT, type Data, data, splitPath } from "../data.js";
+import { schema } from "../schema.js";
 import { SyncHub } from "../sync.js";
 
 export interface AttachOptions {
@@ -51,13 +53,12 @@ function parseHostName(hostHeader: string): string {
     return end > 0 ? h.slice(1, end) : h;
   }
   const colon = h.lastIndexOf(":");
-  return colon >= 0 ? h.slice(0, colon) : h;
+  return colon >= 0 && h.indexOf(":") === colon ? h.slice(0, colon) : h;
 }
 
 function isLoopbackHost(host: string): boolean {
-  const h = host.trim().toLowerCase();
-  return h === "localhost" || h === "::1" || h === "127.0.0.1"
-    || h.startsWith("127.") || h.endsWith(".localhost");
+  const h = parseHostName(host);
+  return h === "localhost" || h === "::1" || (isIPv4(h) && h.startsWith("127.")) || h.endsWith(".localhost");
 }
 
 function normalizeHostPort(hostHeader: string, protocol: string): string {
@@ -127,11 +128,17 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
         let node = assets.find(path, "/", "#");
         if (!node && hasColonFallback) node = assets.find(path, "/", ":");
         if (!node) return missing();
-        const format = url.searchParams.get("format");
+        const format = url.searchParams.get("format")?.toLowerCase();
         if (format ? format === "bin" : route === "asset") {
           const raw = node.toBytes({compress: flag("compress")});
           res.writeHead(200, {"Content-Type": "application/octet-stream"});
           res.end(raw);
+          return;
+        }
+        if (format && format !== "json" && schema.has(format)) {
+          const text = schema.fromAsset<string>(format, node);
+          res.writeHead(200, {"Content-Type": "text/plain; charset=utf-8"});
+          res.end(text);
           return;
         }
         return json(res, node.toNative(-1, false));
@@ -157,7 +164,16 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
     if (route === "asset" && path) {
       try {
         const binary = body.toString("ascii", 0, 4) === "VEBN" || (body[0] === 31 && body[1] === 139);
-        const shard = binary ? Asset.fromBytes(body) : Asset.fromNative(JSON.parse(body.toString()));
+        const format = url.searchParams.get("format")?.toLowerCase();
+        let shard: Asset | null;
+        if (binary || format === "bin") {
+          shard = Asset.fromBytes(body);
+        } else if (format && schema.has(format)) {
+          shard = schema.toAsset(format, body);
+        } else {
+          shard = Asset.fromNative(JSON.parse(body.toString()));
+        }
+        if (!shard) return json(res, {error: "invalid asset"}, 400);
         assets.mount(path, shard);
         return empty(res);
       } catch {
@@ -194,9 +210,11 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
   const config = hub.rootGetter().at("ve/server/node");
   const wsPath = options.wsPath ?? config.get<string>("ws/config/path") ?? "/ws";
   const maxPayload = options.maxPayload
-    ?? (Number(config.get("ws/config/max_payload") ?? config.get("http/config/max_payload")) || 16 * 1024 * 1024);
+    ?? Number(config.get("ws/config/max_payload") ?? config.get("http/config/max_payload") ?? 16 * 1024 * 1024);
+  const httpLimit = options.maxPayload ?? Number(config.get("http/config/max_payload") ?? maxPayload);
   if (!wsPath.startsWith("/") || /[?#]/.test(wsPath)) throw new Error("Invalid WebSocket path");
   if (!Number.isSafeInteger(maxPayload) || maxPayload < 1) throw new Error("Invalid maxPayload");
+  if (!Number.isSafeInteger(httpLimit) || httpLimit < 1) throw new Error("Invalid HTTP maxPayload");
   const pingIntervalMs = Number(config.get("ws/config/ping_interval_ms") ?? 0);
   config.at("ws/config").update("path", wsPath);
   config.at("ws/config").update("max_payload", maxPayload);
@@ -204,7 +222,7 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
   if (options.origins !== undefined) {
     config.at("ws/config/allowed_origins").fromNative([...options.origins], COPY_STRICT);
   }
-  const handle = requestHandler(hub, options.assets ?? asset, maxPayload);
+  const handle = requestHandler(hub, options.assets ?? asset, httpLimit);
 
   function readAllowedOrigins(): { allowed: Set<string>; allowedHosts: Set<string> } {
     const node = config.find("ws/config/allowed_origins") ?? config.find("http/config/allowed_origins");
@@ -214,7 +232,7 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
     const allowedHosts = new Set<string>();
     for (const o of allowed) {
       try {
-        allowedHosts.add(new URL(o).hostname.toLowerCase());
+        allowedHosts.add(parseHostName(new URL(o).hostname));
       } catch {
         // Ignore malformed entries
       }
@@ -243,11 +261,12 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
       }
     }
     if (!origin) return true;
-    if (allowed.has(origin)) return true;
+    if (allowed.has(origin) || allowed.has("*")) return true;
     if (!rawHost) return false;
     try {
       const parsed = new URL(origin);
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+      if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) return false;
       return normalizeHostPort(parsed.host, parsed.protocol) === normalizeHostPort(rawHost, parsed.protocol);
     } catch {
       return false;
@@ -392,8 +411,8 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
       runtime.update("listening", true);
     }
     config.at("ws/runtime").update("path", wsPath);
-    if (config.find("ws/runtime/peers") === null) {
-      config.at("ws/runtime").update("peers", 0);
+    if (config.find("ws/runtime/connections") === null) {
+      config.at("ws/runtime").update("connections", 0);
     }
   };
   if (server.listening) syncRuntime();
@@ -433,11 +452,6 @@ export async function serve(options: ServerOptions = {}): Promise<RunningServer>
   const config = root.at("ve/server/node");
   const host = options.host ?? config.get<string>("http/config/host") ?? "127.0.0.1";
   const port = options.port ?? config.get<number>("http/config/port") ?? 12000;
-  const wsPath = options.wsPath ?? config.get<string>("ws/config/path") ?? "/ws";
-  const maxPayload = options.maxPayload ?? 16 * 1024 * 1024;
-  if (!wsPath.startsWith("/") || /[?#]/.test(wsPath)) throw new Error("Invalid WebSocket path");
-  if (!Number.isSafeInteger(maxPayload) || maxPayload < 1) throw new Error("Invalid maxPayload");
-
   const server = createServer();
   // Bind first so a failed listen rejects serve() before ws relays server errors.
   server.listen(port, host);
@@ -447,14 +461,20 @@ export async function serve(options: ServerOptions = {}): Promise<RunningServer>
     server.close();
     throw new Error("Missing server address");
   }
-  const attached = attachTo(server, { ...options, host, wsPath, maxPayload, http: true });
+  let attached: AttachedService;
+  try {
+    attached = attachTo(server, { ...options, host, http: true });
+  } catch (error) {
+    server.close();
+    throw error;
+  }
   const authority = (host.includes(":") ? "[" + host + "]" : host) + ":" + address.port;
 
   let closing: Promise<void> | undefined;
   return {
     port: address.port,
     httpUrl: "http://" + authority,
-    wsUrl: "ws://" + authority + wsPath,
+    wsUrl: "ws://" + authority + attached.wsPath,
     close() {
       return closing ??= (async () => {
         const stopped = once(server, "close");

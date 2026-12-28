@@ -1,6 +1,7 @@
 /**
- * Shared iterative DFS search & debug formatting helpers for VE Data and Asset trees.
- * Aligned with C++ `cmd::search` (`cpp/src/service/cmd_commands.cpp`).
+ * Shared read-only tree navigation, native projection, iterative DFS search,
+ * and debug formatting helpers shared by VE Data and Asset trees.
+ * Aligned with C++ `Node<DerivedT>` and `cmd::search`.
  */
 
 export interface SearchOptions {
@@ -10,11 +11,197 @@ export interface SearchOptions {
   top?: number;
 }
 
-export interface SearchableNode<N> {
+export interface TreeNode<N extends TreeNode<N>> {
   name(): string;
   get(): unknown;
-  childEntries(): ReadonlyArray<{ key: string; node: N }>;
+  capacity?(): [number, number];
+  parent(level?: number): N | null;
+  indexOf(child: N): number;
+  keyOf(child: N, keySep?: string): string;
+  count(): number;
+  ls(offset?: number, limit?: number): string[];
+  path(ancestor?: N | null, pathSep?: string): string;
+  find(path: string, pathSep?: string, keySep?: string): N | null;
+  [Symbol.iterator](): Iterator<N>;
 }
+
+// ============================================================================
+// Shared read-only navigation & formatting helpers (Data & Asset)
+// ============================================================================
+
+export function nodeRoot<N extends { parent(level?: number): N | null }>(node: N): N {
+  let cur: N = node;
+  let p = cur.parent(1);
+  while (p !== null) {
+    cur = p;
+    p = cur.parent(1);
+  }
+  return cur;
+}
+
+export function nodeParent<N>(
+  start: N,
+  level: number,
+  directParent: (n: N) => N | null
+): N | null {
+  if (level < 0) return null;
+  let cur: N | null = start;
+  for (let i = 0; i < level; i++) {
+    if (!cur) return null;
+    cur = directParent(cur);
+  }
+  return cur;
+}
+
+export function nodeIsAncestorOf<N>(
+  ancestor: N,
+  other: N | null,
+  directParent: (n: N) => N | null
+): boolean {
+  let cur = other ? directParent(other) : null;
+  while (cur) {
+    if (cur === ancestor) return true;
+    cur = directParent(cur);
+  }
+  return false;
+}
+
+export function nodePath<N extends TreeNode<any>>(
+  node: N,
+  ancestor: N | null,
+  pathSep: string
+): string {
+  const parts: string[] = [];
+  let cur: N | null = node;
+  while (cur && cur !== ancestor) {
+    const p = cur.parent(1);
+    if (!p) break;
+    parts.push(p.keyOf(cur));
+    cur = p;
+  }
+  parts.reverse();
+  return parts.join(pathSep);
+}
+
+export function nodeCd<N extends { parent(level?: number): N | null }>(
+  node: N,
+  path: string,
+  pathSep: string,
+  keySep: string,
+  findKey: (cur: N, seg: string, sep: string) => N | null
+): N | null {
+  if (!path || path === ".") return node;
+  let cur: N | null = path.startsWith(pathSep) ? nodeRoot(node) : node;
+  let start = path.startsWith(pathSep) ? pathSep.length : 0;
+  const len = path.length;
+  while (start < len && cur) {
+    let end = path.indexOf(pathSep, start);
+    if (end === -1) end = len;
+    if (end > start) {
+      const seg = path.slice(start, end);
+      if (seg === ".") {
+        // stay
+      } else if (seg === "..") {
+        cur = cur.parent(1) ?? cur;
+      } else {
+        cur = findKey(cur, seg, keySep);
+      }
+    }
+    start = end + 1;
+  }
+  return cur;
+}
+
+export function nodeToString<N extends TreeNode<any>>(kind: string, node: N): string {
+  const p = node.path();
+  const label = p ? `/${p}` : node.name() || "/";
+  const val = formatValuePreview(node.get());
+  const cnt = node.count();
+  if (cnt === 0) return `${kind}(${label}${val ? ` = ${val}` : ""})`;
+  const previewKeys = node.ls(0, 5);
+  const more = cnt > 5 ? `, +${cnt - 5} more` : "";
+  return `${kind}(${label}${val ? ` = ${val}` : ""}) [${cnt}: ${previewKeys.join(", ")}${more}]`;
+}
+
+/**
+ * Direct native projection for both Data and Asset (zero temporary Data allocation).
+ * Data empty containers come from `capacity()`; immutable Asset empty containers carry `{}` / `[]`.
+ */
+export function nodeToNative<N extends TreeNode<any>>(
+  node: N,
+  depth: number = -1,
+  autoIgnore: boolean = true
+): unknown {
+  const leafValue = (truncated: boolean): unknown => {
+    const v = node.get();
+    if (v !== null && v !== undefined) {
+      if (Array.isArray(v) && v.length === 0) return [];
+      if (typeof v === "object" && !(v instanceof Uint8Array) && Object.keys(v).length === 0) {
+        return {};
+      }
+      return v;
+    }
+    if (truncated && node.count() > 0) {
+      for (const c of node) {
+        const nm = c.name();
+        if (autoIgnore && nm.startsWith("_")) continue;
+        return nm === "" ? [] : {};
+      }
+    }
+    if (typeof node.capacity === "function") {
+      const [cc, nc] = node.capacity();
+      if (nc >= 0) return {};
+      if (cc >= 0) return [];
+    }
+    return null;
+  };
+
+  if (depth === 0 || node.count() === 0) return leafValue(depth === 0);
+
+  const visible: N[] = [];
+  for (const c of node) {
+    if (autoIgnore && c.name().startsWith("_")) continue;
+    visible.push(c);
+  }
+  if (visible.length === 0) return leafValue(false);
+
+  const nextDepth = depth < 0 ? -1 : depth - 1;
+  // First visible child anonymous => JSON array (matches C++ JsonS / VarS)
+  if (visible[0].name() === "") {
+    return visible.map((c) => nodeToNative(c, nextDepth, autoIgnore));
+  }
+
+  const out: Record<string, unknown> = {};
+  const selfVal = node.get();
+  if (selfVal !== null && selfVal !== undefined) {
+    out._value = selfVal;
+  }
+  const seen = new Set<string>();
+  const anonTail: unknown[] = [];
+  for (let i = 0; i < visible.length; i++) {
+    const c = visible[i];
+    const nm = c.name();
+    if (!nm) {
+      anonTail.push(nodeToNative(c, nextDepth, autoIgnore));
+    } else if (!seen.has(nm)) {
+      seen.add(nm);
+      Object.defineProperty(out, nm, {
+        value: nodeToNative(c, nextDepth, autoIgnore),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
+  }
+  if (anonTail.length > 0) {
+    out[""] = anonTail;
+  }
+  return out;
+}
+
+// ============================================================================
+// Iterative DFS search & debug dump
+// ============================================================================
 
 function globMatch(pat: string, text: string): boolean {
   let p = 0;

@@ -6,7 +6,7 @@ import {
 import { schema } from "./schema.js";
 
 type Fields = Record<string, unknown>;
-type Reply = { code: number; id?: unknown; data?: unknown; message?: string; accepted?: boolean };
+type Reply = { code: number; path?: string; id?: unknown; data?: unknown; message?: string; accepted?: boolean };
 type Peer = { send: (frame: Fields) => void; subscriptions: Map<string, Unsub> };
 
 const operations: Record<string, string> = {
@@ -72,7 +72,7 @@ export class SyncHub {
   open(send: Peer["send"]) {
     const peer: Peer = {send, subscriptions: new Map()};
     this.#peers.add(peer);
-    const updateCount = () => this.rootGetter().at("ve/server/node/ws/runtime").update("peers", this.#peers.size);
+    const updateCount = () => this.rootGetter().at("ve/server/node/ws/runtime").update("connections", this.#peers.size);
     updateCount();
     return {
       handle: (message: unknown) => this.handleMessage(message, peer),
@@ -161,9 +161,10 @@ export class SyncHub {
       return {code: 0, data: {path: target.path(root)}};
     }
     if (op === "unsubscribe") {
-      peer?.subscriptions.get(path)?.();
-      peer?.subscriptions.delete(path);
       const target = path ? root.find(path) : root;
+      const key = target?.path(root) ?? path;
+      peer?.subscriptions.get(key)?.();
+      peer?.subscriptions.delete(key);
       if (!target) return error("not found: " + path, -3);
       return {code: 0};
     }
@@ -194,14 +195,18 @@ export class SyncHub {
         return {code: 0};
       case "subscribe": {
         if (!peer || !this.#peers.has(peer)) return error("subscribe not supported", -4);
-        peer.subscriptions.get(path)?.();
+        const key = node.path(root);
+        peer.subscriptions.get(key)?.();
         const snapshot = () => depth === 0 || node.empty() ? node.get() : node.toNative(depth);
         const notify = () => {
-          if (p.once) peer.subscriptions.delete(path);
-          peer.send({event: "data.changed", path, data: snapshot()});
+          if (p.once) peer.subscriptions.delete(key);
+          peer.send({event: "data.changed", path: key, data: snapshot()});
         };
-        peer.subscriptions.set(path, p.once ? node.once(notify) : node.onChanged(notify));
-        return p.immediate ? {code: 0, data: snapshot()} : {code: 0};
+        peer.subscriptions.set(key, p.once ? node.once(notify) : node.onChanged(notify));
+        const reply: Reply = {code: 0};
+        if (key !== path) reply.path = key;
+        if (p.immediate) reply.data = snapshot();
+        return reply;
       }
       default: return error("unknown: " + op, -3);
     }

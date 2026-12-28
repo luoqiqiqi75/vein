@@ -3,7 +3,10 @@
  * Aligned 1:1 with C++ `cpp/src/core/impl/xml.cpp` (`XmlS`) and `cpp/src/core/impl/md.cpp` (`MdS`).
  */
 
+import type { Asset } from "./asset.js";
 import { COPY_DEFAULT, Data } from "./data.js";
+
+type AnyNode = Data | Asset;
 
 export interface XmlSchemaOptions {
   indent?: number;
@@ -74,8 +77,16 @@ function stripKeySuffix(name: string, fallback: string): string {
   return clean || fallback;
 }
 
+function isTextValue(val: unknown): boolean {
+  if (val === null || val === undefined) return false;
+  if (typeof val === "object" && !(val instanceof Uint8Array)) {
+    return Array.isArray(val) ? val.length > 0 : Object.keys(val).length > 0;
+  }
+  return true;
+}
+
 function serializeXmlNode(
-  node: Data,
+  node: AnyNode,
   tagName: string,
   level: number,
   padUnit: string,
@@ -85,7 +96,7 @@ function serializeXmlNode(
 ): string {
   const pad = newline ? padUnit.repeat(level) : "";
   const attrs: string[] = [];
-  const elemChildren: Data[] = [];
+  const elemChildren: AnyNode[] = [];
 
   for (const ch of node) {
     const nm = ch.name();
@@ -93,7 +104,7 @@ function serializeXmlNode(
     if (nm.startsWith("@")) {
       const attrName = nm.slice(1);
       const val = ch.get();
-      if (attrName && val !== null && val !== undefined) {
+      if (attrName && isTextValue(val)) {
         attrs.push(`${attrName}="${escapeXmlAttr(String(val))}"`);
       }
     } else if (depth !== 0) {
@@ -103,7 +114,7 @@ function serializeXmlNode(
 
   const attrStr = attrs.length > 0 ? " " + attrs.join(" ") : "";
   const rawVal = node.get();
-  const hasText = rawVal !== null && rawVal !== undefined && String(rawVal).length > 0;
+  const hasText = isTextValue(rawVal) && String(rawVal).length > 0;
   const textStr = hasText ? escapeXmlText(String(rawVal)) : "";
 
   if (elemChildren.length === 0) {
@@ -134,7 +145,7 @@ function serializeXmlNode(
   return `${pad}<${tagName}${attrStr}>${newline}${innerLines.join(newline)}${newline}${pad}</${tagName}>`;
 }
 
-export function exportXmlTree(node: Data, opts: XmlSchemaOptions = {}): string {
+export function exportXmlTree(node: AnyNode, opts: XmlSchemaOptions = {}): string {
   const indent = opts.indent ?? 2;
   const autoIgnore = opts.autoIgnore ?? true;
   const newline = opts.newline ?? "\n";
@@ -411,7 +422,7 @@ function trimTrailingWs(s: string): string {
 }
 
 function exportMdNodeRecursive(
-  node: Data,
+  node: AnyNode,
   chunks: string[],
   parentLevel: number,
   autoIgnore: boolean,
@@ -426,9 +437,10 @@ function exportMdNodeRecursive(
 
   if (actualLevel > 0) {
     const titleNode = node.find("_title");
+    const titleVal = titleNode?.get();
     const title =
-      titleNode && titleNode.get() !== null && titleNode.get() !== undefined
-        ? String(titleNode.get())
+      titleVal !== null && titleVal !== undefined
+        ? String(titleVal)
         : stripKeySuffix(node.name(), "");
     if (title.length > 0) {
       chunks.push(`${"#".repeat(actualLevel)} ${title}\n`);
@@ -436,7 +448,7 @@ function exportMdNodeRecursive(
   }
 
   const val = node.get();
-  if (val !== null && val !== undefined) {
+  if (isTextValue(val)) {
     const content = String(val);
     if (content.length > 0) {
       chunks.push(content.endsWith("\n") ? content : `${content}\n`);
@@ -455,13 +467,14 @@ function exportMdNodeRecursive(
   }
 }
 
-export function exportMdTree(node: Data, opts: MdSchemaOptions = {}): string {
+export function exportMdTree(node: AnyNode, opts: MdSchemaOptions = {}): string {
   const autoIgnore = opts.autoIgnore ?? true;
   const depth = opts.depth ?? -1;
   const chunks: string[] = [];
 
-  if (node.get() !== null && node.get() !== undefined && !node.find("_level")) {
-    const preamble = String(node.get());
+  const rootVal = node.get();
+  if (isTextValue(rootVal) && !node.find("_level")) {
+    const preamble = String(rootVal);
     if (preamble.length > 0) {
       chunks.push(preamble.endsWith("\n") ? preamble : `${preamble}\n`);
       chunks.push("\n");

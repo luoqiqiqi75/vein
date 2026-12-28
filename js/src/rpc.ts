@@ -28,6 +28,7 @@ import {
   type Unsub,
   batch,
   data as globalData,
+  pairChildren,
   splitPath,
 } from "./data.js";
 
@@ -96,14 +97,13 @@ function deriveHttpUrl(wsUrl: string): string {
 
 /** Sync incoming root snapshot without clobbering the local process's own `ve/` system subtree. */
 function syncGlobalRoot(target: Data, incoming: Data, flags: number): void {
-  const incomingEntries = incoming.childEntries().filter((e) => e.key !== "ve");
-  const incomingKeys = new Set(incomingEntries.map((e) => e.key));
-  for (const { key, data: curChild } of target.childEntries()) {
-    if (key === "ve") continue;
-    if ((flags & COPY_REMOVE) && !incomingKeys.has(key)) target.take(curChild);
+  if (flags & COPY_REMOVE) {
+    for (const [child, match] of pairChildren(target, incoming)) {
+      if (child.name() !== "ve" && child.name() !== match?.name()) target.take(child);
+    }
   }
-  for (const { key, data: srcChild } of incomingEntries) {
-    let dst = target.find(key);
+  for (let [srcChild, dst] of pairChildren(incoming, target)) {
+    if (srcChild.name() === "ve" || dst?.name() === "ve") continue;
     if (!dst) {
       if (!(flags & COPY_INSERT)) continue;
       dst = target.append(srcChild.name());
@@ -191,7 +191,9 @@ export class NodeClient {
     this.#mountPath = normPath(mountPath);
     this.#rootGetter = options.rootGetter ?? globalData.root;
     this.#assets = options.assets ?? globalAsset;
-    this.#cmd = options.registry ?? (this.#mountPath ? new CommandRegistry(() => this.#mountNode()) : globalCommand);
+    this.#cmd =
+      options.registry ??
+      (this.#mountPath ? new CommandRegistry(() => this.#mountNode(), this.#assets) : globalCommand);
     this.registry = this.#cmd;
     this.#socketFactory = options.socketFactory;
     this.#initialTargets = options.subscribePaths;
@@ -421,8 +423,9 @@ export class NodeClient {
         if (gen !== this.#generation) return;
         const rt = this.#runtimeNode();
         rt.set("events_received", Number(rt.get("events_received") ?? 0) + 1);
-        const sub = this.#subscriptions.get(path);
-        if (sub?.once) this.#subscriptions.delete(path);
+        const key = service.subscriptionKey(path);
+        const sub = this.#subscriptions.get(key);
+        if (sub?.once) this.#subscriptions.delete(key);
         this.#applyIncomingData(path, data, sub?.depth ?? -1);
       };
       try {
@@ -592,8 +595,8 @@ export class NodeClient {
   async get<T = unknown>(remotePath: string = "", defaultValue?: T, options: RequestOptions = {}): Promise<T> {
     const p = normPath(remotePath);
     const resp = await this.#request({ op: "get", params: { path: p } }, options);
-    const data = resp.data as Record<string, unknown> | undefined;
-    const val = data?.value;
+    if (resp.code === -3 && defaultValue !== undefined) return defaultValue;
+    const val = VeClient.unwrap(resp)?.value;
     return (val === null || val === undefined ? (defaultValue === undefined ? null : defaultValue) : val) as T;
   }
 
@@ -605,12 +608,7 @@ export class NodeClient {
       !Array.isArray(value) &&
       !(value instanceof Uint8Array);
     const reply = await this.#request({ op: "set", params: { path: p, value } }, options);
-    if (typeof reply.code !== "number" || reply.code < 0) {
-      throw Object.assign(new Error(String(reply.message ?? "Remote write failed")), {
-        code: typeof reply.code === "number" ? reply.code : -1,
-        ...(reply.data !== undefined ? { data: reply.data } : {}),
-      });
-    }
+    VeClient.unwrap(reply);
     this.#applyIncomingData(p, value, isPlainObj ? -1 : 0, COPY_DEFAULT);
   }
 
@@ -623,7 +621,7 @@ export class NodeClient {
     const params: Record<string, unknown> = { path: p, depth };
     if (options.format) params.format = options.format;
     const resp = await this.#request({ op: "pull", params }, { timeoutMs: options.timeoutMs, signal: options.signal });
-    const data = resp.data as Record<string, unknown> | undefined;
+    const data = VeClient.unwrap(resp) as Record<string, unknown> | undefined;
     if (options.format) return data;
     if (data && "tree" in data) {
       this.#applyIncomingData(p, data.tree, depth);
@@ -644,12 +642,7 @@ export class NodeClient {
     };
     if (options.flags !== undefined) params.flags = options.flags;
     const reply = await this.#request({ op: "push", params }, { timeoutMs: options.timeoutMs, signal: options.signal });
-    if (typeof reply.code !== "number" || reply.code < 0) {
-      throw Object.assign(new Error(String(reply.message ?? "Remote write failed")), {
-        code: typeof reply.code === "number" ? reply.code : -1,
-        ...(reply.data !== undefined ? { data: reply.data } : {}),
-      });
-    }
+    VeClient.unwrap(reply);
     const flags = options.flags ?? ((params.insert ? COPY_INSERT : 0)
       | (params.replace ? COPY_REPLACE : 0) | (params.remove ? COPY_REMOVE : 0));
     this.#applyIncomingData(p, params.tree, -1, flags);
@@ -658,8 +651,8 @@ export class NodeClient {
   async meta(remotePath: string = "", options: RequestOptions = {}): Promise<{ type: string; count: number } | null> {
     const p = normPath(remotePath);
     const resp = await this.#request({ op: "meta", params: { path: p } }, options);
-    if (resp.code !== 0) return null;
-    return (resp.data as { type: string; count: number }) ?? null;
+    if (resp.code === -3) return null;
+    return VeClient.unwrap(resp) ?? null;
   }
 
   async children(
@@ -680,7 +673,7 @@ export class NodeClient {
       },
       { timeoutMs: options.timeoutMs, signal: options.signal }
     );
-    const data = resp.data as { children?: unknown } | undefined;
+    const data = VeClient.unwrap(resp) as { children?: unknown } | undefined;
     return Array.isArray(data?.children) ? data.children : [];
   }
 
@@ -728,28 +721,29 @@ export class NodeClient {
     const immediate = options.immediate ?? true;
     const once = options.once ?? false;
     if (this.#service?.httpOnly) throw new Error("Subscriptions require a streaming transport");
-    this.#subscriptions.set(p, { depth, once });
-
-    const resp = await this.#request(
-      {
-        op: "subscribe",
-        params: { path: p, depth, immediate, once },
-      },
-      { timeoutMs: options.timeoutMs, signal: options.signal }
-    );
-    if (resp.code !== 0) {
-      this.#subscriptions.delete(p);
-      throw new Error(String(resp.message ?? "Subscription failed"));
+    const previous = this.#subscriptions.get(p);
+    const current = { depth, once };
+    this.#subscriptions.set(p, current);
+    try {
+      const resp = await this.#request(
+        { op: "subscribe", params: { path: p, depth, immediate, once } },
+        { timeoutMs: options.timeoutMs, signal: options.signal }
+      );
+      const snapshot = VeClient.unwrap(resp);
+      if (immediate && "data" in resp) this.#applyIncomingData(String(resp.path ?? p), snapshot, depth);
+      return snapshot;
+    } catch (error) {
+      if (this.#subscriptions.get(p) === current) {
+        if (previous) this.#subscriptions.set(p, previous);
+        else this.#subscriptions.delete(p);
+      }
+      throw error;
     }
-    if (immediate && "data" in resp) {
-      this.#applyIncomingData(p, resp.data, depth);
-    }
-    return resp.data;
   }
 
   async unsubscribe(remotePath: string = "", options: RequestOptions = {}): Promise<void> {
     const p = normPath(remotePath);
-    this.#subscriptions.delete(p);
+    this.#subscriptions.delete(this.#service?.subscriptionKey(p) ?? p);
     if (this.#connected) {
       await this.#request({ op: "unsubscribe", params: { path: p } }, options);
     }
@@ -822,13 +816,8 @@ export class NodeClient {
       timeoutMs: options.timeoutMs,
       signal: options.signal,
     });
-    if (typeof resp.code !== "number" || resp.code < 0) {
-      throw Object.assign(new Error(String(resp.message ?? "Batch failed")), {
-        code: typeof resp.code === "number" ? resp.code : -1,
-        data: resp.data,
-      });
-    }
-    return Array.isArray(resp.data) ? resp.data : [];
+    const results = VeClient.unwrap(resp);
+    return Array.isArray(results) ? results : [];
   }
 
   async #request(

@@ -14,7 +14,13 @@ import type { Asset } from "./asset.js";
 import {
   type SearchOptions,
   formatTreeDump,
-  formatValuePreview,
+  nodeCd,
+  nodeIsAncestorOf,
+  nodeParent,
+  nodePath,
+  nodeRoot,
+  nodeToNative,
+  nodeToString,
   searchNodeTree,
 } from "./tree-util.js";
 
@@ -57,15 +63,19 @@ type NameSlot = number | number[];
 const EMPTY_ITER: readonly Data[] = Object.freeze([]);
 const NODE_INSPECT = Symbol.for("nodejs.util.inspect.custom");
 
-export function parseKey(key: string, keySep: string = KEY_SEP): [string, number] {
-  if (!key) return ["", 0];
+/**
+ * Parse a single key segment into `[name, index]` (aligned with C++ `node::parseKey`):
+ *   "name#N" -> ["name", N], "#N" -> ["", N], "name" -> ["name", 0],
+ *   "name#"  -> ["name", 0], "#"  -> ["", 0], "" / "#abc" / "name#-1" -> null
+ */
+export function parseKey(key: string, keySep: string = KEY_SEP): [string, number] | null {
+  if (!key) return null;
   const pos = key.lastIndexOf(keySep);
   if (pos === -1) return [key, 0];
   const suffix = key.slice(pos + 1);
-  if (suffix.length > 0 && /^-?\d+$/.test(suffix)) {
-    return [key.slice(0, pos), Number.parseInt(suffix, 10)];
-  }
-  return [key, 0];
+  if (suffix.length === 0) return [key.slice(0, pos), 0];
+  if (!/^\d+$/.test(suffix)) return null;
+  return [key.slice(0, pos), Number.parseInt(suffix, 10)];
 }
 
 export function toKey(name: string, index: number = -1, keySep: string = KEY_SEP): string {
@@ -110,41 +120,18 @@ function valuesEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
-// --- Batching state (coalesces remote sync & UI notifications) ---
+// --- Origin scoping for DataEvent.origin ---
 
-let batchDepth = 0;
 let currentOriginValue: string | undefined = undefined;
-const batchFlushHooks: Array<() => void> = [];
 
 export function batch<T>(fn: () => T, origin?: string): T {
   const prevOrigin = currentOriginValue;
   if (origin !== undefined) currentOriginValue = origin;
-  batchDepth++;
   try {
     return fn();
   } finally {
-    batchDepth--;
-    if (batchDepth === 0) {
-      currentOriginValue = undefined;
-      for (const hook of [...batchFlushHooks]) hook();
-    } else {
-      currentOriginValue = prevOrigin;
-    }
+    currentOriginValue = prevOrigin;
   }
-}
-
-/** @internal */
-export function _currentBatchDepth(): number {
-  return batchDepth;
-}
-
-/** @internal */
-export function _addBatchFlushHook(fn: () => void): Unsub {
-  batchFlushHooks.push(fn);
-  return () => {
-    const idx = batchFlushHooks.indexOf(fn);
-    if (idx >= 0) batchFlushHooks.splice(idx, 1);
-  };
 }
 
 // --- Data class ---
@@ -173,51 +160,63 @@ export class Data {
   }
 
   root(): Data {
-    let cur: Data = this;
-    while (cur.#parent !== null) cur = cur.#parent;
-    return cur;
+    return nodeRoot<Data>(this);
   }
 
   parent(level: number = 1): Data | null {
-    if (level < 0) return null;
-    let cur: Data | null = this;
-    for (let i = 0; i < level; i++) {
-      if (!cur) return null;
-      cur = cur.#parent;
-    }
-    return cur;
+    return nodeParent<Data>(this, level, (n) => n.#parent);
   }
 
   isAncestorOf(other: Data | null): boolean {
-    let cur = other ? other.#parent : null;
-    while (cur) {
-      if (cur === this) return true;
-      cur = cur.#parent;
-    }
-    return false;
+    return nodeIsAncestorOf(this, other, (n) => n.#parent);
   }
 
   path(ancestor: Data | null = null, pathSep: string = PATH_SEP): string {
-    const parts: string[] = [];
-    let cur: Data | null = this;
-    while (cur && cur !== ancestor && cur.#parent) {
-      parts.push(cur.#parent.keyOf(cur));
-      cur = cur.#parent;
+    return nodePath(this, ancestor, pathSep);
+  }
+
+  /**
+   * Returns `[childCap, nameCap]` matching `reserve(childCount, uniqueNameCount)`.
+   * `-1` means the corresponding storage has not been lazily allocated yet.
+   */
+  capacity(): [number, number] {
+    return [
+      this.#children !== null ? this.#children.length : -1,
+      this.#nameIndex !== null ? this.#nameIndex.size : -1,
+    ];
+  }
+
+  /**
+   * Lazily initialize child storage (aligned with C++ `Data::reserve`):
+   *   childCount >= 0                           -> allocates children ("list")
+   *   uniqueNameCount >= 0                      -> allocates children + nameIndex ("dict")
+   *   childCount < 0 && uniqueNameCount < 0     -> no-op
+   */
+  reserve(childCount: number = 0, uniqueNameCount: number = -1): this {
+    if (childCount < 0 && uniqueNameCount < 0) return this;
+    if (this.#children === null) this.#children = [];
+    if (uniqueNameCount >= 0 && this.#nameIndex === null) {
+      this.#nameIndex = new Map<string, NameSlot>();
     }
-    parts.reverse();
-    return parts.join(pathSep);
+    return this;
   }
 
   #ensureIndex(): Map<string, NameSlot> | null {
     const children = this.#children;
     if (!children || children.length === 0) {
-      this.#nameIndex = null;
+      this.#nameIndex?.clear();
+      this.#indexDirty = false;
+      this.#hasOverlap = false;
+      return this.#nameIndex;
+    }
+    if (!this.#indexDirty) return this.#nameIndex;
+    const map = this.#nameIndex;
+    if (map === null) {
+      // No named child was ever inserted (anonymous list only); do not allocate #nameIndex.
       this.#indexDirty = false;
       this.#hasOverlap = false;
       return null;
     }
-    if (!this.#indexDirty && this.#nameIndex !== null) return this.#nameIndex;
-    const map = this.#nameIndex ?? new Map<string, NameSlot>();
     map.clear();
     let hasOverlap = false;
     for (let i = 0; i < children.length; i++) {
@@ -236,7 +235,6 @@ export class Data {
         }
       }
     }
-    this.#nameIndex = map;
     this.#indexDirty = false;
     this.#hasOverlap = hasOverlap;
     return map;
@@ -310,14 +308,14 @@ export class Data {
       return idx >= 0 && idx < children.length ? children[idx] : null;
     }
     if (key === "") return this.child(overlap);
+    if (overlap < 0) return null;
     const map = this.#ensureIndex();
     const slot = map?.get(key);
     if (slot === undefined) return null;
     if (typeof slot === "number") {
-      return overlap === 0 || overlap === -1 ? children[slot] : null;
+      return overlap === 0 ? children[slot] : null;
     }
-    const ov = overlap < 0 ? overlap + slot.length : overlap;
-    return ov >= 0 && ov < slot.length ? children[slot[ov]] : null;
+    return overlap < slot.length ? children[slot[overlap]] : null;
   }
 
   children(name: string): Data[];
@@ -449,7 +447,9 @@ export class Data {
       if (slot === undefined) return null;
       return typeof slot === "number" ? children[slot] : children[slot[0]];
     }
-    const [name, idx] = parseKey(key, keySep);
+    const parsed = parseKey(key, keySep);
+    if (!parsed) return null;
+    const [name, idx] = parsed;
     return !name ? this.child(idx) : this.child(name, idx);
   }
 
@@ -473,7 +473,16 @@ export class Data {
       }
       return this.append(key);
     }
-    const [name, idx] = overlap !== 0 ? [key, overlap] : parseKey(key, keySep);
+    let name: string;
+    let idx: number;
+    if (overlap !== 0) {
+      name = key;
+      idx = overlap;
+    } else {
+      const parsed = parseKey(key, keySep);
+      if (!parsed) return null as unknown as Data;
+      [name, idx] = parsed;
+    }
     if (!name) {
       return this.#atKey(idx, 0, keySep);
     }
@@ -609,12 +618,11 @@ export class Data {
     if (pos === n) {
       children.push(child);
       if (nm) {
+        if (!this.#nameIndex) {
+          this.#nameIndex = new Map<string, NameSlot>();
+        }
         if (!this.#indexDirty) {
-          let map = this.#nameIndex;
-          if (!map) {
-            map = new Map<string, NameSlot>();
-            this.#nameIndex = map;
-          }
+          const map = this.#nameIndex;
           const slot = map.get(nm);
           if (slot === undefined) {
             map.set(nm, pos);
@@ -630,7 +638,10 @@ export class Data {
     } else {
       children.splice(pos, 0, child);
       this.#indexDirty = true;
-      if (nm) this.#hasOverlap = true;
+      if (nm) {
+        if (!this.#nameIndex) this.#nameIndex = new Map<string, NameSlot>();
+        this.#hasOverlap = true;
+      }
     }
 
     if (this.#shouldEmit(DATA_ADDED)) {
@@ -674,12 +685,11 @@ export class Data {
         children.push(c);
         const nm = c.#name;
         if (nm) {
+          if (!this.#nameIndex) {
+            this.#nameIndex = new Map<string, NameSlot>();
+          }
           if (!this.#indexDirty) {
-            let map = this.#nameIndex;
-            if (!map) {
-              map = new Map<string, NameSlot>();
-              this.#nameIndex = map;
-            }
+            const map = this.#nameIndex;
             const slot = map.get(nm);
             if (slot === undefined) {
               map.set(nm, gi);
@@ -696,7 +706,10 @@ export class Data {
     } else {
       for (const c of batchList) {
         c.#parent = this;
-        if (c.#name) this.#hasOverlap = true;
+        if (c.#name) {
+          if (!this.#nameIndex) this.#nameIndex = new Map<string, NameSlot>();
+          this.#hasOverlap = true;
+        }
       }
       children.splice(pos, 0, ...batchList);
       this.#indexDirty = true;
@@ -786,8 +799,7 @@ export class Data {
     }
     node.#parent = null;
     if (children.length === 0) {
-      this.#children = null;
-      this.#nameIndex = null;
+      this.#nameIndex?.clear();
       this.#indexDirty = false;
       this.#hasOverlap = false;
     }
@@ -898,8 +910,8 @@ export class Data {
     if (!children || children.length === 0) return;
     const cnt = children.length;
     for (const ch of children) ch.#parent = null;
-    this.#children = null;
-    this.#nameIndex = null;
+    children.length = 0;
+    this.#nameIndex?.clear();
     this.#indexDirty = false;
     this.#hasOverlap = false;
     if (this.#shouldEmit(DATA_REMOVED)) {
@@ -909,20 +921,36 @@ export class Data {
 
   // --- copy / native conversion / asset import ---
 
-  copy(other: Data, copyFlags: number = COPY_DEFAULT, depth: number = -1): this {
-    if (!other || other === this) return this;
+  #syncFrom(other: Data | Asset, copyFlags: number, depth: number): this {
+    if (!other || (other as unknown) === this) return this;
     const doInsert = (copyFlags & COPY_INSERT) !== 0;
     const doRemove = (copyFlags & COPY_REMOVE) !== 0;
     const doUpdate = (copyFlags & COPY_UPDATE) !== 0;
     const doReplace = (copyFlags & COPY_REPLACE) !== 0;
 
+    let otherVal = other.get();
+    let assetEmpty: "dict" | "list" | null = null;
+    if (
+      !(other instanceof Data) &&
+      other.empty() &&
+      otherVal !== null &&
+      typeof otherVal === "object" &&
+      !(otherVal instanceof Uint8Array)
+    ) {
+      if (Array.isArray(otherVal) && otherVal.length === 0) {
+        assetEmpty = "list";
+        otherVal = null;
+      } else if (!Array.isArray(otherVal) && Object.keys(otherVal).length === 0) {
+        assetEmpty = "dict";
+        otherVal = null;
+      }
+    }
+
     if (depth !== 0) {
-      const otherEntries = other.childEntries();
       if (doRemove && this.#children && this.#children.length > 0) {
-        const otherKeys = new Set(otherEntries.map((e) => e.key));
-        const toRemove = this.childEntries()
-          .filter((e) => !otherKeys.has(e.key))
-          .map((e) => e.data);
+        const toRemove = pairNodes(this, other)
+          .filter(([child, match]) => child.name() !== match?.name())
+          .map(([child]) => child);
         if (toRemove.length === this.#children.length) {
           this.clear();
         } else {
@@ -930,60 +958,44 @@ export class Data {
         }
       }
 
-      const nextDepth = depth < 0 ? -1 : depth - 1;
-      for (const { key, data: srcChild } of otherEntries) {
-        let dstChild = this.#findKey(key);
-        if (!dstChild) {
-          if (!doInsert) continue;
-          dstChild = this.append(srcChild.#name);
+      if (doInsert) {
+        if (other instanceof Data) {
+          const [cc, nc] = other.capacity();
+          this.reserve(cc, nc);
+        } else if (other.count() > 0) {
+          this.reserve(other.count());
+        } else if (assetEmpty === "dict") {
+          this.reserve(0, 0);
+        } else if (assetEmpty === "list") {
+          this.reserve(0);
         }
-        dstChild.copy(srcChild, copyFlags, nextDepth);
+      }
+
+      const nextDepth = depth < 0 ? -1 : depth - 1;
+      for (const [srcChild, existing] of pairNodes(other, this as Data)) {
+        const dstChild = existing ?? (doInsert ? this.append(srcChild.name()) : null);
+        if (!dstChild) continue;
+        dstChild.#syncFrom(srcChild, copyFlags, nextDepth);
       }
     }
 
     if (doReplace || this.#value === null) {
-      if (doUpdate) this.update(other.#value);
-      else this.set(other.#value);
+      if (doUpdate) this.update(otherVal);
+      else this.set(otherVal);
     }
     return this;
   }
 
+  copy(other: Data, copyFlags: number = COPY_DEFAULT, depth: number = -1): this {
+    return this.#syncFrom(other, copyFlags, depth);
+  }
+
   fromAsset(src: Asset, copyFlags: number = COPY_DEFAULT, depth: number = -1): this {
-    return this.copy(src.toData(depth), copyFlags, depth);
+    return this.#syncFrom(src, copyFlags, depth);
   }
 
   toNative(depth: number = -1, autoIgnore: boolean = true): unknown {
-    const children = this.#children;
-    if (depth === 0 || !children || children.length === 0) return this.#value;
-    const visible = autoIgnore ? children.filter((c) => !c.#name.startsWith("_")) : children;
-    if (visible.length === 0) return this.#value;
-    const nextDepth = depth < 0 ? -1 : depth - 1;
-    // First child anonymous => pure list (matches C++ JsonS / VarS)
-    if (visible[0].#name === "") {
-      return visible.map((c) => c.toNative(nextDepth, autoIgnore));
-    }
-    const out: Record<string, unknown> = {};
-    const selfVal = this.#value;
-    const emptyHolder = (Array.isArray(selfVal) && selfVal.length === 0)
-      || (selfVal !== null && typeof selfVal === "object" && !(selfVal instanceof Uint8Array) && Object.keys(selfVal).length === 0);
-    if (selfVal !== null && selfVal !== undefined && !emptyHolder) {
-      out._value = this.#value;
-    }
-    const seen = new Set<string>();
-    const anonTail: unknown[] = [];
-    for (let i = 0; i < visible.length; i++) {
-      const c = visible[i];
-      if (!c.#name) {
-        anonTail.push(c.toNative(nextDepth, autoIgnore));
-      } else if (!seen.has(c.#name)) {
-        seen.add(c.#name);
-        out[c.#name] = c.toNative(nextDepth, autoIgnore);
-      }
-    }
-    if (anonTail.length > 0) {
-      out[""] = anonTail;
-    }
-    return out;
+    return nodeToNative(this, depth, autoIgnore);
   }
 
   fromNative(val: unknown, copyFlags: number = COPY_DEFAULT): this {
@@ -1031,26 +1043,7 @@ export class Data {
    * - `..` moves to `parent()` (staying at root when already at root)
    */
   cd(path: string, pathSep: string = PATH_SEP, keySep: string = KEY_SEP): Data | null {
-    if (!path || path === ".") return this;
-    let cur: Data | null = path.startsWith(pathSep) ? this.root() : this;
-    let start = path.startsWith(pathSep) ? pathSep.length : 0;
-    const len = path.length;
-    while (start < len && cur) {
-      let end = path.indexOf(pathSep, start);
-      if (end === -1) end = len;
-      if (end > start) {
-        const seg = path.slice(start, end);
-        if (seg === ".") {
-          // stay
-        } else if (seg === "..") {
-          cur = cur.#parent ?? cur;
-        } else {
-          cur = cur.#findKey(seg, keySep);
-        }
-      }
-      start = end + 1;
-    }
-    return cur;
+    return nodeCd<Data>(this, path, pathSep, keySep, (cur, seg, sep) => cur.#findKey(seg, sep));
   }
 
   up(levels: number = 1): Data | null {
@@ -1070,14 +1063,7 @@ export class Data {
   }
 
   toString(): string {
-    const p = this.path();
-    const label = p ? `/${p}` : this.#name || "/";
-    const val = formatValuePreview(this.#value);
-    const cnt = this.count();
-    if (cnt === 0) return `Data(${label}${val ? ` = ${val}` : ""})`;
-    const previewKeys = this.ls(0, 5);
-    const more = cnt > 5 ? `, +${cnt - 5} more` : "";
-    return `Data(${label}${val ? ` = ${val}` : ""}) [${cnt}: ${previewKeys.join(", ")}${more}]`;
+    return nodeToString("Data", this);
   }
 
   [NODE_INSPECT](): string {
@@ -1290,14 +1276,41 @@ export class Data {
   }
 }
 
+function pairNodes<S extends Data | Asset, T extends Data | Asset>(
+  source: S,
+  target: T
+): Array<[S, T | null]> {
+  const seen = new Map<string, number>();
+  const out: Array<[S, T | null]> = [];
+  let index = 0;
+  for (const child of source as Iterable<S>) {
+    const name = child.name();
+    if (!name) {
+      out.push([child, target.child(index) as T | null]);
+    } else {
+      const overlap = seen.get(name) ?? 0;
+      seen.set(name, overlap + 1);
+      out.push([child, target.child(name, overlap) as T | null]);
+    }
+    index++;
+  }
+  return out;
+}
+
+// A unique name and the first occurrence of a repeated name have the same identity.
+export function pairChildren(source: Data, target: Data): Array<[Data, Data | null]> {
+  return pairNodes(source, target);
+}
+
 function nativeToData(name: string, obj: unknown): Data {
   const node = new Data(name);
   if (Array.isArray(obj)) {
-    node.set([]);
+    node.reserve(obj.length);
     for (const item of obj) node.insert(nativeToData("", item));
   } else if (obj !== null && typeof obj === "object" && !(obj instanceof Uint8Array)) {
-    node.set({});
-    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    const entries = Object.entries(obj as Record<string, unknown>);
+    node.reserve(entries.length, entries.length);
+    for (const [k, v] of entries) {
       if (k === "_value") {
         node.set(v === undefined ? null : v);
       } else if (k === "") {

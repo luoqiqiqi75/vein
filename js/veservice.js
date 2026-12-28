@@ -166,6 +166,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
   /** A connection to /ve or WebSocket. No state tree or command discovery. */
   class VeClient {
+    static unwrap = unwrap;
     /** @type {Listener | undefined} */
     onEvent;
     /** @type {((sent: number, received: number) => void) | undefined} */
@@ -183,6 +184,13 @@ OTHER DEALINGS IN THE SOFTWARE.
     #abort = new AbortController();
     /** @type {Map<string, {handlers: Set<Listener>, once: boolean, depth: number}>} */
     #callbacks = new Map();
+    /** @type {Map<string, string>} Canonical event path -> requested subscription key. */
+    #aliases = new Map();
+
+    /** @param {string} path */
+    subscriptionKey(path) {
+      return this.#aliases.get(path) ?? path;
+    }
     /** @type {Map<number, {
      *   waitAsyncResult?: boolean,
      *   onAccepted?: () => void,
@@ -261,9 +269,13 @@ OTHER DEALINGS IN THE SOFTWARE.
           this.onTraffic?.(0, new TextEncoder().encode(text).length);
           if (msg.event === "data.changed") {
             const path = pathOf(String(msg.path ?? ""));
+            const key = this.subscriptionKey(path);
             this.onEvent?.(path, msg.data);
-            const entry = this.#callbacks.get(path);
-            if (entry?.once) this.#callbacks.delete(path);
+            const entry = this.#callbacks.get(key);
+            if (entry?.once) {
+              this.#callbacks.delete(key);
+              this.#aliases.delete(path);
+            }
             if (entry) for (const cb of entry.handlers) cb(path, msg.data);
             return;
           }
@@ -293,6 +305,7 @@ OTHER DEALINGS IN THE SOFTWARE.
       }
       this.#pending.clear();
       this.#callbacks.clear();
+      this.#aliases.clear();
       this.onDisconnect?.(error);
     }
 
@@ -361,6 +374,11 @@ OTHER DEALINGS IN THE SOFTWARE.
           settled = true;
           cleanup();
           this.#pending.delete(id);
+          // Wire up the alias before the socket can deliver the first event.
+          if (reply.code === 0 && message.op === "subscribe" && typeof reply.path === "string") {
+            const key = /** @type {Envelope} */ (message.params).path;
+            if (typeof key === "string") this.#aliases.set(reply.path, pathOf(key));
+          }
           resolve(reply);
         };
         if (options.signal && onAbort) {
@@ -472,8 +490,9 @@ OTHER DEALINGS IN THE SOFTWARE.
       this.#callbacks.set(key, entry);
       try {
         if (!existing) {
-          const initial = await this.op("subscribe", {path: key, depth, once, immediate}, reqOpts);
-          if (immediate) callback(key, initial);
+          const reply = await this.send({op: "subscribe", params: {path: key, depth, once, immediate}}, reqOpts);
+          const initial = unwrap(reply);
+          if (immediate) callback(String(reply.path ?? key), initial);
         } else if (immediate) {
           const pulled = await this.op("pull", {path: key, depth}, reqOpts);
           callback(key, pulled?.tree);
@@ -491,8 +510,12 @@ OTHER DEALINGS IN THE SOFTWARE.
 
     /** @param {string} path */
     async unsubscribe(path) {
-      this.#callbacks.delete(pathOf(path));
-      if (this.connected) await this.op("unsubscribe", {path: pathOf(path)});
+      const key = this.subscriptionKey(pathOf(path));
+      this.#callbacks.delete(key);
+      for (const [canonical, requested] of this.#aliases) {
+        if (requested === key) this.#aliases.delete(canonical);
+      }
+      if (this.connected) await this.op("unsubscribe", {path: key});
     }
   }
 
