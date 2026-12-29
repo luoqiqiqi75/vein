@@ -323,9 +323,10 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   asset.unmountAll();
 
   // 1. C++-aligned ve/factory/cmd & ve/factory/version live on d("ve/...") (no _ve!)
+  const ping = ({ x }) => x;
   cmd.reg(
     "demo.ping",
-    ({ x }) => x,
+    ping,
     {
       description: "Ping command",
       usage: "demo.ping [x]",
@@ -334,7 +335,7 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   );
   assert.deepEqual(d().ls(), ["ve"]);
   assert.equal(d("_ve", false), null);
-  assert.equal(d("ve/factory/cmd/demo/ping")?.get(), "local");
+  assert.equal(d("ve/factory/cmd/demo/ping")?.get(), ping);
   assert.equal(d("ve/factory/cmd/demo/ping/instruction/description")?.get(), "Ping command");
   assert.equal(
     d("ve/factory/cmd/demo/ping/instruction/input_schema/properties/x/type")?.get(),

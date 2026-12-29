@@ -1,9 +1,10 @@
 /** VE envelope execution shared by HTTP requests and streaming peers. */
-import { _listCommandMeta, CommandRegistry, command } from "./command.js";
+import { _listCommandMeta, CommandRegistry } from "./command.js";
 import {
   COPY_INSERT, COPY_REMOVE, COPY_REPLACE, COPY_UPDATE, Data, data, splitPath, type Unsub,
 } from "./data.js";
 import { schema } from "./schema.js";
+import { nativeValue } from "./tree-util.js";
 
 type Fields = Record<string, unknown>;
 type Reply = { code: number; path?: string; id?: unknown; data?: unknown; message?: string; accepted?: boolean };
@@ -46,6 +47,7 @@ function meta(node: Data) {
   const type = v == null ? "Null" : typeof v === "boolean" ? "Bool"
     : typeof v === "number" ? (Number.isInteger(v) ? "Int" : "Double")
     : typeof v === "string" ? "String" : v instanceof Uint8Array ? "Bin"
+    : typeof v === "function" ? "Callable"
     : Array.isArray(v) ? "List" : object(v) ? "Dict" : "Custom";
   return {type, count: node.count()};
 }
@@ -74,7 +76,7 @@ export class SyncHub {
 
   constructor(
     readonly rootGetter: () => Data = data.root,
-    readonly registry: CommandRegistry = command,
+    readonly registry: CommandRegistry = new CommandRegistry(rootGetter),
   ) {}
 
   open(send: Peer["send"]) {
@@ -203,7 +205,7 @@ export class SyncHub {
     const node = path ? root.find(path) : root;
     if (!node) return error("not found: " + path, -3);
     switch (op) {
-      case "get": return {code: 0, data: {value: node.get()}};
+      case "get": return {code: 0, data: {value: nativeValue(node.get())}};
       case "meta": return {code: 0, data: meta(node)};
       case "pull": {
         const depth = intParam(p.depth, -1, "depth");
@@ -220,7 +222,7 @@ export class SyncHub {
         const limit = intParam(p.limit, -1, "limit");
         if (typeof limit !== "number") return limit;
         const children = node.childEntries(offset, limit).map(({key, data}) => ({
-          key, ...(p.value ? {value: data.get()} : {}), ...(p.meta ? meta(data) : {}),
+          key, ...(p.value ? {value: nativeValue(data.get())} : {}), ...(p.meta ? meta(data) : {}),
         }));
         return {code: 0, data: {children}};
       }
@@ -237,7 +239,7 @@ export class SyncHub {
         if (typeof depth !== "number") return depth;
         const key = node.path(root);
         peer.subscriptions.get(key)?.();
-        const snapshot = () => depth === 0 ? node.get() : node.toNative(depth);
+        const snapshot = () => depth === 0 ? nativeValue(node.get()) : node.toNative(depth);
         const notify = () => {
           if (p.once) peer.subscriptions.delete(key);
           peer.send({event: "data.changed", path: key, data: snapshot()});

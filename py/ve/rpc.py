@@ -100,7 +100,7 @@ class NodeClient:
             if registry is not None
             else (
                 CommandRegistry(root_getter=self._mount_node, assets=self._assets)
-                if self._mount_path
+                if self._mount_path or root_getter is not global_data.root
                 else global_command
             )
         )
@@ -249,7 +249,7 @@ class NodeClient:
             target = self._mount_node() if not norm_p else self._mount_node().at(norm_p)
             if depth == 0:
                 target.update(payload)
-            elif self.mount_path or norm_p:
+            elif norm_p:
                 target.from_native(payload, flags | COPY_UPDATE)
             else:
                 _sync_global_root(target, Data(target.name()).from_native(payload), flags)
@@ -725,13 +725,14 @@ class NodeClient:
         cmds = (resp.get("data") or {}).get("commands")
         cmd_list = cmds if isinstance(cmds, list) else []
         self._cmd._clear_remote_origin(self._origin)
-        self._cmd._set_remote_fallback(self._origin, self._call_remote_cmd)
+        runner = self._call_remote_cmd
+        self._cmd._set_remote_fallback(self._origin, runner)
         for item in cmd_list:
             if isinstance(item, dict) and item.get("name"):
                 self._cmd._reg_remote(
                     {"name": str(item["name"]), "description": str(item.get("help", ""))},
                     self._origin,
-                    self._call_remote_cmd,
+                    runner,
                 )
         return cmd_list
 

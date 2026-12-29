@@ -8,6 +8,8 @@
  * Pure TypeScript, synchronous, zero external dependencies (works identically in Browser & Node.js).
  */
 
+import { nativeValue } from "./tree-util.js";
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -882,7 +884,7 @@ export function encodeBinTree<N>(
     const chCount = ch.length;
 
     const [nameOff, nameLen] = internName(getName(nodeObj));
-    const v = getVal(nodeObj);
+    const v = nativeValue(getVal(nodeObj));
 
     const recOff = nid * BIN_RECORD_SIZE;
     let valType = BIN_NONE;

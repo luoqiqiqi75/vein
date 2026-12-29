@@ -78,10 +78,14 @@ def node_repr(kind: str, node: Any) -> str:
     return f"{kind}({label}{f' = {val}' if val else ''}) [{cnt}: {preview}{more}]"
 
 
+def native_value(value: Any) -> Any:
+    return "<callable>" if callable(value) else value
+
+
 def node_to_native(node: Any, depth: int = -1, auto_ignore: bool = True) -> Any:
     """Direct native projection for both Data and Asset (zero temporary Data allocation)."""
     def _leaf_value(truncated: bool) -> Any:
-        val = node.get()
+        val = native_value(node.get())
         if val is not None:
             if isinstance(val, dict) and not val:
                 return {}
@@ -116,7 +120,7 @@ def node_to_native(node: Any, depth: int = -1, auto_ignore: bool = True) -> Any:
         return [node_to_native(c, next_depth, auto_ignore) for c in visible]
 
     out: Dict[str, Any] = {}
-    self_val = node.get()
+    self_val = native_value(node.get())
     if self_val is not None:
         out["_value"] = self_val
     seen: Set[str] = set()
@@ -160,6 +164,7 @@ def _glob_match(pat: str, text: str) -> bool:
 
 
 def _stringify_search_value(val: Any) -> Optional[str]:
+    val = native_value(val)
     if val is None:
         return None
     if isinstance(val, str):
@@ -241,6 +246,7 @@ def search_node_tree(
 
 
 def format_value_preview(val: Any) -> str:
+    val = native_value(val)
     if val is None:
         return ""
     if isinstance(val, (bytes, bytearray, memoryview)):

@@ -12,6 +12,7 @@ from typing import Any, List, Optional, Tuple, Union
 from xml.sax.saxutils import escape as xml_escape, quoteattr as xml_quoteattr
 
 from .data import COPY_DEFAULT, Data
+from .tree_util import native_value
 
 # ============================================================================
 # XML Schema (XmlS) — `@attr` children <-> attributes, own value <-> text
@@ -70,7 +71,7 @@ def _serialize_xml_node(
             continue
         if nm.startswith("@"):
             attr_name = nm[1:]
-            val = ch.get()
+            val = native_value(ch.get())
             if attr_name and _is_text_val(val):
                 val_str = ("true" if val else "false") if isinstance(val, bool) else str(val)
                 attrs.append(f"{attr_name}={xml_quoteattr(val_str)}")
@@ -78,7 +79,7 @@ def _serialize_xml_node(
             elem_children.append(ch)
 
     attr_str = (" " + " ".join(attrs)) if attrs else ""
-    raw_val = node.get()
+    raw_val = native_value(node.get())
     if not _is_text_val(raw_val):
         text_str = ""
     elif isinstance(raw_val, bool):
@@ -351,13 +352,13 @@ def _export_md_recursive(
     if actual_level > 0:
         title_node = node.find("_title")
         if title_node is not None and title_node.get() is not None:
-            title = str(title_node.get())
+            title = str(native_value(title_node.get()))
         else:
             title = _strip_key_suffix(node.name(), "")
         if title:
             chunks.append(f"{'#' * actual_level} {title}\n")
 
-    val = node.get()
+    val = native_value(node.get())
     if _is_text_val(val):
         content = str(val)
         if content:
@@ -377,8 +378,9 @@ def _export_md_recursive(
 
 def export_md_tree(node: Any, *, auto_ignore: bool = True, depth: int = -1) -> str:
     chunks: List[str] = []
-    if _is_text_val(node.get()) and node.find("_level") is None:
-        preamble = str(node.get())
+    val = native_value(node.get())
+    if _is_text_val(val) and node.find("_level") is None:
+        preamble = str(val)
         if preamble:
             chunks.append(preamble if preamble.endswith("\n") else f"{preamble}\n")
             chunks.append("\n")

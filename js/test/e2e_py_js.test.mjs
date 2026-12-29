@@ -305,7 +305,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     assert.equal(d("ve/client/node/root/runtime/connected")?.get(), true);
     assert.ok((d("ve/client/node/root/runtime/bytes_received")?.get() ?? 0) > 1000);
     assert.ok((d("ve/client/node/root/runtime/events_received")?.get() ?? 0) >= ticks * 2);
-    assert.ok(String(d("ve/factory/cmd/bench/burst")?.get()).startsWith("link:root:"));
+    assert.ok(cmd.describe("bench.burst").origin.startsWith("link:root:"));
 
     const srvVe = await fetch(`http://127.0.0.1:${port}/d/ve/server`).then((r) => r.json());
     assert.equal(srvVe.node.http.runtime.listening, true);

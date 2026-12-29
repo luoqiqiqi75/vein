@@ -123,6 +123,10 @@ export function nodeToString<N extends TreeNode<any>>(kind: string, node: N): st
   return `${kind}(${label}${val ? ` = ${val}` : ""}) [${cnt}: ${previewKeys.join(", ")}${more}]`;
 }
 
+export function nativeValue(value: unknown): unknown {
+  return typeof value === "function" ? "<callable>" : value;
+}
+
 /**
  * Direct native projection for both Data and Asset (zero temporary Data allocation).
  * Data empty containers come from `capacity()`; immutable Asset empty containers carry `{}` / `[]`.
@@ -133,7 +137,7 @@ export function nodeToNative<N extends TreeNode<any>>(
   autoIgnore: boolean = true
 ): unknown {
   const leafValue = (truncated: boolean): unknown => {
-    const v = node.get();
+    const v = nativeValue(node.get());
     if (v !== null && v !== undefined) {
       if (Array.isArray(v) && v.length === 0) return [];
       if (typeof v === "object" && !(v instanceof Uint8Array) && Object.keys(v).length === 0) {
@@ -172,7 +176,7 @@ export function nodeToNative<N extends TreeNode<any>>(
   }
 
   const out: Record<string, unknown> = {};
-  const selfVal = node.get();
+  const selfVal = nativeValue(node.get());
   if (selfVal !== null && selfVal !== undefined) {
     out._value = selfVal;
   }
@@ -229,6 +233,7 @@ function globMatch(pat: string, text: string): boolean {
 }
 
 function stringifySearchValue(val: unknown): string | null {
+  val = nativeValue(val);
   if (val === null || val === undefined) return null;
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean" || typeof val === "bigint") {
@@ -312,6 +317,7 @@ export function searchNodeTree<N>(
 }
 
 export function formatValuePreview(val: unknown): string {
+  val = nativeValue(val);
   if (val === null || val === undefined) return "";
   if (val instanceof Uint8Array) return `<Uint8Array(${val.byteLength})>`;
   if (typeof val === "string") {

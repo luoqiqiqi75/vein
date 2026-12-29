@@ -22,6 +22,8 @@ from typing import Any, Callable, Dict, List, Sequence, Tuple, Union
 
 from veservice._msgpack import mp_pack, mp_unpack
 
+from .tree_util import native_value
+
 BIN_MAGIC = b"VEBN"
 BIN_VERSION = 1
 BIN_HEADER_SIZE = 128
@@ -191,7 +193,7 @@ def encode_bin_tree(
         ch_count = len(ch)
         nm = get_name(node_obj)
         name_off, name_len, _ = intern_name(nm)
-        val_type, val_payload = encode_val(get_val(node_obj))
+        val_type, val_payload = encode_val(native_value(get_val(node_obj)))
 
         hash_off = BIN_INVALID_IDX
         hash_pow2 = 0

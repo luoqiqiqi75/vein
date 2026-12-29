@@ -260,7 +260,7 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     cmd.reg("demo.ping", ping, desc="Ping command", usage="demo.ping [x]")
     assert d().ls() == ["ve"]
     assert d("_ve", False) is None
-    assert d("ve/factory/cmd/demo/ping").get() == "local"
+    assert d("ve/factory/cmd/demo/ping").get() is ping
     assert d("ve/factory/cmd/demo/ping/instruction/description").get() == "Ping command"
     assert d("ve/factory/cmd/demo/ping/instruction/input_schema", False) is None
     assert (

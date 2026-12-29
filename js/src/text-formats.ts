@@ -5,6 +5,7 @@
 
 import type { Asset } from "./asset.js";
 import { COPY_DEFAULT, Data } from "./data.js";
+import { nativeValue } from "./tree-util.js";
 
 type AnyNode = Data | Asset;
 
@@ -103,7 +104,7 @@ function serializeXmlNode(
     if (autoIgnore && nm.startsWith("_")) continue;
     if (nm.startsWith("@")) {
       const attrName = nm.slice(1);
-      const val = ch.get();
+      const val = nativeValue(ch.get());
       if (attrName && isTextValue(val)) {
         attrs.push(`${attrName}="${escapeXmlAttr(String(val))}"`);
       }
@@ -113,7 +114,7 @@ function serializeXmlNode(
   }
 
   const attrStr = attrs.length > 0 ? " " + attrs.join(" ") : "";
-  const rawVal = node.get();
+  const rawVal = nativeValue(node.get());
   const hasText = isTextValue(rawVal) && String(rawVal).length > 0;
   const textStr = hasText ? escapeXmlText(String(rawVal)) : "";
 
@@ -437,7 +438,7 @@ function exportMdNodeRecursive(
 
   if (actualLevel > 0) {
     const titleNode = node.find("_title");
-    const titleVal = titleNode?.get();
+    const titleVal = nativeValue(titleNode?.get());
     const title =
       titleVal !== null && titleVal !== undefined
         ? String(titleVal)
@@ -447,7 +448,7 @@ function exportMdNodeRecursive(
     }
   }
 
-  const val = node.get();
+  const val = nativeValue(node.get());
   if (isTextValue(val)) {
     const content = String(val);
     if (content.length > 0) {
@@ -472,7 +473,7 @@ export function exportMdTree(node: AnyNode, opts: MdSchemaOptions = {}): string 
   const depth = opts.depth ?? -1;
   const chunks: string[] = [];
 
-  const rootVal = node.get();
+  const rootVal = nativeValue(node.get());
   if (isTextValue(rootVal) && !node.find("_level")) {
     const preamble = String(rootVal);
     if (preamble.length > 0) {

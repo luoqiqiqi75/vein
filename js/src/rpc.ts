@@ -10,6 +10,7 @@
 import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
 import {
   type CommandMeta,
+  type _RemoteRunner,
   CommandRegistry,
   Result,
   _clearRemoteOrigin,
@@ -193,7 +194,9 @@ export class NodeClient {
     this.#assets = options.assets ?? globalAsset;
     this.#cmd =
       options.registry ??
-      (this.#mountPath ? new CommandRegistry(() => this.#mountNode(), this.#assets) : globalCommand);
+      (this.#mountPath || this.#rootGetter !== globalData.root
+        ? new CommandRegistry(() => this.#mountNode(), this.#assets)
+        : globalCommand);
     this.registry = this.#cmd;
     this.#socketFactory = options.socketFactory;
     this.#initialTargets = options.subscribePaths;
@@ -319,7 +322,7 @@ export class NodeClient {
     batch(() => {
       const target = p ? this.#mountNode().at(p) : this.#mountNode();
       if (depth === 0) target.update(payload);
-      else if (this.mountPath || p) target.fromNative(payload, flags | COPY_UPDATE);
+      else if (p) target.fromNative(payload, flags | COPY_UPDATE);
       else syncGlobalRoot(target, new Data(target.name()).fromNative(payload), flags);
     }, this.#origin);
   }
@@ -763,7 +766,8 @@ export class NodeClient {
     const data = resp.data as { commands?: Array<{ name: string; help?: string }> } | undefined;
     const list = Array.isArray(data?.commands) ? data.commands : [];
     _clearRemoteOrigin(this.#cmd, this.#origin);
-    _setRemoteFallback(this.#cmd, this.#origin, (k, p) => this.call(k, p));
+    const runner: _RemoteRunner = (key, params) => this.call(key, params);
+    _setRemoteFallback(this.#cmd, this.#origin, runner);
     for (const item of list) {
       if (!item?.name) continue;
       const meta: CommandMeta = {
@@ -773,7 +777,7 @@ export class NodeClient {
         output_schema: { type: "object" },
         origin: this.#origin,
       };
-      _regRemoteCommand(this.#cmd, meta, this.#origin, (k, p) => this.call(k, p));
+      _regRemoteCommand(this.#cmd, meta, this.#origin, runner);
     }
     return list.map((c) => ({ name: c.name, help: c.help ?? "" }));
   }

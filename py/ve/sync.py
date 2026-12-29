@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
-from .command import CommandRegistry, command as global_command
+from .command import CommandRegistry
 from .data import (
     COPY_INSERT,
     COPY_REMOVE,
@@ -22,6 +22,7 @@ from .data import (
     split_path,
 )
 from .schema import schema
+from .tree_util import native_value
 
 
 class PeerConnection(Protocol):
@@ -51,6 +52,8 @@ def _var_type_name(v: Any) -> str:
         return "List"
     if isinstance(v, dict):
         return "Dict"
+    if callable(v):
+        return "Callable"
     return "Custom"
 
 
@@ -89,10 +92,10 @@ class SyncHub:
     def __init__(
         self,
         root_getter: Callable[[], Data] = global_data.root,
-        registry: CommandRegistry = global_command,
+        registry: Optional[CommandRegistry] = None,
     ) -> None:
         self._root_getter = root_getter
-        self._cmd = registry
+        self._cmd = registry if registry is not None else CommandRegistry(root_getter)
         self._peers: Dict[str, _PeerSession] = {}
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._tasks: set[asyncio.Task[Any]] = set()
@@ -238,7 +241,7 @@ class SyncHub:
             node = root if not path else root.find(path)
             if node is None:
                 return {"code": -3, "message": f"not found: {path}"}
-            return {"code": 0, "data": {"value": node.get()}}
+            return {"code": 0, "data": {"value": native_value(node.get())}}
 
         if op == "set":
             if "value" not in params:
@@ -302,7 +305,7 @@ class SyncHub:
             for k, ch in entries:
                 item: Dict[str, Any] = {"key": k}
                 if inc_val:
-                    item["value"] = ch.get()
+                    item["value"] = native_value(ch.get())
                 if inc_meta:
                     item["type"] = _var_type_name(ch.get())
                     item["count"] = ch.count()
@@ -377,7 +380,7 @@ class SyncHub:
             def _emit(ev: DataEvent) -> None:
                 if once:
                     session.unsubs.pop(target_path, None)
-                payload_data = target.get() if depth == 0 else target.to_native(depth, auto_ignore=True)
+                payload_data = native_value(target.get()) if depth == 0 else target.to_native(depth, auto_ignore=True)
                 event_msg = {"event": "data.changed", "path": target_path, "data": payload_data}
                 loop = session.loop or self._loop
                 if loop is None or loop.is_closed() or not loop.is_running():
@@ -405,7 +408,7 @@ class SyncHub:
             if target_path != path:
                 reply["path"] = target_path
             if params.get("immediate"):
-                reply["data"] = target.get() if depth == 0 else target.to_native(depth, auto_ignore=True)
+                reply["data"] = native_value(target.get()) if depth == 0 else target.to_native(depth, auto_ignore=True)
             return reply
 
         if op == "unsubscribe":
