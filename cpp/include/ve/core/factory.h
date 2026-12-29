@@ -11,6 +11,8 @@
 #include "data.h"
 #include "loop.h"
 
+#include <utility>
+
 #ifndef VE_FACTORY_KEY_SEP
 #define VE_FACTORY_KEY_SEP '.'
 #endif
@@ -21,13 +23,12 @@ namespace ve {
 // Factory - Data-based named callable registry
 // ============================================================================
 //
-// Each Factory instance owns a mutable callable subtree under /ve/factory/{name}/
-// and pairs with a matching read-only Asset namespace at asset:/ve/factory/{name}
-// for immutable command metadata (e.g. instruction/, definitions/).
+// A factory borrows the Data node at /ve/factory/{name}.
+// Immutable Asset metadata uses the same path.
 //
 // Key format: caller-chosen separator (default '.', e.g. "net.http.get").
 // Override the global default with -DVE_FACTORY_KEY_SEP="'/'" or pass sep at the
-// call site (e.g. Factory::reg("net/info", ..., '/')).
+// call site (e.g. f.reg("net:info", fn, nullptr, ':')).
 //
 class VE_API Factory : public DataRef
 {
@@ -37,9 +38,7 @@ public:
 
     const std::string& name() const;
 
-    Data* data() const { return node(); }
-    Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) const { return node(key, path_sep, key_sep); }
-    Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) { return node(key, path_sep, key_sep); }
+    Data* entry(std::string_view key, char sep = VE_FACTORY_KEY_SEP) const { return find(Data::normalize(key, sep)); }
 
     // Immutable Asset metadata namespace matching this factory ("ve/factory/{name}").
     const std::string& assetPath() const;
@@ -52,17 +51,17 @@ public:
     bool unmount();
     bool unmount(std::string_view key, char sep = VE_FACTORY_KEY_SEP);
 
-    // All registered keys in this factory.
+    // Callable descendants in Data tree order. A callable can also be a namespace.
     Strings keys() const;
+    Strings keys(char sep) const;
 
-    // Core registration: attach callable to an existing node, track key for enumeration.
-    // Caller controls node placement explicitly.
+    // Within a factory, the latest registration at a given path takes effect.
+    // Each dispatcher defines the lookup order across independent factories.
     Data* reg(const std::string& key, Data* functor_d, Var callable, Loop* lr = nullptr);
 
-    // Convenience: ensure node at path-resolved key, then register.
     Data* reg(const std::string& key, Var callable, Loop* lr = nullptr, char sep = VE_FACTORY_KEY_SEP)
     {
-        return reg(key, data(key, sep), std::move(callable), lr);
+        return reg(key, at(Data::normalize(key, sep)), std::move(callable), lr);
     }
 
     // Typed call: Var::invoke owns argument packing, then unpack result.
@@ -74,17 +73,19 @@ public:
         return v.invoke(std::forward<Params>(params)...).template as<RetT>();
     }
 
-    template<typename RetT = Var, typename... Params>
-    RetT exec(const std::string& key, Params&&... params) const
+    // Match string literals directly so they cannot also convert to Var.
+    template<typename RetT = Var, typename... Params, typename Key>
+    std::enable_if_t<std::is_convertible_v<const Key&, std::string_view>, RetT>
+    exec(const Key& key, Params&&... params) const
     {
-        const auto* f_d = data(key, VE_FACTORY_KEY_SEP);
+        const auto* f_d = entry(key);
         return exec<RetT>(f_d ? f_d->get() : Var(), std::forward<Params>(params)...);
     }
 
     bool has(const std::string& key, char sep = VE_FACTORY_KEY_SEP) const
     {
-        const auto* f_d = data(key, sep);
-        return f_d ? f_d->get().isCallable() : false;
+        const auto* f_d = entry(key, sep);
+        return f_d && f_d->get().isCallable();
     }
 
 private:
@@ -110,7 +111,7 @@ inline Strings keys(const std::string& name) { return at(name).keys(); }
 } // namespace factory
 
 // ============================================================================
-// ve::version - named version registry (stored under /ve/factory/version/)
+// ve::version - integer values under /ve/factory/version/, shared by modules and plugins
 // ============================================================================
 
 namespace version {

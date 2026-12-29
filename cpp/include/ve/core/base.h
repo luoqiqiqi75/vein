@@ -568,8 +568,7 @@ using Task = std::function<void()>;
 // ============================================================================
 //
 // Owns key/path syntax (VE_NODE_PATH_SEP / VE_NODE_KEY_SEP), tree navigation,
-// read-only key/path resolution, and RefT (taken over directly by DataRef and
-// AssetRef without thin subclassing).
+// read-only key/path resolution, and the shared node reference.
 //
 // DerivedT supplies only storage primitives:
 //   name()                        -> const std::string& or std::string_view
@@ -693,7 +692,7 @@ public:
     using NodeLike = std::true_type;
     using NodeT    = Node<DerivedT>;
 
-    // Reusable node-bound reference (DataRef = Node<Data>::RefT, AssetRef = Node<Asset>::RefT).
+    // Non-owning reference to a node and its relative paths.
     struct RefT
     {
     protected:
@@ -772,7 +771,26 @@ protected:
     }
 
 public:
-    // --- key / name static helpers ---
+    // --- path / key / name static helpers ---
+    // Join nonempty segments with the node separator. An optional alternate
+    // separator can occur alongside it in the input.
+    static std::string normalize(std::string_view path, char sep = VE_NODE_PATH_SEP)
+    {
+        std::string out;
+        out.reserve(path.size());
+        bool pending_sep = false;
+        for (char ch : path) {
+            if (ch == sep || ch == VE_NODE_PATH_SEP) {
+                pending_sep = !out.empty();
+                continue;
+            }
+            if (pending_sep) out.push_back(VE_NODE_PATH_SEP);
+            out.push_back(ch);
+            pending_sep = false;
+        }
+        return out;
+    }
+
     static bool parseKey(std::string_view key, std::string_view& name, int& index,
                          char key_sep = VE_NODE_KEY_SEP)
     {

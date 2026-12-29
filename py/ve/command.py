@@ -190,14 +190,16 @@ def _write_instruction(
 
 
 def _command_keys(root: Data, prefix: str = "") -> Iterator[str]:
-    for node in root:
-        name = node.name()
-        if not prefix and name == "_remote":
+    for segment, node in root.child_entries():
+        if not prefix and node.name() == "_remote":
             continue
-        key = prefix + name
+        if CMD_SEP in segment:
+            continue
+        key = prefix + segment
         if callable(node.get()):
             yield key
-        yield from _command_keys(node, key + CMD_SEP)
+        if not node.empty():
+            yield from _command_keys(node, key + CMD_SEP)
 
 
 CommandParams = Union[Dict[str, Any], List[Any]]

@@ -235,10 +235,6 @@ public:
     explicit Command(Data* factory_d, Data* ctx_d = nullptr, Data* in_d = nullptr, Data* out_d = nullptr);
     ~Command();
 
-    Data* data() const { return node(); }
-    Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) const { return node(key, path_sep, key_sep); }
-    Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) { return node(key, path_sep, key_sep); }
-
     Data* contextData() const;
     Data* inputData() const;
     Data* outputData() const;
@@ -276,9 +272,11 @@ inline Data* reg(Factory& f, const std::string& key, F&& fn, const std::string& 
 {
     Proc p;
     convert::parse(std::forward<F>(fn), p);
-    Data* n = f.reg(key, Var::callable(std::move(p)), lr);
-    if (n && !description.empty()) n->at("instruction/description")->set(description);
-    return n;
+    auto* node = f.at(Data::normalize(key, VE_FACTORY_KEY_SEP));
+    if (!node) return nullptr;
+    if (node->get().isCallable()) node->erase("instruction");
+    if (!description.empty()) node->set("instruction/description", description);
+    return f.reg(key, node, Var::callable(std::move(p)), lr);
 }
 template<typename F>
 inline Data* reg(const std::string& key, F&& fn, const std::string& description = {}, Loop* lr = nullptr)
@@ -287,7 +285,7 @@ inline Data* reg(const std::string& key, F&& fn, const std::string& description 
 }
 
 inline Command create(const Factory& factory, const std::string& key, Data* ctx = nullptr, Data* in = nullptr, Data* out = nullptr)
-{ return Command(factory.data(key, VE_FACTORY_KEY_SEP), ctx, in, out); }
+{ return Command(factory.entry(key), ctx, in, out); }
 inline Command create(const std::string& key, Data* ctx = nullptr, Data* in = nullptr, Data* out = nullptr)
 { return create(factory(), key, ctx, in, out); }
 

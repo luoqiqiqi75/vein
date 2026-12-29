@@ -18,15 +18,6 @@ namespace {
 
 thread_local std::string s_constructing_key;
 
-std::string moduleKeyToPath(const std::string& name)
-{
-    std::string path = name;
-    for (auto& c : path) {
-        if (c == '.') c = '/';
-    }
-    return path;
-}
-
 } // anon
 
 Module::Module(const std::string& name, Data* module_d) : Object(name),
@@ -35,7 +26,7 @@ Module::Module(const std::string& name, Data* module_d) : Object(name),
     if (!_d) veLogW << "<ve.module> create " << name << " module with null node";
 }
 
-Module::Module(const std::string& name) : Module(name, d(moduleKeyToPath(name)))
+Module::Module(const std::string& name) : Module(name, d(Data::normalize(name, VE_FACTORY_KEY_SEP)))
 {
 }
 

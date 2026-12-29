@@ -38,10 +38,6 @@ public:
     Module();
     ~Module();
 
-    Data* data() const { return node(); }
-    Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) const { return node(key, path_sep, key_sep); }
-    Data* data(std::string_view key, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) { return node(key, path_sep, key_sep); }
-
     State state() const;
 
     template<State s> void exeState();
@@ -75,11 +71,8 @@ VE_API Factory& factory();
 
 inline Module* instance(const std::string& key)
 {
-    auto* nd = factory().data(key, VE_FACTORY_KEY_SEP);
-    if (!nd) return nullptr;
-    if (auto* inst = nd->find("instance"))
-        return static_cast<Module*>(inst->get().toPointer());
-    return nullptr;
+    const auto* nd = factory().entry(key);
+    return nd ? nd->get("instance").as<Module*>() : nullptr;
 }
 
 template<typename T>
@@ -96,20 +89,13 @@ template<class C>
 inline std::enable_if_t<std::is_base_of_v<Module, C>> reg(
     const std::string& key, int priority = 100, int ver = 0)
 {
-    auto& f = factory();
-    f.reg(key, Var::callable([=]() -> Module* {
+    auto* nd = factory().reg(key, Var::callable([key]() -> Module* {
         impl::setConstructingKey(key);
         return new C();
     }));
-    if (priority != 100) {
-        auto* nd = f.data(key, VE_FACTORY_KEY_SEP);
-        if (nd) nd->at("priority")->set(Var(priority));
-    }
-    if (ver > 0) {
-        auto* nd = f.data(key, VE_FACTORY_KEY_SEP);
-        if (nd) nd->at("version")->set(Var(ver));
-        version::reg(key, ver);
-    }
+    if (!nd) return;
+    if (priority != 100 || nd->get("priority").isInt()) nd->set("priority", priority);
+    if (ver > 0) version::reg(key, ver);
 }
 
 }

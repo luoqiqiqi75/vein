@@ -26,7 +26,8 @@ Both `Data` and `Asset` implement the same tree addressing semantics:
 - **Global accessors & Refs**:
   - `ve::d("a/b")` / `ve.d("a/b")` resolves against the global `Data` root.
   - `ve::a("mount/sub")` / `ve.a("mount/sub")` resolves against the global `Asset` mount table (longest-prefix match).
-  - `DataRef` / `AssetRef` bind a handle to a node for repeated relative lookups.
+  - In C++, `DataRef` and `AssetRef` share `node()` and `node(path)`. Only `DataRef` adds `data()` and `data(path)`. A mutable `DataRef` creates missing nodes. A const `DataRef` or any `AssetRef` returns `nullptr` for a missing path.
+  - `Data::normalize(path)` and `Asset::normalize(path)` use the same static `Node` method to trim leading and trailing separators and collapse repeated separators. An alternate separator is optional. For example, `Data::normalize("a.b//c#1/", '.')` returns `"a/b/c#1"`. Without the second argument, the dot stays in the node name.
 
 ---
 

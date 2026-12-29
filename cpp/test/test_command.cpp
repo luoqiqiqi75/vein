@@ -64,6 +64,53 @@ VE_TEST(result_code_segments)
     VE_ASSERT_EQ(sat.message(), std::string("e1,e2,e3"));
 }
 
+VE_TEST(factory_discovery_follows_live_data)
+{
+    Factory writer("_test/live");
+    Factory reader("_test/live");
+    Data* root = writer.data();
+    auto* parent = writer.reg("net", [] { return 1; });
+    auto* child = writer.reg("net.ping", [] { return 2; });
+    child->set("instruction/description", "ping");
+    VE_ASSERT((reader.keys() == Strings{"net", "net.ping"}));
+    VE_ASSERT((reader.keys('/') == Strings{"net", "net/ping"}));
+    VE_ASSERT_EQ(reader.exec<int>("net.ping"), 2);
+
+    // A namespace can stop being callable without removing its subcommands.
+    parent->set(Var{});
+    VE_ASSERT(!writer.has("net"));
+    VE_ASSERT((writer.keys() == Strings{"net.ping"}));
+    root->at("net/info")->set(Var::callable([] { return 3; }));
+    VE_ASSERT((reader.keys() == Strings{"net.ping", "net.info"}));
+    VE_ASSERT_EQ(reader.exec<int>(std::string("net.info")), 3);
+
+    VE_ASSERT(root->erase("net/ping"));
+    VE_ASSERT(!writer.has("net.ping"));
+    VE_ASSERT_EQ(reader.exec<int>("net.ping"), 0);
+    VE_ASSERT(!root->find("net/ping"));
+    VE_ASSERT((writer.keys() == Strings{"net.info"}));
+    writer.reg("net.ping", [] { return 4; });
+    VE_ASSERT_EQ(reader.exec<int>(std::string_view("net.ping")), 4);
+    root->clear();
+    VE_ASSERT(writer.keys().empty());
+}
+
+VE_TEST(factory_keys_round_trip_with_custom_separators_and_repeated_names)
+{
+    Factory f("_test/keys");
+    Data* first = f.reg("job:run", [] { return 1; }, nullptr, ':');
+    VE_ASSERT(first == f.entry("job/run"));
+    VE_ASSERT(first == f.entry("job.run"));
+    VE_ASSERT_EQ(f.assetPath("job:run", ':'), first->path(data::root()));
+    f.reg("job/run#1", [] { return 2; }, nullptr, '/');
+    VE_ASSERT((f.keys('/') == Strings{"job/run#0", "job/run#1"}));
+    for (const auto& key : f.keys('/')) VE_ASSERT(f.has(key, '/'));
+    for (const auto& key : f.keys()) VE_ASSERT(f.has(key));
+    VE_ASSERT_EQ(f.exec<int>(std::string("job.run#1")), 2);
+    VE_ASSERT_EQ(f.exec<int>(std::string("job/run#1")), 2);
+    f.data()->clear();
+}
+
 VE_TEST(factory_reg_proc_and_command_run)
 {
     command::reg(command::factory(), "_test_cmd_add",

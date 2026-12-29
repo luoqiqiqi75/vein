@@ -28,8 +28,21 @@ class VE_API VE_EMPTY_BASES Data : public Object, public Node<Data>
 {
 public:
     using NodeT = Node<Data>;
-    using Ref   = NodeT::RefT;
     using Datas = Vector<Data*>;
+
+    struct Ref : NodeT::RefT {
+        using NodeT::RefT::RefT;
+
+        Data* data() const { return node(); }
+        Data* data(std::string_view path, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP) const
+        {
+            return node(path, path_sep, key_sep);
+        }
+        Data* data(std::string_view path, char path_sep = VE_NODE_PATH_SEP, char key_sep = VE_NODE_KEY_SEP)
+        {
+            return node(path, path_sep, key_sep);
+        }
+    };
 
     struct ChildEntry {
         Data*       data = nullptr;

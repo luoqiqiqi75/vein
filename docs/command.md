@@ -6,7 +6,14 @@
 
 ## Registry & Discovery (`/ve/factory/{name}` + `asset:/ve/factory/{name}`)
 
+All three runtimes discover commands by walking the current factory `Data` tree. A callable node is a command and can also have subcommands. Clearing the value of `job` leaves `job.run` available. Repeated siblings use the same keys as other Data nodes, such as `job.run#0` and `job.run#1`. Removing one sibling can change the other's key.
+
+Within one factory, the most recent registration at a given path determines the active handler. Registering the same path again updates the existing node in place and replaces its command instruction overrides without reporting a name conflict.
+
 - **C++** registers a callable and optional target loop in `Data`. The key `robot.arm.move` maps to `/ve/factory/cmd/robot/arm/move`. Mount an immutable instruction shard in `Asset` with `Factory::mount(pack)` or `Factory::mount("plugin", pack)`. The [plugin example](../examples/plugin/job.cpp) mounts [job.json](../examples/plugin/res/job.json) under `job`.
+  - `Factory::entry(key)` looks up a node without creating it. `has(key)` checks whether its current value is callable. `keys()` returns callable descendants in depth-first tree order with the default separator. Use `keys('/')` for slash-separated paths. Registration and Asset lookup share the same key-to-path conversion.
+  - `factory::at("cmd")` and `factory::at("/cmd/")` return the same `Factory&`. Like `Command` and `Module`, a `Factory` borrows its node through `DataRef`. Keep global factory roots alive and erase individual entries to unregister them.
+  - Different factories can define the same command name independently. The terminal searches `service/repl` before `cmd` and selects the longest matching command in the first factory with a match. Direct `command::create(key)` calls use `cmd`. Node requests use `service/op` for the `op` field and `cmd` for the `cmd` field.
   - `<key>/instruction/description` — one-line summary
   - `<key>/instruction/usage` — optional CLI usage line (otherwise synthesized from `input_schema`)
   - `<key>/instruction/input_schema` / `output_schema` — JSON Schema (local `$ref` such as `#/definitions/...` resolves strictly against the enclosing `Asset` shard root, isolating plugins from one another)

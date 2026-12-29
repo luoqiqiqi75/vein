@@ -3,6 +3,7 @@
 #include "ve/core/log.h"
 #include "ve/core/loop.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -62,6 +63,73 @@ std::ostream& operator<<(std::ostream& stream, CountFormatting value)
     return stream << "formatted";
 }
 } // namespace
+
+VE_TEST(runtime_uses_live_module_tree_for_order_config_and_instances) {
+    struct Probe : Module {
+        Strings& events;
+        Probe(const std::string& key, Strings& events) : Module(key), events(events) {
+            events.push_back(name());
+        }
+        void deinit() override { events.push_back("-" + name()); }
+    };
+    Strings events;
+    auto& factory = module::factory();
+    auto add = [&](const std::string& key, int priority) {
+        auto* node = factory.data()->at(key, VE_FACTORY_KEY_SEP);
+        node->set("priority", priority);
+        node->set(Var::callable([&events, key]() -> Module* { return new Probe(key, events); }));
+    };
+    add("probe.group.first", 20);
+    add("probe.second", 20);
+    add("probe.early", 10);
+    add("probe", 100);
+    add("probe.dependent", 0);
+    add("probe.excluded", 1);
+    Data overrides;
+    overrides.at("blacklist")->append()->set("ve");
+    overrides.at("blacklist")->append()->set("probe.excluded");
+    VE_ASSERT(setupJson(R"({"modules":{"probe":{
+        "group":{"first":{"config":{"port":42}}},
+        "dependent":{"depends":["probe.second"]}
+    }}})", &overrides));
+    const Strings expected{"probe", "probe.early", "probe.group.first", "probe.second", "probe.dependent"};
+    VE_ASSERT(events == expected);
+    auto* first = module::instance("probe.group.first");
+    VE_ASSERT(first && first->data()->get("config/port").toInt() == 42);
+    VE_ASSERT(!module::instance("probe.group"));
+    VE_ASSERT(!module::instance("probe.excluded"));
+    entry::deinit();
+    VE_ASSERT(!module::instance("probe.group.first"));
+    Strings lifecycle = expected;
+    for (auto it = expected.rbegin(); it != expected.rend(); ++it) lifecycle.push_back("-" + *it);
+    VE_ASSERT(events == lifecycle);
+    factory.data()->erase("probe");
+    data::root()->erase("probe");
+}
+
+#ifdef VE_VERSION_PROBE_PATH
+VE_TEST(runtime_path_only_plugin_checks_its_registered_version) {
+    for (int minimum : {27, 28}) {
+        Data overrides;
+        auto* spec = overrides.at("plugins")->append("");
+        spec->set("path", VE_VERSION_PROBE_PATH);
+        spec->set("min_api", minimum);
+        VE_ASSERT(setupJson(R"({"log":{"async":false,"file":{"enabled":true,"pattern":"%v"}}})", &overrides));
+        const auto path = log::getLogFilePath();
+        VE_ASSERT(!plugin::loaded().empty() && plugin::loaded().back().api_version == 27);
+        VE_ASSERT_EQ(version::number("ve_version_probe"), 27);
+        entry::deinit();
+        VE_ASSERT(plugin::unload("ve_version_probe"));
+        VE_ASSERT(_disable_logging());
+        const auto messages = lines(path);
+        const bool failed = std::any_of(messages.begin(), messages.end(), [](const auto& line) {
+            return line.find("version check failed") != std::string::npos;
+        });
+        VE_ASSERT_EQ(failed, minimum > 27);
+    }
+    data::root()->erase("ve/factory/version/ve_version_probe");
+}
+#endif
 
 VE_TEST(runtime_json_configures_async_logging) {
     auto dir = directory().path / "configured";

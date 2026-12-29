@@ -26,7 +26,6 @@ namespace {
 
 struct ModuleSlot {
     std::string key;
-    int         priority = 100;
     Module*     instance = nullptr;
 };
 
@@ -76,6 +75,15 @@ bool isPluginPath(const std::string& s)
     return endsWith(s, ".dll") || endsWith(s, ".so") || endsWith(s, ".dylib");
 }
 
+std::string canonicalPluginName(const std::string& path)
+{
+    auto slash = path.find_last_of("/\\");
+    std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    if (isPluginPath(name)) name.resize(name.rfind('.'));
+    if (name.size() > 3 && name.compare(0, 3, "lib") == 0) name.erase(0, 3);
+    return name;
+}
+
 bool parseHostPort(std::string_view input, std::string& host, int& port)
 {
     if (input.empty()) {
@@ -109,18 +117,9 @@ bool parseHostPort(std::string_view input, std::string& host, int& port)
     return port > 0 && port <= 65535;
 }
 
-std::string keyToPath(const std::string& key)
-{
-    std::string path = key;
-    for (auto& c : path) {
-        if (c == '.') c = '/';
-    }
-    return path;
-}
-
 std::string parentKey(const std::string& key)
 {
-    auto pos = key.rfind('.');
+    auto pos = key.rfind(VE_FACTORY_KEY_SEP);
     return (pos == std::string::npos) ? std::string{} : key.substr(0, pos);
 }
 
@@ -345,41 +344,42 @@ bool setup(const std::string& config_file)
 
 // --- init ------------------------------------------------------------------
 
-void init()
+namespace {
+
+void loadPlugins(const Data* plugins, bool verbose)
 {
-    auto& g = G();
-    g.deinitializing = false;
-    const bool verbose = g.verbose;
-    Data* entry_d = d("ve/entry");
+    if (!plugins) return;
+    auto load = [verbose](const Data* spec) {
+        if (!spec->get("enabled").toBool(true)) return;
+        const auto path = spec->get("path").toString();
+        const auto name = spec->get("name").toString();
+        const auto& target = path.empty() ? name : path;
+        if (target.empty() || !plugin::load(target, verbose)) return;
 
-    // Load configured plugins in declaration order.
-    if (Data* plugins = entry_d->find("plugins")) {
-        auto load_plugin = [verbose](Data* spec) {
-            if (!spec->get("enabled").toBool(true)) return;
-            std::string path = spec->get("path").toString();
-            std::string name = spec->get("name").toString();
-            std::string target = !path.empty() ? path : name;
-            if (target.empty() || !plugin::load(target, verbose)) return;
-
-            int min_api = spec->get("min_api").toInt(0);
-            if (min_api <= VE_MIN_API) return;
-
-            if (name.empty()) name = target;
-            if (!version::check(name, min_api)) {
-                veLogE << "[ve/entry] Plugin " << name
-                       << " version check failed (min_api=" << min_api << ")";
-            }
-        };
-
-        if (plugins->find("path") || plugins->find("name")) {
-            load_plugin(plugins);
-        } else {
-            for (Data* spec : plugins->children()) load_plugin(spec);
+        const auto key = name.empty() ? canonicalPluginName(path) : name;
+        const int min_api = spec->get("min_api").toInt(0);
+        if (min_api > VE_MIN_API && !version::check(key, min_api)) {
+            veLogE << "[ve/entry] Plugin " << key
+                   << " version check failed (min_api=" << min_api << ")";
         }
+    };
+    if (plugins->find("path") || plugins->find("name")) {
+        load(plugins);
+    } else {
+        for (const Data* spec : plugins->children()) load(spec);
     }
+}
 
-    auto& module_factory = module::factory();
-    Data* modules_config = entry_d->at("modules");
+struct ModuleCandidate {
+    std::string key;
+    int priority;
+    const Data* config;
+};
+using ModuleTree = Hash<Vector<ModuleCandidate>>;
+
+ModuleTree selectModules(const Factory& module_factory, const Data* entry_d)
+{
+    const Data* modules_config = entry_d->find("modules");
     const bool remote_client = entry_d->get("remote_client").toBool(false);
 
     Vector<std::string> blacklist;
@@ -387,113 +387,65 @@ void init()
         for (Data* item : black->children()) blacklist.push_back(item->getString());
     }
 
-    struct Candidate {
-        std::string key;
-        int priority = 100;
-    };
-
-    // Filter registered modules and bucket them by their registered parent.
-    Hash<Vector<Candidate>> module_tree;
-    Hash<int> selected;
-    for (const auto& key : factory::keys("module")) {
-        if (remote_client) {
-            const bool is_core = key == "ve.core" || key.rfind("ve.core.", 0) == 0;
-            const bool is_client = key == "ve.client" || key.rfind("ve.client.", 0) == 0;
-            if (!is_core && !is_client) continue;
-        }
-
-        bool blocked = false;
-        for (const auto& item : blacklist) {
-            if (item.empty()) continue;
-            if (key == item ||
-                (key.size() > item.size() && key.compare(0, item.size(), item) == 0 && key[item.size()] == '.')) {
-                blocked = true;
-                break;
-            }
-        }
-        if (blocked) continue;
+    // Factory traversal visits parents first. Skip namespace-only ancestors
+    // while keeping the tree's sibling order for equal priorities.
+    ModuleTree children;
+    children.try_emplace("");
+    for (const auto& key : module_factory.keys()) {
+        auto inBranch = [&](std::string_view prefix) {
+            return !prefix.empty() && key.compare(0, prefix.size(), prefix) == 0
+                && (key.size() == prefix.size() || key[prefix.size()] == VE_FACTORY_KEY_SEP);
+        };
+        if (remote_client && !inBranch("ve.core") && !inBranch("ve.client")) continue;
+        if (std::any_of(blacklist.begin(), blacklist.end(), inBranch)) continue;
 
         // Service modules are opt-in and need a matching config subtree.
-        if (key.rfind("ve.service.", 0) == 0 && !modules_config->find(keyToPath(key))) {
-            continue;
-        }
+        const Data* config = modules_config ? modules_config->find(key, VE_FACTORY_KEY_SEP) : nullptr;
+        if (!config && key.rfind("ve.service.", 0) == 0) continue;
 
-        int priority = 100;
-        if (Data* factory_d = module_factory.data(key, VE_FACTORY_KEY_SEP)) {
-            priority = factory_d->get("priority").toInt(100);
-        }
-        selected[key] = 1;
-        module_tree[parentKey(key)].push_back(Candidate{key, priority});
+        const Data* entry = module_factory.entry(key);
+        if (!entry) continue;
+        std::string parent = parentKey(key);
+        while (!children.has(parent)) parent = parentKey(parent);
+        children[parent].push_back({key, entry->get("priority").toInt(100), config});
+        children.try_emplace(key);
     }
+    return children;
+}
 
-    // Attach orphaned subtrees to their nearest selected ancestor.
-    Hash<Vector<Candidate>> ordered_tree;
-    for (auto it = module_tree.begin(); it != module_tree.end(); ++it) {
-        std::string parent = it->first;
-        while (!parent.empty() && selected.find(parent) == selected.end()) {
-            parent = parentKey(parent);
-        }
-        auto& bucket = ordered_tree[parent];
-        for (auto& candidate : it->second) bucket.push_back(std::move(candidate));
-    }
-    for (auto it = ordered_tree.begin(); it != ordered_tree.end(); ++it) {
-        std::stable_sort(it->second.begin(), it->second.end(),
-            [](const Candidate& a, const Candidate& b) { return a.priority < b.priority; });
-    }
-
-    Vector<std::string> keys;
-    keys.reserve(selected.size());
-    std::function<void(const std::string&)> append_children = [&](const std::string& parent) {
-        auto it = ordered_tree.find(parent);
-        if (it == ordered_tree.end()) return;
-        for (const auto& candidate : it->second) {
-            keys.push_back(candidate.key);
-            append_children(candidate.key);
-        }
-    };
-    append_children("");
-
-    // Materialize nodes and slots in the selected hierarchy/priority order.
-    g.modules.clear();
-    g.modules.reserve(keys.size());
-    Data* root = data::root();
-    for (const auto& key : keys) {
-        std::string path = keyToPath(key);
-        Data* module_d = root->atPath(path);
-        if (Data* config = modules_config->find(path)) module_d->copy(config);
-
-        ModuleSlot slot;
-        slot.key = key;
-        if (Data* factory_d = module_factory.data(key, VE_FACTORY_KEY_SEP)) {
-            slot.priority = factory_d->get("priority").toInt(100);
-        }
-        g.modules.push_back(std::move(slot));
-    }
-
-    // Apply implicit parent dependencies and explicit configured dependencies.
+Vector<ModuleSlot> planModules(ModuleTree children, bool verbose)
+{
+    // Materialize the selected hierarchy and record each parent edge once.
+    const int module_count = children.sizeAsInt() - 1; // Exclude the unnamed root.
+    Vector<ModuleSlot> modules;
+    modules.reserve(module_count);
     Hash<int> key_to_index;
-    for (int i = 0; i < static_cast<int>(g.modules.size()); ++i) {
-        key_to_index[g.modules[i].key] = i;
-    }
-
-    const int module_count = static_cast<int>(g.modules.size());
     Vector<Vector<int>> edges(module_count);
     Vector<int> indegree(module_count, 0);
-    for (int i = 0; i < module_count; ++i) {
-        std::string parent = parentKey(g.modules[i].key);
-        while (!parent.empty()) {
-            auto parent_it = key_to_index.find(parent);
-            if (parent_it != key_to_index.end()) {
-                edges[parent_it->second].push_back(i);
+    Data* root = data::root();
+    std::function<void(const std::string&, int)> append_children = [&](const std::string& parent, int parent_index) {
+        auto& siblings = children.at(parent);
+        std::stable_sort(siblings.begin(), siblings.end(),
+            [](const ModuleCandidate& a, const ModuleCandidate& b) { return a.priority < b.priority; });
+        for (const auto& candidate : siblings) {
+            const auto& key = candidate.key;
+            const int i = modules.sizeAsInt();
+            key_to_index[key] = i;
+            modules.push_back({key});
+            if (parent_index >= 0) {
+                edges[parent_index].push_back(i);
                 ++indegree[i];
-                break;
             }
-            parent = parentKey(parent);
+            Data* node = root->at(key, VE_FACTORY_KEY_SEP);
+            if (candidate.config) node->copy(candidate.config);
+            append_children(key, i);
         }
-    }
+    };
+    append_children("", -1);
 
+    // Explicit dependencies can refer to modules later in the hierarchy.
     for (int i = 0; i < module_count; ++i) {
-        Data* module_d = root->find(keyToPath(g.modules[i].key));
+        Data* module_d = root->find(modules[i].key, VE_FACTORY_KEY_SEP);
         Data* dependencies = module_d ? module_d->find("depends") : nullptr;
         if (!dependencies) continue;
 
@@ -503,7 +455,7 @@ void init()
             if (dependency_it == key_to_index.end()) {
                 if (verbose) {
                     veLogW << "[ve/entry] Dependency not found: "
-                           << g.modules[i].key << " -> " << dependency_key;
+                           << modules[i].key << " -> " << dependency_key;
                 }
                 continue;
             }
@@ -531,26 +483,35 @@ void init()
         }
     }
 
-    if (static_cast<int>(order.size()) == module_count) {
-        Vector<ModuleSlot> sorted;
-        sorted.reserve(module_count);
-        for (int index : order) sorted.push_back(std::move(g.modules[index]));
-        g.modules = std::move(sorted);
-    } else {
+    if (order.sizeAsInt() != module_count) {
         veLogE << "[ve/entry] Circular dependency detected in module graph!";
+        return modules;
     }
+    Vector<ModuleSlot> sorted;
+    sorted.reserve(module_count);
+    for (int index : order) sorted.push_back(std::move(modules[index]));
+    return sorted;
+}
+
+} // namespace
+
+void init()
+{
+    auto& g = G();
+    g.deinitializing = false;
+    const bool verbose = g.verbose;
+    Data* entry_d = d("ve/entry");
+    loadPlugins(entry_d->find("plugins"), verbose);
+    const auto& module_factory = module::factory();
+    g.modules = planModules(selectModules(module_factory, entry_d), verbose);
 
     // Create modules, then drive their lifecycle directly.
     for (auto& slot : g.modules) {
         if (verbose) veLogI << "[ve/entry] Creating module: " << slot.key;
         try {
-            const auto& const_factory = module_factory;
-            Data* factory_d = const_factory.data(slot.key, VE_FACTORY_KEY_SEP);
-            slot.instance = (factory_d && factory_d->get().isCallable())
-                ? static_cast<Module*>(factory_d->get().invoke().toPointer())
-                : nullptr;
-            if (slot.instance && factory_d) {
-                factory_d->at("instance")->set(Var(static_cast<void*>(slot.instance)));
+            if (Data* entry = module_factory.entry(slot.key)) {
+                slot.instance = Factory::exec<Module*>(entry->get());
+                if (slot.instance) entry->set("instance", Var::ptr(slot.instance));
             }
         } catch (const std::exception& e) {
             veLogE << "[ve/entry] Module create failed (" << slot.key << "): " << e.what();
@@ -581,7 +542,7 @@ void init()
     }
 
     // Configuration has been applied; remove the staging area.
-    root->erase("ve/entry");
+    data::root()->erase("ve/entry");
     if (verbose) veLogI << "[ve/entry] " << g.modules.size() << " modules ready";
 }
 
@@ -640,9 +601,9 @@ void deinit()
     }
 
     // destructor: reverse order (children first, parents last)
-    const auto& const_module_factory = module::factory();
+    const auto& module_factory = module::factory();
     for (int i = (int)g.modules.size() - 1; i >= 0; --i) {
-        if (Data* factory_d = const_module_factory.data(g.modules[i].key, VE_FACTORY_KEY_SEP)) {
+        if (Data* factory_d = module_factory.entry(g.modules[i].key)) {
             factory_d->erase("instance");
         }
         delete g.modules[i].instance;
@@ -689,16 +650,6 @@ static Vector<Info>& pluginList()
 {
     static Vector<Info> list;
     return list;
-}
-
-static std::string canonicalPluginName(const std::string& path)
-{
-    auto slash = path.find_last_of("/\\");
-    std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
-    auto dot = name.rfind('.');
-    if (dot != std::string::npos) name.resize(dot);
-    if (name.size() > 3 && name.compare(0, 3, "lib") == 0) name.erase(0, 3);
-    return name;
 }
 
 bool load(const std::string& path, bool verbose)

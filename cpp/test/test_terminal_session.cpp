@@ -39,6 +39,53 @@ struct ComplexCommandCapture
 
 } // namespace
 
+VE_TEST(terminal_help_completion_and_execution_follow_the_same_command_tree)
+{
+    Data root;
+    service::TerminalSession session(&root);
+    auto& f = command::factory();
+    command::reg("live_test", [] { return Result::fail("parent only"); });
+    auto* node = f.data()->at("live_test/ping");
+    node->set("instruction/description", "Live test command");
+    node->set(Var::callable([](Data*, Data*, Data* out) {
+        out->set("reply", "pong");
+        return Result::ok();
+    }));
+    VE_ASSERT(session.complete("live_test p") == Strings{"live_test ping"});
+    VE_ASSERT(session.execute("help --json").find("live_test.ping") != std::string::npos);
+    VE_ASSERT(session.execute("live_test").find("parent only") != std::string::npos);
+    VE_ASSERT(session.execute("live_test ping").find("pong") != std::string::npos);
+
+    f.data()->erase("live_test");
+    VE_ASSERT(session.complete("live_test p").empty());
+    VE_ASSERT(session.execute("help --json").find("live_test.ping") == std::string::npos);
+    VE_ASSERT(session.execute("live_test ping").find("unknown:") != std::string::npos);
+}
+
+VE_TEST(terminal_resolves_shared_names_in_factory_order)
+{
+    Data root;
+    service::TerminalSession session(&root);
+    auto& repl = factory::at("service/repl");
+    const std::string key = "factory_order_test";
+    int selected = 0;
+    command::reg(repl, key, [&] { selected = 1; }, "terminal handler");
+    command::reg(key, [&] { selected = 2; }, "application handler");
+    session.execute(key);
+    VE_ASSERT_EQ(selected, 1);
+    VE_ASSERT(session.execute("help " + key).find("terminal handler") != std::string::npos);
+    VE_ASSERT(session.complete("factory_order_") == Strings{key});
+    command::create(key).run();
+    VE_ASSERT_EQ(selected, 2);
+
+    repl.data()->erase(key);
+    selected = 0;
+    session.execute(key);
+    VE_ASSERT_EQ(selected, 2);
+    VE_ASSERT(session.execute("help " + key).find("application handler") != std::string::npos);
+    command::factory().data()->erase(key);
+}
+
 VE_TEST(terminal_custom_command_accepts_full_complex_json_body)
 {
     auto capture = std::make_shared<ComplexCommandCapture>();

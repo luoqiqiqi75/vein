@@ -169,12 +169,12 @@ function writeInstruction(node: Data, opts: CommandRegOptions): void {
 }
 
 function* commandKeys(root: Data, prefix = ""): IterableIterator<string> {
-  for (const node of root) {
-    const name = node.name();
-    if (!prefix && name === "_remote") continue;
-    const key = prefix + name;
+  for (const { key: segment, data: node } of root.childEntries()) {
+    if (!prefix && node.name() === "_remote") continue;
+    if (segment.includes(CMD_SEP)) continue;
+    const key = prefix + segment;
     if (typeof node.get() === "function") yield key;
-    yield* commandKeys(node, key + CMD_SEP);
+    if (!node.empty()) yield* commandKeys(node, key + CMD_SEP);
   }
 }
 

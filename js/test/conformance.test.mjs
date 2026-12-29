@@ -192,6 +192,9 @@ for (const tc of spec.cases) {
         case "cmd_expect_has":
           assert.equal(cmd.has(step.name), step.expected);
           break;
+        case "cmd_expect_keys":
+          assert.deepEqual(cmd.keys(), step.expected);
+          break;
         case "cmd_run": {
           const res = await cmd.run(step.name, step.params);
           assert.equal(res.isSuccess(), step.expect_ok);

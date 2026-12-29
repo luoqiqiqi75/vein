@@ -4,6 +4,14 @@
 
 using namespace ve;
 
+VE_TEST(node_normalize_path_separators) {
+    VE_ASSERT(Data::normalize("").empty());
+    VE_ASSERT(Data::normalize("///").empty());
+    VE_ASSERT_EQ(Data::normalize("//a.b///c#1/"), std::string("a.b/c#1"));
+    VE_ASSERT_EQ(Data::normalize(".a..b//c#1/.", '.'), std::string("a/b/c#1"));
+    VE_ASSERT_EQ(Asset::normalize("::a:b//c#1::", ':'), std::string("a/b/c#1"));
+}
+
 // ============================================================================
 // keyOf
 // ============================================================================

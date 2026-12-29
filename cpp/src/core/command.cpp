@@ -54,9 +54,11 @@ bool Command::valid() const
 
 Command& Command::run()
 {
-    if (!valid()) { _p->r = Result::fail("command invalid"); return *this; }
     try {
-        _p->r = data()->get().invoke(_p->ctx_d, _p->in_d, _p->out_d).as<Result>();
+        const Var proc = data() ? data()->get() : Var{};
+        _p->r = proc.isCallable()
+            ? proc.invoke(_p->ctx_d, _p->in_d, _p->out_d).as<Result>()
+            : Result::fail("command invalid");
     } catch (const std::exception& e) {
         _p->r = Result::fail(e.what());
     } catch (...) {
@@ -115,7 +117,7 @@ static std::string instructionAssetPath(const Factory& f, const std::string& key
 
 static const Data* dataInstruction(const Factory& f, const std::string& key)
 {
-    const Data* n = f.data(key, VE_FACTORY_KEY_SEP);
+    const Data* n = f.entry(key);
     return n ? n->find("instruction") : nullptr;
 }
 

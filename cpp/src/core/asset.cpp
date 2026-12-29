@@ -1335,39 +1335,9 @@ std::string Asset::dump(int depth, int indent, int tree, bool color) const
 
 namespace {
 
-struct SegSpan {
-    std::size_t off;
-    std::size_t len;
-};
-
-void splitPathSpans(std::string_view path, char path_sep, SmallVector<SegSpan, 8>& out)
-{
-    std::size_t pos = 0;
-    while (pos < path.size()) {
-        while (pos < path.size() && path[pos] == path_sep) ++pos;
-        if (pos >= path.size()) break;
-        std::size_t end = path.find(path_sep, pos);
-        if (end == std::string_view::npos) end = path.size();
-        out.push_back(SegSpan{pos, end - pos});
-        pos = end;
-    }
-}
-
-std::string normalizeMountPath(std::string_view mount_path, char path_sep)
-{
-    SmallVector<SegSpan, 8> spans;
-    splitPathSpans(mount_path, path_sep, spans);
-    std::string key;
-    for (std::size_t i = 0; i < spans.size(); ++i) {
-        if (i > 0) key.push_back('/');
-        key.append(mount_path.data() + spans[i].off, spans[i].len);
-    }
-    return key;
-}
-
 struct MountRegistry {
-    mutable std::shared_mutex        mtx;
-    std::map<std::string, Asset::Pack> mounts;
+    mutable std::shared_mutex mtx;
+    std::map<std::string, Asset::Pack, std::less<>> mounts;
 };
 
 MountRegistry& mountRegistry()
@@ -1383,30 +1353,19 @@ Asset* resolveMountedLocked(const MountRegistry& reg,
 {
     if (reg.mounts.empty()) return nullptr;
 
-    SmallVector<SegSpan, 8> spans;
-    splitPathSpans(path, path_sep, spans);
-
-    // Build canonical prefix string incrementally, then shrink from longest to shortest
-    std::string prefix;
-    SmallVector<std::size_t, 8> prefix_lens;
-    prefix_lens.push_back(0);
-    for (std::size_t i = 0; i < spans.size(); ++i) {
-        if (i > 0) prefix.push_back('/');
-        prefix.append(path.data() + spans[i].off, spans[i].len);
-        prefix_lens.push_back(prefix.size());
-    }
-
-    for (std::size_t k = spans.size() + 1; k-- > 0;) {
-        prefix.resize(prefix_lens[k]);
+    // Check the full path first, then each parent down to the root mount.
+    const auto normalized = Asset::normalize(path, path_sep);
+    std::string_view prefix = normalized;
+    for (;;) {
         auto it = reg.mounts.find(prefix);
         if (it != reg.mounts.end() && it->second.valid()) {
-            Asset* root = it->second.root();
-            if (k == spans.size()) return root;
-            const std::size_t rem_off = spans[k].off;
-            return root->atPath(path.substr(rem_off), path_sep, key_sep);
+            auto relative = std::string_view(normalized).substr(prefix.size());
+            return it->second.root()->atPath(relative, VE_NODE_PATH_SEP, key_sep);
         }
+        if (prefix.empty()) return nullptr;
+        auto sep = prefix.rfind(VE_NODE_PATH_SEP);
+        prefix = prefix.substr(0, sep == std::string_view::npos ? 0 : sep);
     }
-    return nullptr;
 }
 
 } // namespace
@@ -1421,7 +1380,7 @@ namespace asset {
 bool mount(std::string_view mount_path, Asset::Pack&& pack, char path_sep)
 {
     if (!pack.valid()) return false;
-    const std::string key = normalizeMountPath(mount_path, path_sep);
+    const std::string key = Asset::normalize(mount_path, path_sep);
     auto& reg = mountRegistry();
     std::unique_lock<std::shared_mutex> lk(reg.mtx);
     reg.mounts.insert_or_assign(key, std::move(pack));
@@ -1430,7 +1389,7 @@ bool mount(std::string_view mount_path, Asset::Pack&& pack, char path_sep)
 
 bool unmount(std::string_view mount_path, char path_sep)
 {
-    const std::string key = normalizeMountPath(mount_path, path_sep);
+    const std::string key = Asset::normalize(mount_path, path_sep);
     auto& reg = mountRegistry();
     std::unique_lock<std::shared_mutex> lk(reg.mtx);
     auto it = reg.mounts.find(key);
@@ -1449,7 +1408,7 @@ void unmountAll()
 
 bool mounted(std::string_view mount_path, char path_sep)
 {
-    const std::string key = normalizeMountPath(mount_path, path_sep);
+    const std::string key = Asset::normalize(mount_path, path_sep);
     auto& reg = mountRegistry();
     std::shared_lock<std::shared_mutex> lk(reg.mtx);
     return reg.mounts.find(key) != reg.mounts.end();

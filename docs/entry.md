@@ -76,7 +76,9 @@ A **Module** is the unit of composition in a Vein process. Register a module sta
 
 ### 2. Initialization Order & Priority
 
-Modules initialize in hierarchical DFS pre-order: a parent always runs before its children, and a parent's entire subtree finishes before the next sibling begins. Direct siblings under the same parent sort by ascending priority (default `100`, ties preserve registration order); priority does not leak across unrelated subtrees.
+At startup, Vein selects callable nodes from `/ve/factory/module`. A namespace without a selected module is skipped, so its descendants belong to their nearest selected ancestor. Looking up a missing instance with `module::instance(key)` leaves the factory tree unchanged.
+
+The default order is depth-first, parents before children. Siblings sort by ascending priority (default `100`). Equal priorities keep the order of the factory Data tree. A module's `depends` list can name other modules that must initialize first. Vein uses the default order to break ties among modules whose dependencies are ready.
 
 ### 3. Lifecycle Hook Responsibilities
 
@@ -94,6 +96,12 @@ Modules initialize in hierarchical DFS pre-order: a parent always runs before it
 - Regular registered modules load by default unless listed in `blacklist`.
 - Modules registered under `ve.service.*` are **opt-in**: they only instantiate when a matching subtree exists under `modules` in startup config.
 - Dynamic plugins (`.dll`/`.so`/`.dylib`) **never** auto-load; they load only when listed in `plugins` (config or CLI), and can declare an API version (`ve::version`) checked against `min_api`.
+
+#### API versions
+
+`VE_REGISTER_VERSION(robot.driver, 7)` and a module registration with the same key and a positive version write one integer at `/ve/factory/version/robot/driver`. The most recent registration determines the module constructor and priority. Omitting the version leaves the shared version unchanged. Calling `version::reg` explicitly replaces the integer. `Factory::keys()` enumerates callable entries only.
+
+`version::number(key)` reads the current integer and returns zero for missing or non-integer values. `version::check(key, minimum)` compares that value with the minimum. For a plugin specified by path alone, the check uses the library name without the directory, optional `lib` prefix or shared library suffix. An explicit `name` selects the version key. A failed check logs an error and leaves the plugin loaded. `plugin::Info::api_version` records the version at load time.
 
 ### 5. Embedding Inside a Host Process
 

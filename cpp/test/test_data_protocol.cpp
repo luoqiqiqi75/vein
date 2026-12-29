@@ -26,6 +26,36 @@ static void runEnvelope(const std::shared_ptr<service::Session>& session, Pipeli
     VE_ASSERT_EQ(replies, 1);
 }
 
+VE_TEST(node_command_discovery_tracks_callable_replacement)
+{
+    Data root;
+    auto session = std::make_shared<service::Session>(&root, &root);
+    auto listed = [&] {
+        Pipeline pipe;
+        pipe.contextData()->set("op", "commands");
+        runEnvelope(session, pipe);
+        auto* commands = pipe.contextData()->find("data/commands");
+        VE_ASSERT(commands);
+        if (commands) {
+            for (auto* item : *commands) {
+                if (item->get("name").toString() == "rpc_test.echo") return true;
+            }
+        }
+        return false;
+    };
+    auto* node = command::reg("rpc_test.echo", [] { return 7; }, "echo");
+    VE_ASSERT(listed());
+    node->set("offline");
+    VE_ASSERT(!listed());
+    VE_ASSERT(!command::create("rpc_test.echo").valid());
+    Pipeline pipe;
+    pipe.contextData()->set("op", "describe");
+    pipe.contextData()->set("params/name", "rpc_test.echo");
+    runEnvelope(session, pipe);
+    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(), service::ERR_NOT_FOUND);
+    command::factory().data()->erase("rpc_test");
+}
+
 VE_TEST(node_batch_validation_and_failure_payload)
 {
     Data root;

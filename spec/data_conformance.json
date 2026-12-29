@@ -195,6 +195,22 @@
       ]
     },
     {
+      "id": "command_discovery_uses_live_data_keys",
+      "description": "Every listed command resolves to its callable, including repeated siblings and commands with subcommands.",
+      "steps": [
+        { "op": "cmd_reg_echo", "name": "job", "desc": "parent", "multiplier": 1 },
+        { "op": "cmd_reg_echo", "name": "job.run", "desc": "first", "multiplier": 2 },
+        { "op": "cmd_reg_echo", "name": "job.run#1", "desc": "second", "multiplier": 3 },
+        { "op": "cmd_expect_keys", "expected": ["job", "job.run#0", "job.run#1"] },
+        { "op": "cmd_run", "name": "job.run#0", "params": { "x": 5 }, "expect_ok": true, "expect_value": 10 },
+        { "op": "cmd_run", "name": "job.run#1", "params": { "x": 5 }, "expect_ok": true, "expect_value": 15 },
+        { "op": "set", "path": "ve/factory/cmd/job", "value": null },
+        { "op": "cmd_unreg", "name": "job.run#0" },
+        { "op": "cmd_expect_keys", "expected": ["job.run"] },
+        { "op": "cmd_run", "name": "job.run", "params": { "x": 5 }, "expect_ok": true, "expect_value": 15 }
+      ]
+    },
+    {
       "id": "native_from_to_and_schema_bin_lossless",
       "description": "fromNative/toNative unifies scalar, list, and dict; dump() matches C++ debug text; schema bin preserves value+children losslessly.",
       "steps": [

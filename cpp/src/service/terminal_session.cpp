@@ -21,7 +21,6 @@
 #include <algorithm>
 #include <optional>
 #include <map>
-#include <tuple>
 #include <unordered_set>
 
 namespace ve {
@@ -229,20 +228,30 @@ static std::vector<std::string> completeNodePath(Data* root, Data* cur, const st
     return matches;
 }
 
-static std::pair<Data*, size_t> resolveFactoryCommand(const Factory& factory,
-                                                      const std::vector<std::string>& args)
+struct CommandMatch
 {
-    for (size_t i = args.size(); i >= 1; --i) {
-        std::string candidate;
-        for (size_t j = 0; j < i; ++j) {
-            if (j > 0) candidate += ".";
-            candidate += args[j];
+    const Factory* owner = nullptr;
+    Data* entry = nullptr;
+    size_t words = 0;
+    std::string key;
+};
+
+// Prefer the REPL factory. Within a factory, use the longest callable prefix.
+static CommandMatch resolveCommand(const std::vector<std::string>& args)
+{
+    for (const auto* owner : {&factory::at("service/repl"), &command::factory()}) {
+        CommandMatch match;
+        std::string key;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (i) key += VE_FACTORY_KEY_SEP;
+            key += args[i];
+            Data* node = owner->entry(key);
+            if (!node) break;
+            if (node->get().isCallable()) match = {owner, node, i + 1, key};
         }
-        if (Data* n = factory.data(candidate, VE_FACTORY_KEY_SEP)) {
-            if (n->get().isCallable()) return {n, i};
-        }
+        if (match.entry) return match;
     }
-    return {nullptr, 0};
+    return {};
 }
 
 static void prepareContext(Data* ctx,
@@ -1309,7 +1318,7 @@ static Result help(Data* ctx, Data* in, Data* out)
     for (int pi = 0; ; ++pi) {
         auto w = fl.pos(pi);
         if (w.empty()) break;
-        if (!topic.empty()) topic += ".";
+        if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
         topic += w;
     }
 
@@ -1418,7 +1427,7 @@ static Result help(Data* ctx, Data* in, Data* out)
     for (const auto& key : cmdF.keys()) {
         Data instr;
         command::instruction(cmdF, key, &instr);
-        auto dot = key.find('.');
+        auto dot = key.find(VE_FACTORY_KEY_SEP);
         auto module = dot == std::string::npos ? std::string{} : key.substr(0, dot);
         modules[module][key] = summary(key, instr);
     }
@@ -1527,13 +1536,10 @@ std::string TerminalSession::execute(const std::string& line)
         cmd = args[0];
     }
 
-    auto [entry, wordCount] = resolveFactoryCommand(factory::at("service/repl"), args);
-    const bool isCommand = !entry;
-    if (isCommand) std::tie(entry, wordCount) = resolveFactoryCommand(command::factory(), args);
-    if (!entry) return "unknown: " + cmd + "  (type 'help')\n";
+    const auto match = resolveCommand(args);
+    if (!match.entry) return "unknown: " + cmd + "  (type 'help')\n";
 
-    std::string name = args.front();
-    for (size_t i = 1; i < wordCount; ++i) name += "." + args[i];
+    const bool isCommand = match.owner == &command::factory();
     const bool color = useColor();
     auto render = [isCommand, color](Data* out, const Result& result) {
         return isCommand ? renderCmdResult(out, result, color) : renderCommandOutput(out, result);
@@ -1543,22 +1549,22 @@ std::string TerminalSession::execute(const std::string& line)
     if (isCommand) {
         std::string json, error;
         auto* in = pipe.inputData();
-        bool bound = extractJsonBody(line, wordCount + (asyncMode ? 1 : 0), json)
+        bool bound = extractJsonBody(line, match.words + (asyncMode ? 1 : 0), json)
             ? command::bindJson(json, in, &error)
-            : command::bind(command::factory(), name, Strings(args.begin() + wordCount, args.end()), in, &error);
+            : command::bind(*match.owner, match.key, Strings(args.begin() + match.words, args.end()), in, &error);
         if (!bound) return render(nullptr, Result::fail(error.empty() ? "invalid command arguments" : error));
     }
 
     prepareContext(pipe.contextData(), args);
     pipe.contextData()->set("_session", Var::ptr(static_cast<Session*>(this)));
-    pipe.add(entry);
+    pipe.add(match.entry);
     if (!asyncMode) {
         pipe.sync();
         updateCurrentFromOut(current, pipe.outputData());
         return render(pipe.outputData(), pipe.result());
     }
 
-    pipe.onFinished(nullptr, [token = beginAsync(), send = _p->asyncOutput, name, render, color](Pipeline& done) {
+    pipe.onFinished(nullptr, [token = beginAsync(), send = _p->asyncOutput, name = match.key, render, color](Pipeline& done) {
         auto text = render(done.outputData(), done.result());
         if (!send || text.empty()) return;
         if (text.back() != '\n') text.push_back('\n');
@@ -1609,22 +1615,8 @@ std::vector<std::string> TerminalSession::complete(const std::string& partial)
     auto tokens = split(partial);
     bool endsWithSpace = !partial.empty() && std::isspace(static_cast<unsigned char>(partial.back()));
 
-    auto [builtinNode, builtinWords] = resolveFactoryCommand(factory::at("service/repl"), tokens);
-    auto [cmdNode, cmdWords] = resolveFactoryCommand(command::factory(), tokens);
-    size_t matchedWords = builtinNode ? builtinWords : cmdWords;
-
-    bool pastCmd = ((builtinNode || cmdNode) && (endsWithSpace || tokens.size() > matchedWords));
-
-    if (pastCmd) {
-        size_t cmdWordCount = (builtinNode || cmdNode) ? matchedWords : 1;
-        std::string prefix;
-        if (endsWithSpace)
-            prefix = "";
-        else if (tokens.size() > cmdWordCount)
-            prefix = tokens.back();
-        if (_p->asset_mode) return completeAssetPath(_p->asset_path, prefix);
-        return completeNodePath(root, current, prefix);
-    }
+    const auto match = resolveCommand(tokens);
+    const bool pastCmd = match.entry && (endsWithSpace || tokens.size() > match.words);
 
     std::string typedPrefix;
     for (size_t i = 0; i < tokens.size(); ++i) {
@@ -1635,7 +1627,7 @@ std::vector<std::string> TerminalSession::complete(const std::string& partial)
 
     std::vector<std::string> matches;
 
-    if (typedPrefix.find(' ') == std::string::npos) {
+    if (!pastCmd && typedPrefix.find(' ') == std::string::npos) {
         for (auto& key : factory::at("service/repl").keys())
             if (key.compare(0, typedPrefix.size(), typedPrefix) == 0)
                 matches.push_back(key);
@@ -1644,13 +1636,16 @@ std::vector<std::string> TerminalSession::complete(const std::string& partial)
                 matches.push_back(extra);
     }
 
-    for (auto& key : command::factory().keys()) {
-        std::string keySpace = key;
-        std::replace(keySpace.begin(), keySpace.end(), '.', ' ');
-        if (keySpace.size() < typedPrefix.size()) continue;
-        if (keySpace.compare(0, typedPrefix.size(), typedPrefix) != 0) continue;
-        size_t next = keySpace.find(' ', typedPrefix.size());
-        matches.push_back(next == std::string::npos ? keySpace : keySpace.substr(0, next));
+    if (!pastCmd || match.owner == &command::factory()) {
+        for (const auto& key : command::factory().keys(' ')) {
+            if (key.compare(0, typedPrefix.size(), typedPrefix) != 0) continue;
+            matches.push_back(key.substr(0, key.find(' ', typedPrefix.size())));
+        }
+    }
+    if (pastCmd && matches.empty()) {
+        const std::string prefix = endsWithSpace ? "" : tokens.back();
+        if (_p->asset_mode) return completeAssetPath(_p->asset_path, prefix);
+        return completeNodePath(root, current, prefix);
     }
 
     std::sort(matches.begin(), matches.end());

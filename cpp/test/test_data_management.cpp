@@ -923,7 +923,8 @@ VE_TEST(data_node_mixin_and_ref) {
     static_assert(ve::is_node_like_v<ve::Data>);
     static_assert(!ve::is_node_like_v<int>);
     static_assert(std::is_same_v<ve::DataRef, ve::Data::Ref>);
-    static_assert(std::is_same_v<ve::DataRef, ve::Node<ve::Data>::RefT>);
+    static_assert(std::is_base_of_v<ve::Node<ve::Data>::RefT, ve::DataRef>);
+    static_assert(sizeof(ve::DataRef) == sizeof(ve::Data*));
 
     Data root("root");
     root.at("a/b")->set(42);
@@ -937,13 +938,19 @@ VE_TEST(data_node_mixin_and_ref) {
     VE_ASSERT(croot->at("a.b:1", '.', ':')->getInt() == 99);
     VE_ASSERT_EQ(croot->at("a/b#1")->path(&root, '.'), std::string("a.b#1"));
 
-    // DataRef = Node<Data>::RefT (direct alias, no subclass)
+    // DataRef adds data() to the shared node reference.
     DataRef r1(&root, "a");
     VE_ASSERT(static_cast<bool>(r1));
+    VE_ASSERT(r1.data() == root.find("a"));
+    auto* created = r1.data("created");
+    VE_ASSERT(created && created == root.find("a/created"));
     VE_ASSERT_EQ(r1.node("b")->getInt(), 42);
     VE_ASSERT_EQ(r1->child("b", 1)->getInt(), 99);
 
     const DataRef cr1(&root);
+    VE_ASSERT(cr1.data() == &root);
+    VE_ASSERT(cr1.data("a.b:1", '.', ':') == root.find("a/b#1"));
+    VE_ASSERT(cr1.data("a/missing") == nullptr);
     VE_ASSERT(cr1.at("a/missing") == nullptr);
     VE_ASSERT_EQ(cr1.find("a/b")->getInt(), 42);
 

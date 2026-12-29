@@ -95,6 +95,7 @@ VE_TEST(asset_layout_and_node_mixin)
     VE_ASSERT(static_cast<bool>(ref));
     VE_ASSERT_EQ(ref.node(), b);
     VE_ASSERT_EQ(ref.node("c#1")->getInt(), 99);
+    VE_ASSERT(!ref.node("missing"));
     VE_ASSERT_EQ(ref.at("c")->getInt(), 42);
     VE_ASSERT_EQ(ref->count(), 2);
 }
@@ -348,7 +349,8 @@ VE_TEST(asset_mount_table_and_concurrent_unmount)
 
     VE_ASSERT(asset::mount("a", Asset::fromData(&d_a)));
     VE_ASSERT(asset::mount("a/b", Asset::fromData(&d_ab)));
-    VE_ASSERT(asset::mount("a/e", Asset::fromData(&d_ae)));
+    VE_ASSERT(asset::mount("/a..//e.", Asset::fromData(&d_ae), '.'));
+    VE_ASSERT(asset::mounted("a/e"));
     VE_ASSERT(asset::mounted("a/b"));
     VE_ASSERT_EQ(asset::mounts().sizeAsInt(), base_mounts + 3);
 
@@ -358,6 +360,8 @@ VE_TEST(asset_mount_table_and_concurrent_unmount)
     VE_ASSERT_EQ(ptr_cd->getStringView(), std::string_view("from_ab"));
     VE_ASSERT_EQ(ve::a("a/fallback")->getStringView(), std::string_view("from_a"));
     VE_ASSERT_EQ(ve::a("a/e/x")->getInt(), 777);
+    VE_ASSERT(ve::a(".a//e..x/", '.') == ve::a("a/e/x"));
+    VE_ASSERT(ve::a("a.e", '.') == ve::a("a/e"));
     VE_ASSERT_EQ(ve::a("a.b.c.d", '.')->getStringView(), std::string_view("from_ab"));
 
     // AssetRef global path ctor routes through Asset::globalAt -> ve::a(...)
@@ -366,7 +370,7 @@ VE_TEST(asset_mount_table_and_concurrent_unmount)
     VE_ASSERT_EQ(global_ref->getStringView(), std::string_view("from_ab"));
 
     // Unmounting shard "a/e" frees shard 2 deterministically while ptr_cd in shard "a/b" stays valid!
-    VE_ASSERT(asset::unmount("a/e"));
+    VE_ASSERT(asset::unmount(":a::e/", ':'));
     VE_ASSERT(!asset::mounted("a/e"));
     VE_ASSERT(ve::a("a/e/x") == nullptr);
     VE_ASSERT_EQ(ptr_cd->getStringView(), std::string_view("from_ab"));

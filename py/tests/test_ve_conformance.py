@@ -150,6 +150,8 @@ def test_conformance_case(case: dict) -> None:
             assert cmd.unreg(step["name"]) is True
         elif op == "cmd_expect_has":
             assert cmd.has(step["name"]) is step["expected"]
+        elif op == "cmd_expect_keys":
+            assert cmd.keys() == step["expected"]
         elif op == "cmd_run":
             res = asyncio.run(cmd.run(step["name"], step["params"]))
             assert res.is_success() is step["expect_ok"]
