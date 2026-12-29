@@ -247,7 +247,7 @@ def test_fastapi_http_and_ws_adapter() -> None:
 
 def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     import asyncio
-    from ve import DATA_ADDED, Asset, Result, a, asset, cmd, d, data, version
+    from ve import DATA_ADDED, Asset, Result, a, asset, cmd, d, data, register_builtins, version
 
     data.reset()
     cmd.clear()
@@ -401,6 +401,7 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     assert d().search("8080", target="value") == ["cfg/http_port"]
     assert nav_shard.search("sub", mode="exact") == ["b/sub"]
 
+    register_builtins(cmd)
     cmd.reg("math.inc", lambda v=0: v + 1)
     batch_res = asyncio.run(
         cmd.batch(

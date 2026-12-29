@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Sequence
 from urllib.parse import urlsplit
 
 from ..asset import Asset, AssetMountTable, asset as global_asset
-from ..command import CommandRegistry, command as global_command
+from ..command import CommandRegistry, command as global_command, register_builtins
 from ..data import COPY_DEFAULT, COPY_STRICT, Data, batch, data as global_data, split_path
 from ..schema import schema
 from ..sync import SyncHub, default_hub
@@ -96,7 +96,7 @@ def attach_to(
     *,
     root_getter=global_data.root,
     assets: AssetMountTable = global_asset,
-    registry: CommandRegistry = global_command,
+    registry: Optional[CommandRegistry] = None,
     ws_path: Optional[str] = None,
 ) -> Any:
     """Attach VE Node WS + unified HTTP (/d, /a, /cmd, /data, /asset, /command, /ve, /health) endpoints."""
@@ -104,6 +104,9 @@ def attach_to(
     from fastapi.responses import JSONResponse
 
     if hub is None:
+        if registry is None:
+            registry = global_command if root_getter is global_data.root else CommandRegistry(root_getter, assets)
+            register_builtins(registry)
         hub = (default_hub if root_getter is global_data.root and registry is global_command
                else SyncHub(root_getter, registry))
     start_mono = time.monotonic()
@@ -353,7 +356,7 @@ def create_app(
     lifespan: Any = None,
     root_getter=global_data.root,
     assets: AssetMountTable = global_asset,
-    registry: CommandRegistry = global_command,
+    registry: Optional[CommandRegistry] = None,
 ) -> Any:
     """Create a standalone FastAPI app serving VE Node WS + HTTP endpoints."""
     from fastapi import FastAPI

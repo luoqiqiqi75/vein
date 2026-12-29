@@ -227,6 +227,7 @@ def test_command_prefix_and_remote_lookup():
     registry._reg_remote({"name": "moved"}, "first", first)
     registry._set_remote_fallback("first", first)
     registry._set_remote_fallback("second", second)
+    ve.register_builtins(registry)
     assert (asyncio.run(registry.run("search", pattern="a"))).code == 0
     assert not calls
     assert (asyncio.run(registry.run("moved"))).data == 12

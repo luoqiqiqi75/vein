@@ -193,11 +193,10 @@ export class CommandRegistry {
   ) {
     this.#rootGetter = rootGetter;
     this.#assets = assets;
-    this.#registerBuiltins();
   }
 
-  #registerBuiltins(): void {
-    this.reg("search", (params: CommandParams) => this.#search(params), "Search the data tree");
+  root(): Data {
+    return this.#rootGetter();
   }
 
   // --- Immutable Asset instruction namespace (`asset:/ve/factory/cmd/...`) ---
@@ -222,7 +221,7 @@ export class CommandRegistry {
   }
 
   #factoryRoot(create: boolean = true): Data | null {
-    const root = this.#rootGetter();
+    const root = this.root();
     return create ? root.at("ve/factory/cmd") : root.find("ve/factory/cmd");
   }
 
@@ -545,9 +544,7 @@ export class CommandRegistry {
     this.#local.clear();
     this.#remote.clear();
     this.#fallbacks.clear();
-    const root = this.#rootGetter();
-    root.erase("ve/factory/cmd");
-    this.#registerBuiltins();
+    this.root().erase("ve/factory/cmd");
   }
 
   // --- execution ---
@@ -582,27 +579,6 @@ export class CommandRegistry {
       results.push(await this.run(key, params));
     }
     return results;
-  }
-
-  #search(params: CommandParams): Result<{ matches: string[]; count: number }> {
-    if (Array.isArray(params)) return Result.fail("search requires named params", -2);
-    const pattern = typeof params.pattern === "string" ? params.pattern : "";
-    const rootPath = typeof params.root === "string" ? params.root : "";
-    const mode = (params.mode ?? "contains") as "contains" | "glob" | "exact";
-    const target = (params.target ?? "key") as "key" | "value";
-    const caseSensitive = Boolean(params.case_sensitive ?? params.caseSensitive ?? false);
-    const top = typeof params.top === "number" ? params.top : 100;
-
-    const baseRoot = this.#rootGetter();
-    const startNode = rootPath ? baseRoot.find(rootPath) : baseRoot;
-    if (!startNode) return Result.fail(`not found: ${rootPath}`, -3);
-    try {
-      const matches = startNode.search(pattern, { mode, target, caseSensitive, top });
-      return Result.ok({ matches, count: matches.length });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return Result.fail(msg, -2);
-    }
   }
 
   async #runLocal<T>(entry: LocalEntry, params: CommandParams): Promise<Result<T>> {
@@ -647,3 +623,28 @@ export const version = {
 
 export const command = new CommandRegistry();
 export const cmd = command;
+
+export function registerBuiltins(registry: CommandRegistry = command): void {
+  if (registry.has("search", true)) return;
+
+  registry.reg("search", (params: CommandParams) => {
+    if (Array.isArray(params)) return Result.fail("search requires named params", -2);
+    const pattern = typeof params.pattern === "string" ? params.pattern : "";
+    const rootPath = typeof params.root === "string" ? params.root : "";
+    const mode = (params.mode ?? "contains") as "contains" | "glob" | "exact";
+    const target = (params.target ?? "key") as "key" | "value";
+    const caseSensitive = Boolean(params.case_sensitive ?? params.caseSensitive ?? false);
+    const top = typeof params.top === "number" ? params.top : 100;
+
+    const baseRoot = registry.root();
+    const startNode = rootPath ? baseRoot.find(rootPath) : baseRoot;
+    if (!startNode) return Result.fail(`not found: ${rootPath}`, -3);
+    try {
+      const matches = startNode.search(pattern, { mode, target, caseSensitive, top });
+      return Result.ok({ matches, count: matches.length });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return Result.fail(msg, -2);
+    }
+  }, "Search the data tree");
+}

@@ -493,6 +493,7 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   assert.deepEqual(d().search("8080", { target: "value" }), ["cfg/http_port"]);
   assert.deepEqual(navShard.search("sub", { mode: "exact" }), ["b/sub"]);
 
+  ve.registerBuiltins(cmd);
   cmd.reg("math.inc", ({ v }) => Number(v) + 1);
   const batchRes = await cmd.batch([
     ["math.inc", { v: 10 }],
@@ -595,6 +596,7 @@ test("unregistering a prefix preserves nested commands and remote lookup only re
     calls.push("second");
     return Result.ok(12);
   });
+  ve.registerBuiltins(registry);
   assert.equal((await registry.run("search", { pattern: "a" })).code, 0);
   assert.deepEqual(calls, []);
   assert.equal((await registry.run("moved")).data, 12);

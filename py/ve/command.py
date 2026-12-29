@@ -211,10 +211,9 @@ class CommandRegistry:
         self._local: Dict[str, _LocalEntry] = {}
         self._remote: Dict[str, Dict[str, Tuple[Dict[str, Any], _RemoteRunner]]] = {}
         self._fallbacks: Dict[str, _RemoteRunner] = {}
-        self._register_builtins()
 
-    def _register_builtins(self) -> None:
-        self.reg("search", self._search, description="Search the data tree")
+    def root(self) -> Data:
+        return self._root_getter()
 
     # --- Immutable Asset instruction namespace (`asset:/ve/factory/cmd/...`) ---
 
@@ -235,7 +234,7 @@ class CommandRegistry:
         return self._assets.unmount(self.asset_path(key))
 
     def _factory_root(self, create: bool = True) -> Optional[Data]:
-        root = self._root_getter()
+        root = self.root()
         return root.at("ve/factory/cmd") if create else root.find("ve/factory/cmd")
 
     def _read_asset_instruction(self, key: str) -> Optional[Dict[str, Any]]:
@@ -649,8 +648,7 @@ class CommandRegistry:
         self._local.clear()
         self._remote.clear()
         self._fallbacks.clear()
-        self._root_getter().erase("ve/factory/cmd")
-        self._register_builtins()
+        self.root().erase("ve/factory/cmd")
 
     # --- execution ---
 
@@ -695,27 +693,6 @@ class CommandRegistry:
                 p = item.get("params", {})
             results.append(await self.run(k, p))
         return results
-
-    def _search(self, *args: Any, **params: Any) -> Result:
-        if args:
-            return Result.fail("search requires named params", -2)
-        pattern = str(params.get("pattern", ""))
-        root_path = str(params.get("root", ""))
-        base_root = self._root_getter()
-        start_node = base_root if not root_path else base_root.find(root_path)
-        if start_node is None:
-            return Result.fail(f"not found: {root_path}", -3)
-        try:
-            matches = start_node.search(
-                pattern,
-                mode=str(params.get("mode", "contains")),
-                target=str(params.get("target", "key")),
-                case_sensitive=bool(params.get("case_sensitive", params.get("caseSensitive", False))),
-                top=int(params.get("top", 100)),
-            )
-            return Result.ok({"matches": matches, "count": len(matches)})
-        except ValueError as exc:
-            return Result.fail(str(exc), -2)
 
     async def _run_local(self, entry: _LocalEntry, params: CommandParams) -> Result:
         fn = entry.fn
@@ -774,3 +751,31 @@ class _VersionNamespace:
 version = _VersionNamespace()
 command = CommandRegistry()
 cmd = command
+
+
+def register_builtins(registry: CommandRegistry = command) -> None:
+    """Register service commands without replacing existing local handlers."""
+    if registry.has("search", local_only=True):
+        return
+
+    @registry.reg("search", description="Search the data tree")
+    def search(*args: Any, **params: Any) -> Result:
+        if args:
+            return Result.fail("search requires named params", -2)
+        pattern = str(params.get("pattern", ""))
+        root_path = str(params.get("root", ""))
+        base_root = registry.root()
+        start_node = base_root if not root_path else base_root.find(root_path)
+        if start_node is None:
+            return Result.fail(f"not found: {root_path}", -3)
+        try:
+            matches = start_node.search(
+                pattern,
+                mode=str(params.get("mode", "contains")),
+                target=str(params.get("target", "key")),
+                case_sensitive=bool(params.get("case_sensitive", params.get("caseSensitive", False))),
+                top=int(params.get("top", 100)),
+            )
+            return Result.ok({"matches": matches, "count": len(matches)})
+        except ValueError as exc:
+            return Result.fail(str(exc), -2)

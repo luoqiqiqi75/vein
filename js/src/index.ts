@@ -37,6 +37,7 @@ export {
   Result,
   cmd,
   command,
+  registerBuiltins,
   version,
   type BatchCommandItem,
   type CommandHandler,
@@ -74,7 +75,7 @@ export {
 } from "./rpc.js";
 
 import { Asset, a, asset } from "./asset.js";
-import { cmd, command, Result, version, type CommandParams } from "./command.js";
+import { cmd, command, registerBuiltins, Result, version, type CommandParams } from "./command.js";
 import { Data, type SearchOptions, batch, d, data } from "./data.js";
 import { schema } from "./schema.js";
 import * as rpc from "./rpc.js";
@@ -101,6 +102,7 @@ const ve = {
   NodeClient,
   cmd,
   command,
+  registerBuiltins,
   version,
   schema,
   Result,

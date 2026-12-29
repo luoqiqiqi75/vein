@@ -48,7 +48,8 @@ All three languages share the same `Result` code convention:
 ### Python & JavaScript (`py/ve/command.py`, `js/src/command.ts`)
 
 - Register ordinary sync/async functions (`@ve.cmd.reg("job.compute")` in Python, `ve.cmd.reg("job.compute", fn)` in JS), or pass `raw=True` to receive `(ctx, in_d, out_d)` `Data` nodes directly.
-- A new registry registers `search` locally. It is listed in `commands`, supports `describe` and can be overridden or unregistered. `clear()` restores the built-in registration.
+- A new registry starts empty. `clear()` removes all commands, including built-ins. To use `search` locally, call `ve.registerBuiltins(registry)` in JavaScript or `ve.register_builtins(registry)` in Python. Omitting the argument selects `ve.cmd`. An existing local `search` takes priority.
+- Node and FastAPI register built-ins when they set up the default service. A custom root gets its own registry. If you pass a registry or a Python `SyncHub`, the service uses its existing commands unchanged.
 - Python infers `input_schema` automatically from type annotations and default values.
 - `cmd.batch(items)` runs a sequence of commands and returns `List[Result]` / `Result[]`.
 

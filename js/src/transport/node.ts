@@ -5,7 +5,7 @@ import { type Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 
 import { Asset, AssetMountTable, asset } from "../asset.js";
-import { type CommandRegistry } from "../command.js";
+import { CommandRegistry, command, registerBuiltins } from "../command.js";
 import { COPY_DEFAULT, COPY_STRICT, type Data, data, splitPath } from "../data.js";
 import { schema } from "../schema.js";
 import { SyncHub } from "../sync.js";
@@ -216,8 +216,8 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
 }
 
 function attach(server: Server, options: AttachOptions, standalone: boolean): AttachedService {
-  const hub = new SyncHub(options.rootGetter, options.registry);
-  const config = hub.rootGetter().at("ve/server/node");
+  const rootGetter = options.rootGetter ?? data.root;
+  const config = rootGetter().at("ve/server/node");
   const wsPath = options.wsPath ?? config.get<string>("ws/config/path") ?? "/ws";
   const maxPayload = options.maxPayload
     ?? Number(config.get("ws/config/max_payload") ?? config.get("http/config/max_payload") ?? 16 * 1024 * 1024);
@@ -232,7 +232,14 @@ function attach(server: Server, options: AttachOptions, standalone: boolean): At
   if (options.origins !== undefined) {
     config.at("ws/config/allowed_origins").fromNative([...options.origins], COPY_STRICT);
   }
-  const handle = requestHandler(hub, options.assets ?? asset, httpLimit);
+  const assets = options.assets ?? asset;
+  let registry = options.registry;
+  if (registry === undefined) {
+    registry = rootGetter === data.root ? command : new CommandRegistry(rootGetter, assets);
+    registerBuiltins(registry);
+  }
+  const hub = new SyncHub(rootGetter, registry);
+  const handle = requestHandler(hub, assets, httpLimit);
 
   function readAllowedOrigins(): { allowed: Set<string>; allowedHosts: Set<string> } {
     const node = config.find("ws/config/allowed_origins") ?? config.find("http/config/allowed_origins");
