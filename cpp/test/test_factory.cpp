@@ -35,6 +35,37 @@ VE_TEST(command_registration_replaces_the_handler_at_the_same_path)
     f.data()->erase("job");
 }
 
+VE_TEST(command_keys_follow_tree_order)
+{
+    Factory f("_test_order");
+    command::reg(f, "repo.push", [] {});
+    command::reg(f, "about", [] {});
+    auto* add = command::reg(f, "//repo//add/", [] {});
+    auto* repo = command::reg(f, "repo", [] {}, "repo");
+    VE_ASSERT((f.keys() == Strings{"repo", "repo.push", "repo.add", "about"}));
+    VE_ASSERT(repo->reorder(0, 1));
+    VE_ASSERT(command::reg(f, "repo.add", [] {}) == add);
+    VE_ASSERT((f.keys() == Strings{"repo", "repo.add", "repo.push", "about"}));
+    f.data()->clear();
+}
+
+VE_TEST(command_runtime_metadata_is_separate_from_subcommands)
+{
+    Factory f("_test_metadata");
+    Loop loop;
+    command::reg(f, "job.instruction", [] { return 1; });
+    command::reg(f, "job.loop", [] { return 2; });
+    auto* job = command::reg(f, "job", [] {}, "original", &loop);
+    VE_ASSERT(job->get("_instruction/description").toString() == "original");
+    VE_ASSERT(job->get("_loop").as<Loop*>() == &loop);
+    command::reg(f, "job", [] {});
+    VE_ASSERT(!job->find("_instruction") && !job->find("_loop"));
+    VE_ASSERT_EQ(command::create(f, "job.instruction").run().outputData()->getInt(), 1);
+    VE_ASSERT_EQ(command::create(f, "job.loop").run().outputData()->getInt(), 2);
+    VE_ASSERT((f.keys() == Strings{"job", "job.instruction", "job.loop"}));
+    f.data()->clear();
+}
+
 VE_TEST(module_registration_uses_the_latest_priority_and_explicit_version)
 {
     const std::string key = "_test_duplicate.driver";
@@ -65,6 +96,8 @@ VE_TEST(version_is_one_live_integer_for_modules_and_plugins)
     VE_ASSERT(value && value->get().toInt() == 8);
     if (value) value->set(9);
     VE_ASSERT_EQ(version::number(key), 9);
+    if (value) value->set(9.5);
+    VE_ASSERT_EQ(version::number(key), 0);
     if (value) value->set("10");
     VE_ASSERT_EQ(version::number(key), 0);
     data::root()->erase("ve/factory/version/_test_version");

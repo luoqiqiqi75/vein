@@ -180,18 +180,21 @@ def _write_instruction(
     output_schema: Optional[Dict[str, Any]],
 ) -> None:
     if description is not None:
-        node.update("instruction/description", description)
+        node.update("_instruction/description", description)
     if usage is not None:
-        node.update("instruction/usage", usage)
+        node.update("_instruction/usage", usage)
     if input_schema is not None:
-        node.at("instruction/input_schema").from_native(input_schema, COPY_STRICT)
+        node.at("_instruction/input_schema").from_native(input_schema, COPY_STRICT)
     if output_schema is not None:
-        node.at("instruction/output_schema").from_native(output_schema, COPY_STRICT)
+        node.at("_instruction/output_schema").from_native(output_schema, COPY_STRICT)
 
 
 def _command_keys(root: Data, prefix: str = "") -> Iterator[str]:
     for segment, node in root.child_entries():
-        if not prefix and node.name() == "_remote":
+        name = node.name()
+        if not prefix and name == "_remote":
+            continue
+        if name in ("_instruction", "_loop"):
             continue
         if CMD_SEP in segment:
             continue
@@ -280,7 +283,7 @@ class CommandRegistry:
         def _attach(func: Callable[..., Any]) -> Callable[..., Any]:
             node = self.root().at(_CMD_ROOT).at(_key_to_path(key))
             if callable(node.get()):
-                node.erase("instruction")
+                node.erase("_instruction")
             if raw:
                 node.set("_raw", True)
             else:
@@ -328,7 +331,7 @@ class CommandRegistry:
             return False
         node, _ = entry
         node.erase("_raw")
-        node.erase("instruction")
+        node.erase("_instruction")
         node.set(None)
         self._prune(node)
         return True
@@ -347,7 +350,7 @@ class CommandRegistry:
 
     def _reg_remote(self, meta: Dict[str, Any], origin: str, runner: _RemoteRunner) -> None:
         node = self._peer(origin).at(_key_to_path(meta["name"]))
-        node.erase("instruction")
+        node.erase("_instruction")
         _write_instruction(node, meta.get("description"), meta.get("usage"),
                            meta.get("input_schema"), meta.get("output_schema"))
         node.set(runner)
@@ -386,12 +389,13 @@ class CommandRegistry:
         root = self.root().find(_CMD_ROOT)
         if root is None:
             return []
-        keys = set(_command_keys(root))
+        keys = dict.fromkeys(_command_keys(root))
         peers = root.child("_remote")
         if not local_only and peers is not None:
             for peer in peers:
-                keys.update(_command_keys(peer))
-        return sorted(key for key in keys if key.startswith(prefix))
+                for key in _command_keys(peer):
+                    keys[key] = None
+        return [key for key in keys if key.startswith(prefix)]
 
     def describe(self, key: str, local_only: bool = False) -> Optional[Dict[str, Any]]:
         entry = self._resolve(key, local_only)
@@ -400,7 +404,7 @@ class CommandRegistry:
         node, origin = entry
 
         asset = self._read_asset_instruction(key) or {}
-        instruction = node.child("instruction")
+        instruction = node.child("_instruction")
 
         def field(name: str) -> Any:
             child = instruction.child(name) if instruction is not None else None

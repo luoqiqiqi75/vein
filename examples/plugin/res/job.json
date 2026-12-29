@@ -1,4 +1,7 @@
 {
+  "instruction": {
+    "description": "Run example computations."
+  },
   "definitions": {
     "input": {
       "type": "object",

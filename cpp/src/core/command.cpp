@@ -28,7 +28,7 @@ Command::Command(Data* factory_d, Data* ctx_d, Data* in_d, Data* out_d) : DataRe
 {
     _p->r = Result::fail(-0xff01, "command invalid");
     if (factory_d) {
-        _p->l = factory_d->get("loop").as<Loop*>();
+        _p->l = factory_d->get("_loop").as<Loop*>();
     }
     setContextDatas(ctx_d, in_d, out_d);
 }
@@ -118,7 +118,7 @@ static std::string instructionAssetPath(const Factory& f, const std::string& key
 static const Data* dataInstruction(const Factory& f, const std::string& key)
 {
     const Data* n = f.entry(key);
-    return n ? n->find("instruction") : nullptr;
+    return n ? n->find("_instruction") : nullptr;
 }
 
 static std::string buildUsageFromSchema(const std::string& key, const Data* schema)

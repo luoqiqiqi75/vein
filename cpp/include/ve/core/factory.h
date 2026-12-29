@@ -97,7 +97,7 @@ private:
 // ============================================================================
 //
 // All factories live under /ve/factory/ in the global node tree.
-// Each named factory (e.g. "cmd", "module") is a child node there.
+// Each name identifies a Data node, e.g. /ve/factory/cmd or /ve/factory/module.
 //
 
 namespace factory {

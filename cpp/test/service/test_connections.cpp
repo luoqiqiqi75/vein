@@ -419,7 +419,7 @@ void checkAsyncBatchShutdown(bool push_result)
         execution.enter();
         return Result::ok();
     });
-    bound->set("loop", Var::ptr(static_cast<Loop*>(&worker)));
+    bound->set("_loop", Var::ptr(static_cast<Loop*>(&worker)));
     command::reg(prefix + ".default", [&](Data* ctx, Data*, Data*) {
         if (loop::current() != state->loop.get()
             || ctx->get("_session").as<service::Session*>() != state->session.get()) wrong_loop = true;
@@ -449,7 +449,7 @@ void checkAsyncBatchShutdown(bool push_result)
     execution.release();
     connections.stop(true);
     worker.stop();
-    bound->remove("loop");
+    bound->remove("_loop");
     state.reset();
     require(completed.load() == 1, "remaining batch command did not finish");
     require(replies.load() == (push_result ? 2 : 1), "async reply count changed");
@@ -1268,7 +1268,7 @@ void checkEntryShutdown()
             && main_loop->isRunning() && shutdown_started;
         return Result::ok();
     });
-    bound->set("loop", Var::ptr(main_loop));
+    bound->set("_loop", Var::ptr(main_loop));
     command::reg("_test.entry.finish", [&](Data*, Data*, Data*) {
         completed = true;
         return Result::ok();
@@ -1289,7 +1289,7 @@ void checkEntryShutdown()
     const int code = entry::run();
     entry::deinit();
     requester.get();
-    bound->remove("loop");
+    bound->remove("_loop");
     require(code == 7, "nested quit changed the requested exit code");
     require(on_main, "main-loop command lost affinity or did not run during shutdown");
     require(completed, "async batch did not finish before module destruction");
@@ -1386,7 +1386,7 @@ int main(int argc, char** argv)
         if (loop::current() != &command_loop) wrong_loop = true;
         return execute(out);
     });
-    bound->set("loop", Var::ptr(static_cast<Loop*>(&command_loop)));
+    bound->set("_loop", Var::ptr(static_cast<Loop*>(&command_loop)));
 
     int result = 0;
     try {
@@ -1411,7 +1411,7 @@ int main(int argc, char** argv)
     }
     gate.release();
     entry::deinit();
-    bound->remove("loop");
+    bound->remove("_loop");
     command_loop.stop();
     std::filesystem::remove_all(static_root);
     return result;

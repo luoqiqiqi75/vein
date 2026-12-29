@@ -86,7 +86,7 @@ Command* Pipeline::add(Data* entry, Data* in, Data* out)
 Command* Pipeline::addProc(Proc proc, Loop* loop)
 {
     auto* entry = _p->procs.append()->set(Var::callable(std::move(proc)));
-    if (loop) entry->set("loop", Var::ptr(loop));
+    if (loop) entry->set("_loop", Var::ptr(loop));
     return add(entry);
 }
 

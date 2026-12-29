@@ -1,6 +1,6 @@
 // factory.cpp - ve::Factory, ve::factory::, ve::version::
 #include "ve/core/factory.h"
-#include "ve/core/data.h"
+#include "impl/factory_keys.h"
 
 namespace ve {
 
@@ -57,13 +57,11 @@ Strings Factory::keys(char sep) const
     std::string key;
     auto collect = [&](auto& visit, const Data* parent) -> void {
         const auto prefix = key.size();
-        for (const auto& child : parent->childEntries()) {
-            // A literal separator in a child name cannot round-trip through entry().
-            if (child.key.find(sep) != std::string::npos) continue;
+        for (const auto& item : impl::factoryItems(parent, sep)) {
             if (prefix) key += sep;
-            key += child.key;
-            if (child.data->get().isCallable()) result.push_back(key);
-            if (!child.data->empty()) visit(visit, child.data);
+            key += item.key;
+            if (item.data->get().isCallable()) result.push_back(key);
+            if (!item.data->empty()) visit(visit, item.data);
             key.resize(prefix);
         }
     };
@@ -75,9 +73,8 @@ Data* Factory::reg(const std::string&, Data* node, Var callable, Loop* lr)
 {
     if (!node) return nullptr;
 
-    if (lr) node->set("loop", Var::ptr(lr));
-    else if (auto* binding = node->find("loop"); binding && binding->get().isPointer())
-        binding->set(Var{});
+    if (lr) node->set("_loop", Var::ptr(lr));
+    else node->erase("_loop");
     node->set(std::move(callable));
     return node;
 }

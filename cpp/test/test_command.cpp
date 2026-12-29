@@ -71,7 +71,7 @@ VE_TEST(factory_discovery_follows_live_data)
     Data* root = writer.data();
     auto* parent = writer.reg("net", [] { return 1; });
     auto* child = writer.reg("net.ping", [] { return 2; });
-    child->set("instruction/description", "ping");
+    child->set("_instruction/description", "ping");
     VE_ASSERT((reader.keys() == Strings{"net", "net.ping"}));
     VE_ASSERT((reader.keys('/') == Strings{"net", "net/ping"}));
     VE_ASSERT_EQ(reader.exec<int>("net.ping"), 2);
@@ -600,7 +600,7 @@ VE_TEST(factory_bind_from_instruction)
                 "flag":{"type":"boolean"}},
               "required":["path"]}})")));
     // Instruction stays immutable in Asset and never pollutes mutable Data.
-    VE_ASSERT(n->find("instruction") == nullptr);
+    VE_ASSERT(n->find("_instruction") == nullptr);
     VE_ASSERT(command::hasInstruction(f, "_test_bind"));
 
     // positional path + integer + boolean flag
@@ -724,17 +724,17 @@ VE_TEST(factory_bind_resolves_local_ref_and_isolates_plugins)
 
     // Inline description passed to command::reg lives on Data, not Asset.
     Data* d_node = command::reg("_test_inline_desc", []() {}, "inline data doc");
-    VE_ASSERT(d_node && d_node->find("instruction/description") != nullptr);
+    VE_ASSERT(d_node && d_node->find("_instruction/description") != nullptr);
     VE_ASSERT(!asset::mounted(f.assetPath("_test_inline_desc.instruction")));
     VE_ASSERT(command::hasInstruction("_test_inline_desc"));
     VE_ASSERT_EQ(command::description("_test_inline_desc"), std::string("inline data doc"));
 
     // Data ad-hoc instruction overlays on top of static Asset instruction without mutating Asset.
     VE_ASSERT_EQ(command::description(f, "_test_plug_a.bind_ref"), std::string("plug A bind"));
-    a_node->at("instruction/description")->set("overlaid doc");
+    a_node->at("_instruction/description")->set("overlaid doc");
     VE_ASSERT_EQ(command::description(f, "_test_plug_a.bind_ref"), std::string("overlaid doc"));
     VE_ASSERT_EQ(command::usage(f, "_test_plug_a.bind_ref"), std::string("_test_plug_a.bind_ref <name>"));
-    a_node->erase("instruction");
+    a_node->erase("_instruction");
     VE_ASSERT_EQ(command::description(f, "_test_plug_a.bind_ref"), std::string("plug A bind"));
 
     VE_ASSERT(f.unmount("_test_plug_a"));

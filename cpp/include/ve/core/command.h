@@ -274,8 +274,8 @@ inline Data* reg(Factory& f, const std::string& key, F&& fn, const std::string& 
     convert::parse(std::forward<F>(fn), p);
     auto* node = f.at(Data::normalize(key, VE_FACTORY_KEY_SEP));
     if (!node) return nullptr;
-    if (node->get().isCallable()) node->erase("instruction");
-    if (!description.empty()) node->set("instruction/description", description);
+    if (node->get().isCallable()) node->erase("_instruction");
+    if (!description.empty()) node->set("_instruction/description", description);
     return f.reg(key, node, Var::callable(std::move(p)), lr);
 }
 template<typename F>

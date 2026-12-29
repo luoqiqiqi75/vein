@@ -46,7 +46,7 @@ VE_TEST(terminal_help_completion_and_execution_follow_the_same_command_tree)
     auto& f = command::factory();
     command::reg("live_test", [] { return Result::fail("parent only"); });
     auto* node = f.data()->at("live_test/ping");
-    node->set("instruction/description", "Live test command");
+    node->set("_instruction/description", "Live test command");
     node->set(Var::callable([](Data*, Data*, Data* out) {
         out->set("reply", "pong");
         return Result::ok();
@@ -60,6 +60,101 @@ VE_TEST(terminal_help_completion_and_execution_follow_the_same_command_tree)
     VE_ASSERT(session.complete("live_test p").empty());
     VE_ASSERT(session.execute("help --json").find("live_test.ping") == std::string::npos);
     VE_ASSERT(session.execute("live_test ping").find("unknown:") != std::string::npos);
+}
+
+VE_TEST(terminal_help_opens_one_command_level_at_a_time)
+{
+    Data root;
+    service::TerminalSession::Options opts;
+    opts.prompt_color = false;
+    service::TerminalSession session(&root, opts);
+    auto& f = command::factory();
+    VE_ASSERT(f.mount("repo", schema::toAsset<schema::JsonS>(R"({
+        "instruction":{"description":"Manage repositories."},
+        "clone":{"instruction":{"description":"Copy a repository.",
+            "input_schema":{"properties":{"url":{"type":"string","description":"Remote address"}},"required":["url"]}}}
+    })")));
+    command::reg("repo.clone", [] {});
+    command::reg("repo.branch", [] {}, "List branches.");
+    command::reg("repo.branch.create", [] {}, "Create a new branch.");
+    command::reg("standalone_test", [] {}, "An independent command.");
+
+    const auto index = session.execute("help");
+    VE_ASSERT(index.find("Manage repositories.") != std::string::npos);
+    VE_ASSERT(index.find("Copy a repository.") == std::string::npos);
+    VE_ASSERT(index.find("List branches.") == std::string::npos);
+    VE_ASSERT(index.find("standalone_test") == std::string::npos);
+    VE_ASSERT(index.find("general") != std::string::npos);
+    VE_ASSERT(index.find("Navigate the node tree.") != std::string::npos);
+    VE_ASSERT(index.find("Change current node.") == std::string::npos);
+    VE_ASSERT(index.find("Use async") == std::string::npos);
+    VE_ASSERT(session.execute("help session").find("Use async") != std::string::npos);
+    VE_ASSERT(session.complete("help rep") == Strings{"help repo"});
+    VE_ASSERT(session.execute("help general").find("standalone_test") != std::string::npos);
+    VE_ASSERT(session.execute("help nav").find("Change current node.") != std::string::npos);
+
+    const auto repo = session.execute("help repo");
+    VE_ASSERT(repo.find("Manage repositories.") != std::string::npos);
+    VE_ASSERT(repo.find("repo clone") != std::string::npos);
+    VE_ASSERT(repo.find("List branches.") != std::string::npos);
+    VE_ASSERT(repo.find("Create a new branch.") == std::string::npos);
+    VE_ASSERT(repo.find("Remote address") == std::string::npos);
+    VE_ASSERT(!f.entry("repo")->find("_instruction"));
+    f.entry("repo")->set("_instruction/description", "Local group. More detail.");
+    VE_ASSERT(session.execute("help").find("Local group.") != std::string::npos);
+    VE_ASSERT(session.execute("help").find("More detail.") == std::string::npos);
+    VE_ASSERT(session.execute("help repo").find("More detail.") != std::string::npos);
+    f.entry("repo")->erase("_instruction");
+    VE_ASSERT(session.execute("help repo branch").find("Create a new branch.") != std::string::npos);
+    VE_ASSERT_EQ(session.execute("help repo.branch"), session.execute("help repo branch"));
+    const auto detail = session.execute("help repo clone");
+    VE_ASSERT(detail.find("repo clone <url>") != std::string::npos);
+    VE_ASSERT(detail.find("Remote address") != std::string::npos);
+    VE_ASSERT(session.complete("help repo b") == Strings{"help repo branch"});
+    VE_ASSERT(session.complete("help repo branch ") == Strings{"help repo branch create"});
+    VE_ASSERT(session.complete("repo br") == Strings{"repo branch"});
+
+    Data json;
+    VE_ASSERT(schema::toData<schema::JsonS>(&json, session.execute("help repo --json")));
+    VE_ASSERT_EQ(json.get("name").toString(), std::string("repo"));
+    VE_ASSERT(json.find("commands") && json.find("commands")->count() == 2);
+    VE_ASSERT_EQ(json.get("commands/#0/name").toString(), std::string("repo.branch"));
+    VE_ASSERT(json.get("commands/#0/callable").toBool() && json.get("commands/#0/group").toBool());
+    VE_ASSERT_EQ(json.get("commands/#1/name").toString(), std::string("repo.clone"));
+    VE_ASSERT(json.get("commands/#1/callable").toBool() && !json.get("commands/#1/group").toBool());
+    VE_ASSERT(session.execute("help --json").find("repo.branch.create") != std::string::npos);
+    f.data()->erase("repo");
+    VE_ASSERT(session.execute("help repo").find("unknown command") != std::string::npos);
+    VE_ASSERT(session.execute("help").find("Manage repositories.") == std::string::npos);
+    VE_ASSERT(f.unmount("repo"));
+    f.data()->erase("standalone_test");
+}
+
+VE_TEST(terminal_groups_follow_callable_nodes_only)
+{
+    Data root;
+    service::TerminalSession session(&root);
+    auto& f = command::factory();
+    Loop loop;
+    auto* job = command::reg(f, "group_test.job", [] {}, "Run a job.", &loop);
+    command::reg(f, "group_test.job.stop", [] {});
+    f.data("group_test/unused/_instruction/description")->set("No handler");
+
+    VE_ASSERT(session.complete("group_test ") == Strings{"group_test job"});
+    VE_ASSERT(session.complete("group_test job ") == Strings{"group_test job stop"});
+    VE_ASSERT(session.execute("help group_test").find("job ...") != std::string::npos);
+    job->erase("stop");
+    VE_ASSERT(session.complete("group_test job ").empty());
+    VE_ASSERT(session.execute("help group_test").find("job ...") == std::string::npos);
+    VE_ASSERT(session.execute("help group_test job").find("Run a job.") != std::string::npos);
+
+    job->set(Var{});
+    VE_ASSERT(session.complete("group_test").empty());
+    VE_ASSERT(session.execute("help group_test").find("unknown command") != std::string::npos);
+    VE_ASSERT(!f.entry("group_test.unknown"));
+    VE_ASSERT(session.execute("help group_test unknown").find("unknown command") != std::string::npos);
+    VE_ASSERT(!f.entry("group_test.unknown"));
+    f.data()->erase("group_test");
 }
 
 VE_TEST(terminal_resolves_shared_names_in_factory_order)
@@ -170,7 +265,7 @@ VE_TEST(terminal_foreground_command_honors_registered_loop)
             *command_thread = std::this_thread::get_id();
             return Result::ok();
         });
-    command_d->set("loop", Var::ptr(static_cast<Loop*>(&command_loop)));
+    command_d->set("_loop", Var::ptr(static_cast<Loop*>(&command_loop)));
 
     Data root("root");
     service::TerminalSession::Options options;
@@ -182,7 +277,7 @@ VE_TEST(terminal_foreground_command_honors_registered_loop)
     VE_ASSERT(*command_thread != std::thread::id{});
     VE_ASSERT(*command_thread != caller_thread);
 
-    command_d->remove("loop");
+    command_d->remove("_loop");
     command_loop.stop();
 }
 
@@ -221,7 +316,7 @@ VE_TEST(terminal_async_syntax_and_json_preserve_input)
         out->set("finished", true);
         return Result::ok();
     });
-    command_d->set("loop", Var::ptr(static_cast<Loop*>(&worker)));
+    command_d->set("_loop", Var::ptr(static_cast<Loop*>(&worker)));
     Data root;
     service::TerminalSession::Options options;
     options.prompt_color = false;
@@ -241,7 +336,7 @@ VE_TEST(terminal_async_syntax_and_json_preserve_input)
     VE_ASSERT_EQ(calls.load(), 2);
     VE_ASSERT_EQ(outputs.load(), 2);
     VE_ASSERT(correct_input.load());
-    command_d->remove("loop");
+    command_d->remove("_loop");
     worker.stop();
 }
 
@@ -257,7 +352,7 @@ VE_TEST(terminal_async_prefix_keeps_named_command_params)
         ++calls;
         return Result::ok();
     });
-    command_d->set("loop", Var::ptr(static_cast<Loop*>(&worker)));
+    command_d->set("_loop", Var::ptr(static_cast<Loop*>(&worker)));
     VE_ASSERT(command::factory().mount("_test.terminal.named.instruction",
         schema::toAsset<schema::JsonS>(R"({"input_schema":{
         "type":"object","properties":{"name":{"type":"string"},"value":{"type":"integer"}}
@@ -269,7 +364,7 @@ VE_TEST(terminal_async_prefix_keeps_named_command_params)
     session.waitAsync();
     VE_ASSERT_EQ(calls.load(), 2);
     VE_ASSERT(correct.load());
-    command_d->remove("loop");
+    command_d->remove("_loop");
     worker.stop();
 }
 

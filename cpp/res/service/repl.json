@@ -1,4 +1,10 @@
 {
+  "nav":     { "instruction": { "description": "Navigate the node tree." } },
+  "inspect": { "instruction": { "description": "Inspect node values and schemas." } },
+  "mutate":  { "instruction": { "description": "Create, edit and reorder nodes." } },
+  "session": { "instruction": { "description": "Manage the terminal session. Use async <command> to submit work in the background." } },
+  "general": { "instruction": { "description": "Standalone commands." } },
+
   "cd": {
     "instruction": {
       "description": "Change current node.",
@@ -304,14 +310,14 @@
 
   "help": {
     "instruction": {
-      "description": "Show command help. Use --json for structured output.",
+      "description": "List command groups or show help for a group or command.",
       "category": "session",
-      "usage": "help [command] [--json]",
+      "usage": "help [group | command] [--json]",
       "input_schema": {
         "type": "object",
         "properties": {
-          "command": { "type": "string",  "description": "command name for detailed help" },
-          "json":    { "type": "boolean", "description": "output as JSON (AI-friendly)" }
+          "command": { "type": "string",  "description": "group or command path, with spaces between levels" },
+          "json":    { "type": "boolean", "description": "return structured help, or the full command list without a topic" }
         },
         "required": []
       }

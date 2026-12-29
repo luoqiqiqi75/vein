@@ -211,7 +211,7 @@ def test_command_prefix_and_remote_lookup():
     assert not registry.has("a")
     assert root.find("ve/factory/cmd/a").get() is None
     assert root.find("ve/factory/cmd/a/b") is child
-    assert root.find("ve/factory/cmd/a/instruction") is None
+    assert root.find("ve/factory/cmd/a/_instruction") is None
     assert (asyncio.run(registry.run("a.b"))).data == 1
     registry.unreg("a.b")
     assert root.find("ve/factory/cmd/a") is None
@@ -230,6 +230,9 @@ def test_command_prefix_and_remote_lookup():
     registry._set_remote_fallback("first", first)
     registry._set_remote_fallback("second", second)
     ve.register_builtins(registry)
+    registry._reg_remote({"name": "search"}, "first", first)
+    assert registry.keys(local_only=True) == ["search"]
+    assert registry.keys() == ["search", "moved"]
     assert (asyncio.run(registry.run("search", pattern="a"))).code == 0
     assert not calls
     assert (asyncio.run(registry.run("moved"))).data == 12
@@ -360,7 +363,7 @@ def test_command_asset_instruction_overlay_and_unreg_isolation():
 
     # Register handler with no ad-hoc metadata: Asset instruction supplies fields, Data stays clean
     registry.reg("robot.move", lambda x=0: x)
-    assert root.find("ve/factory/cmd/robot/move/instruction") is None
+    assert root.find("ve/factory/cmd/robot/move/_instruction") is None
     meta1 = registry.describe("robot.move")
     assert meta1["description"] == "Static Asset description"
     assert meta1["usage"] == "robot.move <pose>"
@@ -369,7 +372,7 @@ def test_command_asset_instruction_overlay_and_unreg_isolation():
 
     # Ad-hoc reg description lives on Data and overlays on top of Asset without mutating Asset
     registry.reg("robot.move", lambda x=0: x, desc="Ad-hoc Data override")
-    assert root.find("ve/factory/cmd/robot/move/instruction/description").get() == "Ad-hoc Data override"
+    assert root.find("ve/factory/cmd/robot/move/_instruction/description").get() == "Ad-hoc Data override"
     assert assets.find("ve/factory/cmd/robot/move/instruction/description").get() == "Static Asset description"
     meta2 = registry.describe("robot.move")
     assert meta2["description"] == "Ad-hoc Data override"
@@ -382,6 +385,6 @@ def test_command_asset_instruction_overlay_and_unreg_isolation():
     assert assets.find("ve/factory/cmd/robot/move/instruction/description").get() == "Static Asset description"
 
     # Re-registering without ad-hoc opts sees untouched Asset instruction again
-    registry.reg("robot.move", lambda x=0: x)
+    registry.reg("robot.move", lambda x=0: x, desc="")
     assert registry.describe("robot.move")["description"] == "Static Asset description"
     assert registry.unmount() is True

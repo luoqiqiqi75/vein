@@ -261,21 +261,25 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     assert d().ls() == ["ve"]
     assert d("_ve", False) is None
     assert d("ve/factory/cmd/demo/ping").get() is ping
-    assert d("ve/factory/cmd/demo/ping/instruction/description").get() == "Ping command"
-    assert d("ve/factory/cmd/demo/ping/instruction/input_schema", False) is None
+    assert d("ve/factory/cmd/demo/ping/_instruction/description").get() == "Ping command"
+    assert d("ve/factory/cmd/demo/ping/_instruction/input_schema", False) is None
     assert (
         cmd.describe("demo.ping")["input_schema"]["properties"]["x"]["type"]
         == "integer"
     )
 
     # Live two-way truth: editing the Data node directly updates cmd.describe()!
-    d("ve/factory/cmd/demo/ping/instruction/description").set("Updated in Python Data tree")
+    d("ve/factory/cmd/demo/ping/_instruction/description").set("Updated in Python Data tree")
     assert cmd.describe("demo.ping")["description"] == "Updated in Python Data tree"
 
     version.reg("ve.core", 30000)
     assert d("ve/factory/version/ve/core").get() == 30000
     assert version.number("ve.core") == 30000
     assert version.check("ve.core", 30000) is True
+    d("ve/factory/version/ve/core").set(1.5)
+    assert version.number("ve/core") == 0
+    version.reg("//ve//core/", 42)
+    assert version.number("ve.core") == 42
 
     cmd.unreg("demo.ping")
     assert d("ve/factory/cmd/demo", False) is None

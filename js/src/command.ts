@@ -158,19 +158,21 @@ function setNestedPath(target: Record<string, unknown>, path: string, value: unk
 
 function writeInstruction(node: Data, opts: CommandRegOptions): void {
   const description = opts.description ?? opts.desc;
-  if (description !== undefined) node.update("instruction/description", description);
-  if (opts.usage !== undefined) node.update("instruction/usage", opts.usage);
+  if (description !== undefined) node.update("_instruction/description", description);
+  if (opts.usage !== undefined) node.update("_instruction/usage", opts.usage);
   if (opts.input_schema !== undefined) {
-    node.at("instruction/input_schema").fromNative(opts.input_schema, COPY_STRICT);
+    node.at("_instruction/input_schema").fromNative(opts.input_schema, COPY_STRICT);
   }
   if (opts.output_schema !== undefined) {
-    node.at("instruction/output_schema").fromNative(opts.output_schema, COPY_STRICT);
+    node.at("_instruction/output_schema").fromNative(opts.output_schema, COPY_STRICT);
   }
 }
 
 function* commandKeys(root: Data, prefix = ""): IterableIterator<string> {
   for (const { key: segment, data: node } of root.childEntries()) {
-    if (!prefix && node.name() === "_remote") continue;
+    const name = node.name();
+    if (!prefix && name === "_remote") continue;
+    if (name === "_instruction" || name === "_loop") continue;
     if (segment.includes(CMD_SEP)) continue;
     const key = prefix + segment;
     if (typeof node.get() === "function") yield key;
@@ -280,10 +282,15 @@ export class CommandRegistry {
     const options: CommandRegOptions = typeof opts === "string" ? { description: opts } : (opts ?? {});
     const node = this.root().at(CMD_ROOT).at(keyToPath(key));
     const existed = typeof node.get() === "function";
-    if (existed) node.erase("instruction");
+    if (existed) node.erase("_instruction");
     if (options.raw) node.set("_raw", true);
     else node.erase("_raw");
-    writeInstruction(node, options);
+    writeInstruction(node, {
+      description: (options.description ?? options.desc) || undefined,
+      usage: options.usage || undefined,
+      input_schema: options.input_schema,
+      output_schema: options.output_schema,
+    });
     node.set(fn);
     this.#notify(existed ? "update" : "reg", key);
     return this;
@@ -313,7 +320,7 @@ export class CommandRegistry {
     const node = this.#resolve(key, true)?.node;
     if (!node) return false;
     node.erase("_raw");
-    node.erase("instruction");
+    node.erase("_instruction");
     node.set(null);
     this.#prune(node);
     this.#notify("unreg", key);
@@ -337,7 +344,7 @@ export class CommandRegistry {
   #regRemote(meta: CommandMeta, origin: string, runner: _RemoteRunner): void {
     const node = this.#peer(origin).at(keyToPath(meta.name));
     const existed = typeof node.get() === "function";
-    node.erase("instruction");
+    node.erase("_instruction");
     writeInstruction(node, meta);
     node.set(runner);
     this.#notify(existed ? "update" : "reg", meta.name);
@@ -385,7 +392,7 @@ export class CommandRegistry {
         for (const key of commandKeys(peer)) keys.add(key);
       }
     }
-    return [...keys].filter(key => key.startsWith(prefix)).sort();
+    return [...keys].filter(key => key.startsWith(prefix));
   }
 
   describe(key: string): CommandMeta | null {
@@ -394,9 +401,9 @@ export class CommandRegistry {
     const { node, origin } = entry;
 
     const asset = this.#readAssetInstruction(key);
-    const instruction = node.child("instruction");
+    const instruction = node.child("_instruction");
     const description = instruction?.get("description") ?? asset?.description;
-    const usage = instruction?.get("usage") || asset?.usage;
+    const usage = instruction?.get("usage") ?? asset?.usage;
     const input = instruction?.child("input_schema")?.toNative() ?? asset?.input_schema;
     const output = instruction?.child("output_schema")?.toNative() ?? asset?.output_schema;
     const definitions = instruction?.child("definitions")?.toNative() ?? asset?.definitions;
@@ -481,11 +488,11 @@ export class CommandRegistry {
 /** Named version registry stored under `ve/factory/version/<key>` (aligned with C++ `ve::version`). */
 export const version = {
   reg(key: string, ver: number, rootGetter: () => Data = globalData.root): void {
-    rootGetter().at(`ve/factory/version/${keyToPath(key)}`).set(ver);
+    rootGetter().at(`ve/factory/version/${keyToPath(key)}`).set(Math.trunc(ver));
   },
   number(key: string, rootGetter: () => Data = globalData.root): number {
     const v = rootGetter().find(`ve/factory/version/${keyToPath(key)}`)?.get();
-    return typeof v === "number" ? v : 0;
+    return typeof v === "number" && Number.isInteger(v) ? v : 0;
   },
   check(key: string, minApi: number, rootGetter: () => Data = globalData.root): boolean {
     return this.number(key, rootGetter) >= minApi;

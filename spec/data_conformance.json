@@ -211,6 +211,35 @@
       ]
     },
     {
+      "id": "command_keys_follow_tree_order",
+      "description": "Keys follow the live tree in depth-first order, including after a reorder or replacement.",
+      "steps": [
+        { "op": "cmd_reg_echo", "name": "repo.push", "desc": "push", "multiplier": 1 },
+        { "op": "cmd_reg_echo", "name": "about", "desc": "about", "multiplier": 1 },
+        { "op": "cmd_reg_echo", "name": "//repo//add/", "desc": "add", "multiplier": 2 },
+        { "op": "cmd_reg_echo", "name": "repo", "desc": "repo", "multiplier": 1 },
+        { "op": "cmd_expect_keys", "expected": ["repo", "repo.push", "repo.add", "about"] },
+        { "op": "reorder_move", "path": "ve/factory/cmd/repo", "from": 0, "to": 1, "expect_changed": true },
+        { "op": "cmd_reg_echo", "name": "repo.add", "desc": "replace", "multiplier": 3 },
+        { "op": "cmd_expect_keys", "expected": ["repo", "repo.add", "repo.push", "about"] },
+        { "op": "cmd_run", "name": "repo/add", "params": { "x": 5 }, "expect_ok": true, "expect_value": 15 }
+      ]
+    },
+    {
+      "id": "command_metadata_preserves_subcommands",
+      "description": "Replacing or unregistering a command preserves subcommands named instruction and loop.",
+      "steps": [
+        { "op": "cmd_reg_echo", "name": "task", "desc": "parent", "multiplier": 1 },
+        { "op": "cmd_reg_echo", "name": "task.instruction", "desc": "read", "multiplier": 2 },
+        { "op": "cmd_reg_echo", "name": "task.loop", "desc": "repeat", "multiplier": 3 },
+        { "op": "cmd_reg_echo", "name": "task", "desc": "updated", "multiplier": 4 },
+        { "op": "cmd_expect_keys", "expected": ["task", "task.instruction", "task.loop"] },
+        { "op": "cmd_unreg", "name": "task" },
+        { "op": "cmd_run", "name": "task.instruction", "params": { "x": 5 }, "expect_ok": true, "expect_value": 10 },
+        { "op": "cmd_run", "name": "task.loop", "params": { "x": 5 }, "expect_ok": true, "expect_value": 15 }
+      ]
+    },
+    {
       "id": "native_from_to_and_schema_bin_lossless",
       "description": "fromNative/toNative unifies scalar, list, and dict; dump() matches C++ debug text; schema bin preserves value+children losslessly.",
       "steps": [

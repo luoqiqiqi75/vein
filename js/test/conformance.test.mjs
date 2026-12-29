@@ -339,14 +339,14 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   assert.deepEqual(d().ls(), ["ve"]);
   assert.equal(d("_ve", false), null);
   assert.equal(d("ve/factory/cmd/demo/ping")?.get(), ping);
-  assert.equal(d("ve/factory/cmd/demo/ping/instruction/description")?.get(), "Ping command");
+  assert.equal(d("ve/factory/cmd/demo/ping/_instruction/description")?.get(), "Ping command");
   assert.equal(
-    d("ve/factory/cmd/demo/ping/instruction/input_schema/properties/x/type")?.get(),
+    d("ve/factory/cmd/demo/ping/_instruction/input_schema/properties/x/type")?.get(),
     "integer"
   );
 
   // Live two-way truth: editing the Data node directly updates cmd.describe()!
-  d("ve/factory/cmd/demo/ping/instruction/description").set("Updated via Data tree");
+  d("ve/factory/cmd/demo/ping/_instruction/description").set("Updated via Data tree");
   assert.equal(cmd.describe("demo.ping")?.description, "Updated via Data tree");
 
   version.reg("ve.core", 30000);
@@ -354,6 +354,10 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   assert.equal(version.number("ve.core"), 30000);
   assert.equal(version.check("ve.core", 30000), true);
   assert.equal(version.check("ve.core", 40000), false);
+  d("ve/factory/version/ve/core").set(1.5);
+  assert.equal(version.number("ve/core"), 0);
+  version.reg("//ve//core/", 42.5);
+  assert.equal(version.number("ve.core"), 42);
 
   cmd.unreg("demo.ping");
   assert.equal(d("ve/factory/cmd/demo", false), null);
@@ -584,7 +588,7 @@ test("unregistering a prefix preserves nested commands and remote lookup only re
   assert.equal(registry.has("a"), false);
   assert.equal(root.find("ve/factory/cmd/a").get(), null);
   assert.equal(root.find("ve/factory/cmd/a/b"), child);
-  assert.equal(root.find("ve/factory/cmd/a/instruction"), null);
+  assert.equal(root.find("ve/factory/cmd/a/_instruction"), null);
   assert.equal((await registry.run("a.b")).data, 1);
   registry.unreg("a.b");
   assert.equal(root.find("ve/factory/cmd/a"), null);
@@ -601,6 +605,9 @@ test("unregistering a prefix preserves nested commands and remote lookup only re
     return Result.ok(12);
   });
   ve.registerBuiltins(registry);
+  _regRemoteCommand(registry, { name: "search" }, "first", first);
+  assert.deepEqual(registry.keys("", true), ["search"]);
+  assert.deepEqual(registry.keys(), ["search", "moved"]);
   assert.equal((await registry.run("search", { pattern: "a" })).code, 0);
   assert.deepEqual(calls, []);
   assert.equal((await registry.run("moved")).data, 12);
@@ -778,7 +785,7 @@ test("CommandRegistry Asset instruction mount, $ref expansion, Data overlay & un
 
   // Register handler with no ad-hoc metadata: Asset instruction supplies all fields, Data stays clean
   registry.reg("robot.move", () => "ok");
-  assert.equal(root.find("ve/factory/cmd/robot/move/instruction"), null);
+  assert.equal(root.find("ve/factory/cmd/robot/move/_instruction"), null);
   const meta1 = registry.describe("robot.move");
   assert.equal(meta1?.description, "Static Asset description");
   assert.equal(meta1?.usage, "robot.move <pose>");
@@ -787,7 +794,7 @@ test("CommandRegistry Asset instruction mount, $ref expansion, Data overlay & un
 
   // Ad-hoc reg description lives on Data and overlays on top of Asset without mutating Asset
   registry.reg("robot.move", () => "ok2", "Ad-hoc Data override");
-  assert.equal(root.find("ve/factory/cmd/robot/move/instruction/description")?.get(), "Ad-hoc Data override");
+  assert.equal(root.find("ve/factory/cmd/robot/move/_instruction/description")?.get(), "Ad-hoc Data override");
   assert.equal(assets.find("ve/factory/cmd/robot/move/instruction/description")?.get(), "Static Asset description");
   const meta2 = registry.describe("robot.move");
   assert.equal(meta2?.description, "Ad-hoc Data override");
@@ -800,7 +807,7 @@ test("CommandRegistry Asset instruction mount, $ref expansion, Data overlay & un
   assert.equal(assets.find("ve/factory/cmd/robot/move/instruction/description")?.get(), "Static Asset description");
 
   // Re-registering without ad-hoc opts immediately sees the untouched Asset instruction again
-  registry.reg("robot.move", () => "ok3");
+  registry.reg("robot.move", () => "ok3", "");
   assert.equal(registry.describe("robot.move")?.description, "Static Asset description");
   assert.equal(registry.unmount(), true);
 });

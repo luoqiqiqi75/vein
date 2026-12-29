@@ -14,6 +14,7 @@
 #include "ve/core/schema.h"
 #include "ve/core/res.h"
 #include "terminal_util.h"
+#include "../core/impl/factory_keys.h"
 
 #include <sstream>
 #include <iomanip>
@@ -1295,148 +1296,183 @@ static Result history(Data* ctx, Data* in, Data* out)
 
 // --- help ---
 
-struct HelpCategory {
-    const char* id;
-    const char* title;
+struct HelpPage {
+    struct Item {
+        const Factory* owner;
+        bool group;
+    };
+
+    const Factory* owner = nullptr;
+    std::map<std::string, Item> items;
 };
 
-static const HelpCategory kCategories[] = {
-    {"nav",     "Navigation"},
-    {"inspect", "Inspection"},
-    {"mutate",  "Mutation"},
-    {"session", "Session"},
-};
-
-static Result help(Data* ctx, Data* in, Data* out)
+static bool hasSubcommands(const Data* node)
 {
-    auto args = argvFromContext(ctx);
-    auto fl = parseFlags(args);
-    bool jsonMode = fl.has("json");
-    auto c = C::from(ctx);
-
-    std::string topic;
-    for (int pi = 0; ; ++pi) {
-        auto w = fl.pos(pi);
-        if (w.empty()) break;
-        if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
-        topic += w;
+    for (const auto& item : impl::factoryItems(node)) {
+        if (item.data->get().isCallable() || hasSubcommands(item.data)) return true;
     }
+    return false;
+}
 
-    const Factory& replF = factory::at("service/repl");
-    const Factory& cmdF  = command::factory();
-
-    // --- Single command help ---
+static HelpPage helpPage(const std::string& topic)
+{
+    HelpPage page;
+    const auto& repl = factory::at("service/repl");
+    const auto& cmd = command::factory();
     if (!topic.empty()) {
-        Data merged;
-        const Factory* owner = replF.has(topic) ? &replF : cmdF.has(topic) ? &cmdF : nullptr;
-        if (!owner) return Result::fail("unknown command: " + topic);
-        if (command::instruction(*owner, topic, &merged)) {
-            if (jsonMode) {
-                merged.set("name", topic);
-                setTextOut(out, schema::fromData<schema::JsonS>(&merged) + "\n");
-                return Result::ok();
+        page.owner = repl.has(topic) ? &repl : cmd.has(topic) ? &cmd : nullptr;
+        for (const auto* owner : {&repl, &cmd}) {
+            for (const auto& item : impl::factoryItems(owner->entry(topic))) {
+                const bool group = hasSubcommands(item.data);
+                if (!group && !item.data->get().isCallable()) continue;
+                if (!page.owner) page.owner = owner;
+                const auto key = topic + VE_FACTORY_KEY_SEP + item.key;
+                page.items.try_emplace(key, HelpPage::Item{owner, group});
             }
-
-            std::string rendered;
-            std::string desc = merged.get("description").toString();
-            rendered += c.bold + topic + c.reset;
-            if (!desc.empty()) rendered += " - " + desc;
-            rendered += "\n";
-
-            const Data* schema = merged.find("input_schema");
-            const Data* props = schema ? schema->find("properties") : nullptr;
-            const bool hasProps = props && !props->empty();
-            if (hasProps || !merged.get("usage").toString().empty())
-                rendered += "\n" + c.dim + "Usage:" + c.reset + " " + command::usage(merged, topic) + "\n";
-
-            if (hasProps) {
-                std::unordered_set<std::string> req;
-                if (const Data* r = schema->find("required"))
-                    for (const Data* ch : *r) req.insert(ch->get().toString());
-
-                rendered += "\n" + c.dim + "Parameters:" + c.reset + "\n";
-                for (const Data* p : *props) {
-                    std::string pname(p->name());
-                    std::string ptype = p->get("type").toString();
-                    std::string pdesc = p->get("description").toString();
-                    std::string pshort = p->get("short").toString();
-                    bool isReq = req.count(pname) > 0;
-
-                    rendered += "  ";
-                    if (!pshort.empty()) rendered += c.cyan + std::string("-") + pshort + c.reset + ", ";
-                    rendered += c.cyan + std::string("--") + pname + c.reset;
-                    if (!ptype.empty()) rendered += " " + c.dim + "(" + ptype + ")" + c.reset;
-                    if (isReq) rendered += " " + c.yellow + std::string("[required]") + c.reset;
-                    if (!pdesc.empty()) rendered += "  " + pdesc;
-                    rendered += "\n";
-                }
-            }
-
-            setTextOut(out, rendered);
-            return Result::ok();
         }
-
-        setTextOut(out, c.bold + topic + c.reset + "\n  " + c.dim + "(empty)" + c.reset + "\n");
-        return Result::ok();
+        if (page.owner || topic.find(VE_FACTORY_KEY_SEP) != std::string::npos) return page;
     }
 
-    // --- Full command listing ---
-    if (jsonMode) {
-        Data listing;
-        auto addCmds = [&](const Factory& f, const char* source) {
-            for (auto& key : f.keys()) {
-                Data* item = listing.at("commands")->append();
-                command::instruction(f, key, item);
-                item->set("name", key);
-                item->set("source", source);
+    // Standalone commands use help categories. Real paths take precedence.
+    for (const auto* owner : {&repl, &cmd}) {
+        for (const auto& item : impl::factoryItems(owner->data())) {
+            const auto& key = item.key;
+            if (owner == &repl && (key == "g" || key == "s")) continue;
+            if (owner == &cmd && repl.has(key)) continue;
+            if (hasSubcommands(item.data)) {
+                if (topic.empty()) page.items[key] = {owner, true};
+                continue;
             }
-        };
-        addCmds(replF, "repl");
-        addCmds(cmdF, "cmd");
-        setTextOut(out, schema::fromData<schema::JsonS>(&listing) + "\n");
+            if (!item.data->get().isCallable()) continue;
+            std::string category;
+            if (owner == &repl) {
+                Data instruction;
+                command::instruction(repl, key, &instruction);
+                category = instruction.get("category").toString();
+            }
+            if (category.empty()) category = "general";
+            if (topic.empty()) {
+                page.items.try_emplace(category, HelpPage::Item{&repl, true});
+            } else if (category == topic) {
+                page.owner = &repl;
+                page.items.emplace(key, HelpPage::Item{owner, false});
+            }
+        }
+    }
+    return page;
+}
+
+static std::string commandWords(std::string key)
+{
+    std::replace(key.begin(), key.end(), VE_FACTORY_KEY_SEP, ' ');
+    return key;
+}
+
+static std::string renderHelp(const std::string& topic, const Data& instruction,
+                              const HelpPage& page, const C& c)
+{
+    std::string text;
+    if (!topic.empty()) {
+        const auto title = commandWords(topic);
+        text = c.bold + title + c.reset;
+        const auto desc = instruction.get("description").toString();
+        if (!desc.empty()) text += " - " + desc;
+        text += "\n";
+
+        const auto* props = instruction.find("input_schema/properties");
+        const bool hasParams = props && !props->empty();
+        if (hasParams || !instruction.get("usage").toString().empty())
+            text += "\n" + c.dim + "Usage:" + c.reset + " " + command::usage(instruction, title) + "\n";
+
+        if (hasParams) {
+            std::unordered_set<std::string> required;
+            if (auto* r = instruction.find("input_schema/required"))
+                for (auto* ch : *r) required.insert(ch->getString());
+
+            text += "\n" + c.dim + "Parameters:" + c.reset + "\n";
+            for (auto* p : *props) {
+                const auto type = p->get("type").toString();
+                const auto description = p->get("description").toString();
+                const auto alias = p->get("short").toString();
+                text += "  ";
+                if (!alias.empty()) text += c.cyan + "-" + alias + c.reset + ", ";
+                text += c.cyan + "--" + p->name() + c.reset;
+                if (!type.empty()) text += " " + c.dim + "(" + type + ")" + c.reset;
+                if (required.count(p->name())) text += " " + c.yellow + "[required]" + c.reset;
+                if (!description.empty()) text += "  " + description;
+                text += "\n";
+            }
+        }
+        if (page.items.empty()) return text;
+        text += "\n";
+    }
+
+    text += c.bold + c.yellow + (topic.empty() ? "Command groups" : "Commands") + c.reset + "\n";
+    for (const auto& [key, item] : page.items) {
+        auto label = commandWords(key);
+        if (item.group && !topic.empty()) label += " ...";
+        auto desc = command::description(*item.owner, key);
+        auto lineEnd = desc.find_first_of("\r\n");
+        auto sentenceEnd = desc.find(". ");
+        if (sentenceEnd != std::string::npos) lineEnd = std::min(lineEnd, sentenceEnd + 1);
+        if (lineEnd != std::string::npos) desc.resize(lineEnd);
+        if (desc.empty() && item.group) desc = "Show subcommands with 'help " + commandWords(key) + "'.";
+        text += "  " + c.green + label + c.reset;
+        if (!desc.empty()) text += std::string(label.size() < 24 ? 24 - label.size() : 2, ' ') + desc;
+        text += "\n";
+    }
+    text += "\n" + c.dim + "Use 'help <group>' or 'help <command>' for details." + c.reset + "\n";
+    return text;
+}
+
+static Result help(Data* ctx, Data*, Data* out)
+{
+    const auto args = argvFromContext(ctx);
+    bool json = false;
+    std::string topic;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == "--json") { json = true; continue; }
+        if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
+        topic += args[i];
+    }
+
+    const auto& repl = factory::at("service/repl");
+    const auto& cmd = command::factory();
+    Data info;
+    // The machine-readable inventory retains all registered commands.
+    if (json && topic.empty()) {
+        for (const auto* owner : {&repl, &cmd}) {
+            for (const auto& key : owner->keys()) {
+                auto* item = info.at("commands")->append();
+                command::instruction(*owner, key, item);
+                item->set("name", key);
+                item->set("source", owner == &repl ? "repl" : "cmd");
+            }
+        }
+        setTextOut(out, schema::fromData<schema::JsonS>(&info) + "\n");
         return Result::ok();
     }
 
-    using Group = std::map<std::string, std::string>;
-    auto summary = [&](const std::string& key, const Data& instr) {
-        auto usage = command::usage(instr, key);
-        auto desc = instr.get("description").toString();
-        std::string line = "  " + c.green + usage + c.reset;
-        if (!desc.empty()) line += std::string(usage.size() < 30 ? 30 - usage.size() : 2, ' ') + desc;
-        return line + "\n";
-    };
-    std::string text;
-    auto emitGroup = [&](const std::string& title, const Group& group) {
-        if (group.empty()) return;
-        text += c.bold + c.yellow + "=== " + title + " ===" + c.reset + "\n";
-        for (const auto& entry : group) text += entry.second;
-        text += "\n";
-    };
-
-    std::map<std::string, Group> groups;
-    for (const auto& key : replF.keys()) {
-        if (key == "g" || key == "s") continue;
-        Data instr;
-        command::instruction(replF, key, &instr);
-        groups[instr.get("category").toString()][key] = summary(key, instr);
+    const auto page = helpPage(topic);
+    if (!topic.empty()) {
+        if (!page.owner) return Result::fail("unknown command: " + topic);
+        command::instruction(*page.owner, topic, &info);
     }
-    for (const auto& cat : kCategories) emitGroup(cat.title, groups[cat.id]);
-    emitGroup("Other", groups[""]);
 
-    std::map<std::string, Group> modules;
-    for (const auto& key : cmdF.keys()) {
-        Data instr;
-        command::instruction(cmdF, key, &instr);
-        auto dot = key.find(VE_FACTORY_KEY_SEP);
-        auto module = dot == std::string::npos ? std::string{} : key.substr(0, dot);
-        modules[module][key] = summary(key, instr);
+    if (json) {
+        info.set("name", topic);
+        for (const auto& [name, item] : page.items) {
+            auto* row = info.at("commands")->append();
+            row->set("name", name);
+            row->set("group", item.group);
+            row->set("callable", item.owner->has(name));
+            row->set("source", item.owner == &repl ? "repl" : "cmd");
+            row->set("description", command::description(*item.owner, name));
+        }
+        setTextOut(out, schema::fromData<schema::JsonS>(&info) + "\n");
+    } else {
+        setTextOut(out, renderHelp(topic, info, page, C::from(ctx)));
     }
-    for (const auto& [name, group] : modules)
-        emitGroup("User Commands :: " + (name.empty() ? std::string("general") : name), group);
-
-    text += c.dim + "Type 'help <command>' for details. Use --json for machine-readable output." + c.reset + "\n";
-    text += c.dim + "Use async <command> or a <command> to submit asynchronously." + c.reset + "\n";
-    setTextOut(out, text);
     return Result::ok();
 }
 
@@ -1627,20 +1663,36 @@ std::vector<std::string> TerminalSession::complete(const std::string& partial)
 
     std::vector<std::string> matches;
 
-    if (!pastCmd && typedPrefix.find(' ') == std::string::npos) {
-        for (auto& key : factory::at("service/repl").keys())
-            if (key.compare(0, typedPrefix.size(), typedPrefix) == 0)
-                matches.push_back(key);
-        for (auto* extra : {"quit", "exit"})
-            if (std::string(extra).compare(0, typedPrefix.size(), typedPrefix) == 0)
-                matches.push_back(extra);
+    if (pastCmd && tokens.front() == "help") {
+        auto query = typedPrefix.substr(tokens.front().size() + 1);
+        auto space = query.rfind(' ');
+        auto topic = space == std::string::npos ? std::string{} : query.substr(0, space);
+        std::replace(topic.begin(), topic.end(), ' ', VE_FACTORY_KEY_SEP);
+        const auto page = repl::helpPage(topic);
+        for (const auto& [key, item] : page.items) {
+            auto words = repl::commandWords(key);
+            if (words.compare(0, query.size(), query) == 0) matches.push_back("help " + words);
+        }
+        return matches;
     }
 
-    if (!pastCmd || match.owner == &command::factory()) {
-        for (const auto& key : command::factory().keys(' ')) {
-            if (key.compare(0, typedPrefix.size(), typedPrefix) != 0) continue;
-            matches.push_back(key.substr(0, key.find(' ', typedPrefix.size())));
+    const auto space = typedPrefix.rfind(' ');
+    const auto base = space == std::string::npos ? std::string{} : typedPrefix.substr(0, space + 1);
+    auto keyPrefix = base;
+    std::replace(keyPrefix.begin(), keyPrefix.end(), ' ', VE_FACTORY_KEY_SEP);
+    for (const auto* owner : {&factory::at("service/repl"), &command::factory()}) {
+        if (pastCmd && match.owner != owner) continue;
+        for (const auto& item : impl::factoryItems(owner->entry(keyPrefix))) {
+            auto candidate = base + item.key;
+            if (candidate.compare(0, typedPrefix.size(), typedPrefix) != 0) continue;
+            if (item.data->get().isCallable() || repl::hasSubcommands(item.data))
+                matches.push_back(std::move(candidate));
         }
+    }
+    if (base.empty()) {
+        for (const char* extra : {"quit", "exit"})
+            if (std::string(extra).compare(0, typedPrefix.size(), typedPrefix) == 0)
+                matches.push_back(extra);
     }
     if (pastCmd && matches.empty()) {
         const std::string prefix = endsWithSpace ? "" : tokens.back();

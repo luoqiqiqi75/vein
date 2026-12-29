@@ -130,7 +130,7 @@ VE_TEST(data_batch_failure_on_worker_returns_only_failed_output)
         VE_ASSERT_EQ(root.get("x").toInt(), 1);
     }
     worker.stop();
-    bound->remove("loop");
+    bound->remove("_loop");
 }
 
 VE_TEST(data_async_batch_dispatches_registered_and_default_loops)
@@ -146,7 +146,7 @@ VE_TEST(data_async_batch_dispatches_registered_and_default_loops)
         ++calls;
         return Result::ok();
     });
-    bound->set("loop", Var::ptr(static_cast<Loop*>(&worker)));
+    bound->set("_loop", Var::ptr(static_cast<Loop*>(&worker)));
     Data root;
     root.set("value", 123);
     auto session = std::make_shared<service::Session>(&root, &root);
@@ -171,7 +171,7 @@ VE_TEST(data_async_batch_dispatches_registered_and_default_loops)
     schema::JsonS::toData(&reply, finished.get());
     connection.stop();
     worker.stop();
-    bound->remove("loop");
+    bound->remove("_loop");
     VE_ASSERT_EQ(reply.get("code").toInt(-1), 0);
     VE_ASSERT_EQ(reply.find("data")->child(1)->get("value").toInt(), 123);
     VE_ASSERT_EQ(acknowledgements.load(), 1);
@@ -212,7 +212,7 @@ VE_TEST(data_foreground_batch_preserves_each_command_loop)
         out->set("value", 1);
         return Result::ok();
     });
-    bound->set("loop", Var::ptr(static_cast<Loop*>(&worker)));
+    bound->set("_loop", Var::ptr(static_cast<Loop*>(&worker)));
     command::reg("_test.node.batch_unbound", [&](Data*, Data*, Data* out) {
         if (loop::current() != &connection) wrong_loop = true;
         out->set("value", 2);
@@ -240,8 +240,8 @@ VE_TEST(data_foreground_batch_preserves_each_command_loop)
     schema::JsonS::toData(&reply, finished.get());
     connection.stop();
     worker.stop();
-    bound->remove("loop");
-    local->remove("loop");
+    bound->remove("_loop");
+    local->remove("_loop");
     VE_ASSERT(!wrong_loop.load());
     VE_ASSERT_EQ(reply.get("code").toInt(-1), 0);
     VE_ASSERT_EQ(reply.find("data")->count(), 4);

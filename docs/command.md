@@ -6,21 +6,46 @@
 
 ## Registry & Discovery (`/ve/factory/{name}` + `asset:/ve/factory/{name}`)
 
-All three runtimes discover commands by walking the current factory `Data` tree. A callable node is a command and can also have subcommands. Clearing the value of `job` leaves `job.run` available. Repeated siblings use the same keys as other Data nodes, such as `job.run#0` and `job.run#1`. Removing one sibling can change the other's key.
+All three runtimes discover local commands by walking the current factory `Data` tree. `keys()` follows depth-first tree order, so reordering a node changes the next listing. A callable node is a command and can also have subcommands. Clearing the value of `job` leaves `job.run` available. Repeated siblings use the same keys as other Data nodes, such as `job.run#0` and `job.run#1`. Removing one sibling can change the other's key.
 
 Within one factory, the most recent registration at a given path determines the active handler. Registering the same path again updates the existing node in place and replaces its command instruction overrides without reporting a name conflict.
 
 - **C++** registers a callable and optional target loop in `Data`. The key `robot.arm.move` maps to `/ve/factory/cmd/robot/arm/move`. Mount an immutable instruction shard in `Asset` with `Factory::mount(pack)` or `Factory::mount("plugin", pack)`. The [plugin example](../examples/plugin/job.cpp) mounts [job.json](../examples/plugin/res/job.json) under `job`.
-  - `Factory::entry(key)` looks up a node without creating it. `has(key)` checks whether its current value is callable. `keys()` returns callable descendants in depth-first tree order with the default separator. Use `keys('/')` for slash-separated paths. Registration and Asset lookup share the same key-to-path conversion.
+  - `Factory::entry(key)` looks up a node without creating it. `has(key)` checks whether its current value is callable. `keys()` returns full callable keys using the default separator. Use `keys('/')` for slash-separated paths. Registration and Asset lookup share the same key-to-path conversion.
   - `factory::at("cmd")` and `factory::at("/cmd/")` return the same `Factory&`. Like `Command` and `Module`, a `Factory` borrows its node through `DataRef`. Keep global factory roots alive and erase individual entries to unregister them.
   - Different factories can define the same command name independently. The terminal searches `service/repl` before `cmd` and selects the longest matching command in the first factory with a match. Direct `command::create(key)` calls use `cmd`. Node requests use `service/op` for the `op` field and `cmd` for the `cmd` field.
-  - `<key>/instruction/description` — one-line summary
-  - `<key>/instruction/usage` — optional CLI usage line (otherwise synthesized from `input_schema`)
-  - `<key>/instruction/input_schema` / `output_schema` — JSON Schema (local `$ref` such as `#/definitions/...` resolves strictly against the enclosing `Asset` shard root, isolating plugins from one another)
   - Use `command::reg(factory, key, fn)` for a specific factory. The default overload registers in `cmd`. Node operations and terminal commands use separate factories, `service/op` and `service/repl`.
-  - `command::instruction(factory, key, out)` loads the mounted instruction, resolves local schema references and copies the factory's `instruction` overrides over it. A command can supply all of its metadata through Data alone. Help, description, usage and CLI binding read the same definition.
-- **Python and JavaScript** store the local function on `ve/factory/cmd/<path>` and its metadata under `instruction`. Registries over the same root see the same commands. Replacing or erasing a node changes the next lookup and call. `get()` returns the function in process. Serialized values use `"<callable>"`, matching C++.
+  - `command::instruction(factory, key, out)` loads the mounted instruction, resolves local schema references within its Asset shard, and applies the Data overrides. Help, description, usage and CLI binding read the same definition.
+- **Python and JavaScript** store the local function on `ve/factory/cmd/<path>`. Registries over the same root see the same commands. Replacing or erasing a node changes the next lookup and call. `get()` returns the function in process. Serialized values use `"<callable>"`, matching C++.
 - All three servers expose `op: "commands"`, `op: "describe"` and HTTP `GET /cmd/<name>` for discovery. A C++ reader can use `command::withInstruction` to keep the Asset shard alive during a read.
+
+---
+
+## Command metadata
+
+The following paths are relative to the command or group in its factory. A description on the group itself works even when only the subcommands have handlers. See the group and command instructions in [job.json](../examples/plugin/res/job.json).
+
+| Tree | Path | Contents |
+| --- | --- | --- |
+| Asset | `instruction` | Static description, usage, input and output schemas |
+| Data | `_instruction` | Registration options, runtime overrides and metadata supplied by remote commands |
+| Data | `_loop` | Optional C++ target loop for dispatch |
+
+Registering a command with an omitted or empty description adds no description override. To change the description dynamically, write `_instruction/description` on that node. Removing the override restores the Asset value. Code that accesses these Data fields directly should migrate from `instruction` and `loop` to `_instruction` and `_loop`. The Asset format and the command protocol retain their existing field names.
+
+## Terminal help
+
+| Input | Output |
+| --- | --- |
+| `help` | One summary per top-level group |
+| `help job` | Group description and immediate subcommands |
+| `help job compute` or `help job.compute` | Command description, usage and parameters |
+| `help general` | Standalone commands |
+| `help nav`, `help inspect`, `help mutate`, `help session` | Built-in commands by category |
+| `help job --json` | Topic metadata and the next level of entries, with `callable` and `group` flags |
+| `help --json` | Full machine-readable inventory of registered commands |
+
+Help and completion read the current level of the factory tree. A group contains at least one callable command below it. A command with subcommands shows its own help followed by the next level. A real command path takes precedence over a help category of the same name.
 
 ---
 
@@ -79,7 +104,7 @@ Remote clients choose between two layers:
 - **`veservice`** (lightweight protocol client in JS/Python): stateless request/reply, throws native language errors on `code < 0`. Use `send` to inspect the complete envelope.
 - **`ve.rpc` / `NodeClient`** mirrors remote commands, syncs subscribed `Data` subtrees, mounts remote `Asset` shards, and returns a `Result` for command replies. Transport errors and timeouts can still raise exceptions.
 
-Each connection owns a branch under `ve/factory/cmd/_remote/<origin>`. Disconnecting removes that branch. The `origin` field in `describe(name)` identifies the active source. Local commands take priority and servers expose only local commands. A root pull or subscription keeps the receiving root’s `ve/` subtree, including on a named mount.
+Each connection owns a branch under `ve/factory/cmd/_remote/<origin>`. Disconnecting removes that branch. The `origin` field in `describe(name)` identifies the active source. JS and Python list local commands first, then append previously unseen names in peer order. Local commands take priority and servers expose only local commands. A root pull or subscription keeps the receiving root’s `ve/` subtree, including on a named mount.
 
 ### Request behavior
 
