@@ -44,6 +44,7 @@ All three languages share the same `Result` code convention:
   - `sync()` executes local steps directly. A step assigned to another loop has 30 seconds to start by default. `sync(caller, queueTimeoutMs)` changes this limit. An expired step is withdrawn. Once started, the step finishes before control returns because it may borrow the caller's data. The caller does not process unrelated events while waiting.
   - `async()` schedules the queue on the calling loop. A step bound to another loop returns control to the calling loop on completion. With no calling loop, unbound steps execute inline.
   - Both modes stop at the first non-success result. `cancel()` stops the queue after any in-flight step. `result()` reports the outcome and `errorData()` exposes the failed step's output until the next run. Keep externally supplied nodes alive through completion.
+  - `onStarted` and `onFinished` are one-shot callbacks. The pipeline is idle when it emits `FINISHED`, so a completion callback can add steps and start the next run. Read the previous result before restarting. All observers share the same pipeline state.
 
 ### Python & JavaScript (`py/ve/command.py`, `js/src/command.ts`)
 

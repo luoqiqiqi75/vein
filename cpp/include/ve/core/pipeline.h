@@ -51,7 +51,7 @@ public:
 
     template<StateSignal SS> void on(Object* observer, Callback cb, Loop* loop = nullptr)
     {
-        object()->connect<SS>(observer, [self = *this, cb = std::move(cb)] {
+        object()->once<SS>(observer, [self = *this, cb = std::move(cb)] {
             Pipeline pipe = self;
             cb(pipe);
         }, loop);

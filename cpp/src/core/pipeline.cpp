@@ -50,10 +50,9 @@ struct Pipeline::Private
     {
         if (state == STOPPING && result.isSuccess()) result = Result(CANCELED);
         commands.clear();
-        events.trigger<FINISHED>();
-        events.disconnectAll();
         procs.clear();
         state = IDLE;
+        events.trigger<FINISHED>();
     }
 };
 
