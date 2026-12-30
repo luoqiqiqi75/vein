@@ -142,7 +142,7 @@ The client reads input on a worker thread. Main-loop commands and timers continu
 
 ### Migrating configuration
 
-Group endpoints under `modules/ve/service/<service>` and then select `server` or `client`. Move static file mounts to `hosting/server/http/config/mounts`. Remove disabled node entries when migrating because the node service ignores `enable`. Migrate the former binary TCP listener to a node listener with `transport` set to `tcp` and `schema` set to `msgpack`. File commands read `modules/ve/core/config/file_io/data_root`. See the [reference configuration](../cpp/program/ve_full.json).
+Group endpoints under `modules/ve/service/<service>` and then select `server` or `client`. Move static file mounts to `hosting/server/http/config/mounts`. Remove disabled node entries when migrating because the node service ignores `enable`. Migrate the former binary TCP listener to a node listener with `transport` set to `tcp` and `schema` set to `msgpack`. File-access commands (`save`, `load`, REPL `schema -f`, and `asset mount`) all enforce `modules/ve/core/config/file_io/data_root` when configured. See the [reference configuration](../cpp/program/ve_full.json).
 
 ---
 

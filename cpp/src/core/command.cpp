@@ -136,41 +136,106 @@ static std::string buildUsageFromSchema(const std::string& key, const Data* sche
     return built;
 }
 
-static bool bindFromSchema(const Data* schema, const Strings& tokens, Data* in, std::string* err)
+static bool bindFromInstruction(const Data& instr, const Strings& tokens, Data* in, std::string* err)
 {
+    const Data* schema = instr.find("input_schema");
     const Data* props = schema ? schema->find("properties") : nullptr;
     if (!props) return true;
+    const Data* shorts = instr.find("short");
 
-    parse::Flags fl = parse::parseFlags(tokens, 0);
-
-    std::unordered_set<std::string> required;
-    if (const Data* req = schema->find("required"))
-        for (const Data* c : *req) required.insert(c->get().toString());
-
-    int posCursor = 0;
-    for (const Data* p : *props) {
-        std::string name(p->name());
-        Var::Type vt = schemaVarType(p->get("type").toString());
-
-        std::string raw;
-        bool have = false;
-        const auto shortName = p->get("short").toString();
-        const char alias = shortName.size() == 1 ? shortName.front() : 0;
-        if (fl.has(name, alias)) {
-            have = true;
-            raw = fl.get(name, alias);
-            if (vt == Var::BOOL && raw.empty()) raw = "true";
-        } else if (posCursor < fl.posCount()) {
-            have = true;
-            raw = fl.pos(posCursor++);
+    auto find_short = [&](char c) -> const Data* {
+        const std::string_view key(&c, 1);
+        if (shorts) {
+            if (const Data* mapped = shorts->find(key))
+                if (const Data* p = props->find(mapped->getString())) return p;
         }
-        if (have) in->set(name, parse::parseValueAs(raw, vt));
+        return props->find(key);
+    };
+
+    auto set_prop = [&](const Data* p, const std::string& raw) {
+        const std::string type_str = p->get("type").toString();
+        if (type_str == "array") {
+            const Var::Type item_type = schemaVarType(p->get("items/type").toString());
+            in->at(p->name())->append()->set(parse::parseValueAs(raw, item_type));
+            return;
+        }
+        const Var::Type vt = schemaVarType(type_str);
+        in->set(p->name(), parse::parseValueAs(vt == Var::BOOL && raw.empty() ? "true" : raw, vt));
+    };
+
+    auto takes_value = [&](const Data* p, size_t i) -> bool {
+        if (!p || i + 1 >= tokens.size() || p->get("type").toString() == "boolean") return false;
+        const auto& next = tokens[i + 1];
+        return next.empty() || next[0] != '-' || parse::isInt(next) || parse::isDouble(next);
+    };
+
+    Strings positional;
+    std::unordered_set<std::string> bound;
+    bool end_of_flags = false;
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        const auto& a = tokens[i];
+        if (end_of_flags) {
+            positional.push_back(a);
+            continue;
+        }
+        if (a == "--") {
+            end_of_flags = true;
+            continue;
+        }
+        if (a.size() > 2 && a[0] == '-' && a[1] == '-') {
+            const auto eq = a.find('=', 2);
+            const std::string key = (eq == std::string::npos) ? a.substr(2) : a.substr(2, eq - 2);
+            const Data* p = props->find(key);
+            std::string val;
+            if (eq != std::string::npos) val = a.substr(eq + 1);
+            else if (takes_value(p, i))  val = tokens[++i];
+            if (p) {
+                if (bound.insert(p->name()).second && p->get("type").toString() == "array")
+                    in->at(p->name())->clear();
+                set_prop(p, val);
+            }
+        } else if (a.size() > 1 && a[0] == '-' && !parse::isInt(a) && !parse::isDouble(a)) {
+            for (size_t j = 1; j < a.size(); ++j) {
+                const Data* p = find_short(a[j]);
+                std::string val;
+                if (j + 1 == a.size() && takes_value(p, i)) val = tokens[++i];
+                if (p) {
+                    if (bound.insert(p->name()).second && p->get("type").toString() == "array")
+                        in->at(p->name())->clear();
+                    set_prop(p, val);
+                }
+            }
+        } else {
+            positional.push_back(a);
+        }
     }
 
-    for (const auto& r : required) {
-        if (!in->find(r)) {
-            if (err) *err = "missing required argument: " + r;
-            return false;
+    size_t pos_cursor = 0;
+    for (const Data* p : *props) {
+        if (pos_cursor >= positional.size()) break;
+        const std::string type_str = p->get("type").toString();
+        if (type_str == "boolean") continue;
+        if (type_str == "array") {
+            if (bound.insert(p->name()).second) in->at(p->name())->clear();
+            while (pos_cursor < positional.size()) set_prop(p, positional[pos_cursor++]);
+            continue;
+        }
+        if (bound.count(p->name())) continue;
+        set_prop(p, positional[pos_cursor++]);
+    }
+
+    if (pos_cursor < positional.size()) {
+        if (err) *err = "too many arguments";
+        return false;
+    }
+
+    if (const Data* req = schema->find("required")) {
+        for (const Data* c : *req) {
+            const std::string r = c->get().toString();
+            if (!in->find(r)) {
+                if (err) *err = "missing required argument: " + r;
+                return false;
+            }
         }
     }
     return true;
@@ -232,7 +297,7 @@ bool bind(const Factory& f, const std::string& key, const Strings& tokens, Data*
 {
     Data instr;
     instruction(f, key, &instr);
-    return bindFromSchema(instr.find("input_schema"), tokens, in, err);
+    return bindFromInstruction(instr, tokens, in, err);
 }
 
 bool bindJson(const std::string& json, Data* in, std::string* err)

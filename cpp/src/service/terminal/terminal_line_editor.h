@@ -430,19 +430,17 @@ private:
         clearLine();
 
         std::string result = _session ? _session->execute(line) : std::string{};
-        if (!result.empty() && result[0] == '\x04') {
-            out.output = "bye\n";
-            prefixOutputIfControlled(out.output);
-            out.disconnect = true;
-            return out;
-        }
-
         if (!result.empty()) {
             out.output = std::move(result);
             if (out.output.back() != '\n') {
                 out.output.push_back('\n');
             }
             prefixOutputIfControlled(out.output);
+        }
+
+        if (_session && _session->shouldQuit()) {
+            out.disconnect = true;
+            return out;
         }
 
         out.prompt_on_new_line = true;

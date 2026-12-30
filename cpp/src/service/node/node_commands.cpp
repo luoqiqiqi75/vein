@@ -206,7 +206,8 @@ static Result subscribe(Data* ctx, Data* params, Data* data)
     if (!target) return Result::fail(ERR_NOT_FOUND, "not found: " + path);
     const int depth = params->get("depth").toInt(-1);
     const std::string target_path = target->path(r);
-    if (path != target_path && !ctx->find("batch")) ctx->set("path", target_path);
+    if (path != target_path && data->name() == "data" && data->parent())
+        data->parent()->set("path", target_path);
     target->disconnect(s);
     auto alive = s->aliveToken();
     std::weak_ptr<Loop> notify_loop = s->event_loop;
@@ -355,25 +356,22 @@ static Result prepareRequest(Pipeline& pipe)
 static void sendResult(Pipeline& pipe, const NodeReply& reply)
 {
     if (!reply) return;
-    auto* ctx = pipe.contextData();
+    const auto* ctx = pipe.contextData();
     const Result& result = pipe.result();
-    ctx->erase("op");
-    ctx->erase("cmd");
-    ctx->erase("batch");
-    ctx->erase("params");
-    ctx->erase("async");
-    ctx->erase("reply");
-    ctx->set("code", result.code());
-    if (!result.message().empty()) ctx->set("message", result.message());
+    Data response;
+    if (const auto* id = ctx->find("id")) response.at("id")->copy(id);
+    response.set("code", result.code());
+    if (!result.message().empty()) response.set("message", result.message());
 
     if (result.isError()) {
         const auto* detail = pipe.errorData();
         if (detail && (!detail->get().isNull() || schema::VarS::containerType(detail) != Var::NONE))
-            ctx->at("data")->copy(detail);
+            response.at("data")->copy(detail);
     } else {
-        ctx->insert(pipe.outputData()->take("data"));
+        if (auto* path = pipe.outputData()->take("path")) response.insert(path);
+        if (auto* out = pipe.outputData()->take("data")) response.insert(out);
     }
-    reply(*ctx);
+    reply(response);
 }
 
 Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session, NodeReply reply,
@@ -381,7 +379,6 @@ Result executeNodeRequest(Pipeline pipe, const std::shared_ptr<Session>& session
 {
     auto* ctx = pipe.contextData();
     ctx->set("_session", Var::ptr(session.get()));
-    ctx->erase("data");
     const auto prepared = prepareRequest(pipe);
     if (!prepared) {
         if (reply) {

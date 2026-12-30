@@ -93,11 +93,11 @@ struct NodeHttpServer::Private
     std::chrono::steady_clock::time_point startTime;
     ConnectionLoops<NodeConnection> connections{"node.http"};
 
-    void replyResult(const Result& r, Data* payload, transport::HttpResponse& rep)
+    void replyResult(const Result& r, transport::HttpResponse& rep)
     {
         Data proto_d;
-        convert::parse(r, proto_d);
-        proto_d.at("data")->copy(payload);
+        proto_d.set("code", r.code());
+        if (!r.message().empty()) proto_d.set("message", r.message());
         int status = r.isAccepted() ? HTTP_STATUS_ACCEPTED : HTTP_STATUS_OK;
         rep.fillText(protocol.encode(proto_d), status, protocol.contentType());
     }
@@ -185,7 +185,7 @@ struct NodeHttpServer::Private
                 return;
             }
             tar->copy(&tmp, method == HTTP_PUT ? Data::COPY_DEFAULT : Data::COPY_STRICT);
-            rep.fillJson("");
+            rep.fillText("", HTTP_STATUS_OK, "");
             return;
         }
         if (method == HTTP_DELETE && matchPrefix(path, "/data")) {
@@ -203,7 +203,7 @@ struct NodeHttpServer::Private
                 rep.fillJson("{\"error\":\"data not found\"}", HTTP_STATUS_NOT_FOUND);
                 return;
             }
-            rep.fillJson("");
+            rep.fillText("", HTTP_STATUS_OK, "");
             return;
         }
 
@@ -256,14 +256,14 @@ struct NodeHttpServer::Private
             else
                 pack = schema::toAsset<schema::JsonS>(body);
             if (!sv.empty() && pack && asset::mount(sv, std::move(pack)))
-                rep.fillJson("");
+                rep.fillText("", HTTP_STATUS_OK, "");
             else
                 rep.fillJson("{\"error\":\"invalid asset\"}", HTTP_STATUS_BAD_REQUEST);
             return;
         }
         if (method == HTTP_DELETE && matchPrefix(path, "/asset") && path.size() > 6) {
             auto sv = subPath(path, 6);
-            if (!sv.empty() && asset::unmount(sv)) rep.fillJson("");
+            if (!sv.empty() && asset::unmount(sv)) rep.fillText("", HTTP_STATUS_OK, "");
             else rep.fillJson("{\"error\":\"asset not found\"}", HTTP_STATUS_NOT_FOUND);
             return;
         }
@@ -282,7 +282,7 @@ struct NodeHttpServer::Private
             Pipeline pipe;
             pipe.contextData()->set("cmd", std::string(subPath(path, 8)));
             if (!req.body.empty() && !protocol.decode(pipe.contextData()->at("params"), req.body)) {
-                replyResult(Result::fail(ERR_INVALID, "bad request"), nullptr, rep);
+                replyResult(Result::fail(ERR_INVALID, "bad request"), rep);
                 return;
             }
             pipe.contextData()->set("async", queryFlag(req.query(), "async"));
@@ -294,7 +294,7 @@ struct NodeHttpServer::Private
         if (method == HTTP_POST && path == "/ve") {
             Pipeline pipe;
             if (!protocol.decode(pipe.contextData(), req.body)) {
-                replyResult(Result::fail(ERR_INVALID, protocol.binary() ? "invalid binary request" : "invalid JSON"), nullptr, rep);
+                replyResult(Result::fail(ERR_INVALID, protocol.binary() ? "invalid binary request" : "invalid JSON"), rep);
                 return;
             }
             execute(std::move(pipe), state->session, rep);

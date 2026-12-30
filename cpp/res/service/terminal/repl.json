@@ -87,13 +87,14 @@
       "description": "List children of a node.",
       "category": "inspect",
       "usage": "ls [path] [-t] [-l] [-n]",
+      "short": { "t": "tree", "l": "long", "n": "names" },
       "input_schema": {
         "type": "object",
         "properties": {
           "path":  { "type": "string",  "description": "target node (default: current)" },
-          "tree":  { "type": "boolean", "short": "t", "description": "dump full subtree" },
-          "long":  { "type": "boolean", "short": "l", "description": "detailed node info" },
-          "names": { "type": "boolean", "short": "n", "description": "child names only" }
+          "tree":  { "type": "boolean", "description": "dump full subtree" },
+          "long":  { "type": "boolean", "description": "detailed node info" },
+          "names": { "type": "boolean", "description": "child names only" }
         },
         "required": []
       }
@@ -105,11 +106,12 @@
       "description": "Read a node's value.",
       "category": "inspect",
       "usage": "get [path] [-t]",
+      "short": { "t": "type" },
       "input_schema": {
         "type": "object",
         "properties": {
           "path": { "type": "string",  "description": "target node (default: current)" },
-          "type": { "type": "boolean", "short": "t", "description": "show type only" }
+          "type": { "type": "boolean", "description": "show type only" }
         },
         "required": []
       }
@@ -121,13 +123,14 @@
       "description": "Set a node's value.",
       "category": "mutate",
       "usage": "set [path] [value] [--null] [--trigger/-t]",
+      "short": { "t": "trigger" },
       "input_schema": {
         "type": "object",
         "properties": {
           "path":    { "type": "string",  "description": "target node (default: current)" },
           "value":   { "type": "string",  "description": "value to set (auto-parsed)" },
           "null":    { "type": "boolean", "description": "clear value to null" },
-          "trigger": { "type": "boolean", "short": "t", "description": "fire DATA_CHANGED without changing value" }
+          "trigger": { "type": "boolean", "description": "fire DATA_CHANGED without changing value" }
         },
         "required": []
       }
@@ -139,13 +142,14 @@
       "description": "Create a node or append children.",
       "category": "mutate",
       "usage": "mk <path> | mk -n <name> [-o N] [-a] [--at IDX]",
+      "short": { "n": "name", "o": "overlap", "a": "anon" },
       "input_schema": {
         "type": "object",
         "properties": {
           "path":    { "type": "string",  "description": "node path to create" },
-          "name":    { "type": "string",  "short": "n", "description": "child name to append" },
-          "overlap": { "type": "integer", "short": "o", "description": "overlap count (default 0)" },
-          "anon":    { "type": "boolean", "short": "a", "description": "append anonymous child" },
+          "name":    { "type": "string",  "description": "child name to append" },
+          "overlap": { "type": "integer", "description": "overlap count (default 0)" },
+          "anon":    { "type": "boolean", "description": "append anonymous child" },
           "at":      { "type": "integer", "description": "insert at index" }
         },
         "required": []
@@ -158,15 +162,16 @@
       "description": "Remove a node or children.",
       "category": "mutate",
       "usage": "rm [path] | rm -i IDX | rm -n NAME [-o N] | rm --all NAME | rm -c",
+      "short": { "i": "index", "n": "name", "o": "overlap", "c": "clear" },
       "input_schema": {
         "type": "object",
         "properties": {
           "path":    { "type": "string",  "description": "child path to erase" },
-          "index":   { "type": "integer", "short": "i", "description": "remove child at index" },
-          "name":    { "type": "string",  "short": "n", "description": "remove child by name" },
-          "overlap": { "type": "integer", "short": "o", "description": "name overlap (default 0)" },
+          "index":   { "type": "integer", "description": "remove child at index" },
+          "name":    { "type": "string",  "description": "remove child by name" },
+          "overlap": { "type": "integer", "description": "name overlap (default 0)" },
           "all":     { "type": "string",  "description": "remove all children with name" },
-          "clear":   { "type": "boolean", "short": "c", "description": "clear all children" }
+          "clear":   { "type": "boolean", "description": "clear all children" }
         },
         "required": []
       }
@@ -195,12 +200,14 @@
       "description": "Reorder direct children of a node in-place (emits DATA_REORDERED).",
       "category": "mutate",
       "usage": "reorder [-p PATH] -f FROM -t TO | reorder [-p PATH] <key|idx>...",
+      "short": { "p": "path", "f": "from", "t": "to" },
       "input_schema": {
         "type": "object",
         "properties": {
-          "path": { "type": "string",  "short": "p", "description": "parent node path (default: current)" },
-          "from": { "type": "integer", "short": "f", "description": "source child index" },
-          "to":   { "type": "integer", "short": "t", "description": "target final child index" }
+          "order": { "type": "array",   "items": { "type": "string" }, "description": "target child keys or indices" },
+          "path":  { "type": "string",  "description": "parent node path (default: current)" },
+          "from":  { "type": "integer", "description": "source child index" },
+          "to":    { "type": "integer", "description": "target final child index" }
         },
         "required": []
       }
@@ -212,15 +219,16 @@
       "description": "Copy a subtree into another node.",
       "category": "mutate",
       "usage": "cp <src> [dest] [-r] [-u] [-I] [-R]",
+      "short": { "r": "remove", "u": "update", "I": "no-insert", "R": "no-replace" },
       "input_schema": {
         "type": "object",
         "properties": {
           "src":        { "type": "string",  "description": "source subtree" },
           "dest":       { "type": "string",  "description": "destination node (default: current)" },
-          "remove":     { "type": "boolean", "short": "r", "description": "drop keys absent in source" },
-          "update":     { "type": "boolean", "short": "u", "description": "write via update()" },
-          "no-insert":  { "type": "boolean", "short": "I", "description": "skip inserting new keys" },
-          "no-replace": { "type": "boolean", "short": "R", "description": "skip replacing existing values" }
+          "remove":     { "type": "boolean", "description": "drop keys absent in source" },
+          "update":     { "type": "boolean", "description": "write via update()" },
+          "no-insert":  { "type": "boolean", "description": "skip inserting new keys" },
+          "no-replace": { "type": "boolean", "description": "skip replacing existing values" }
         },
         "required": ["src"]
       }
@@ -232,14 +240,15 @@
       "description": "Import/export Data or Asset tree in various formats (json, xml, bin, md, dump).",
       "category": "inspect",
       "usage": "schema <format> [path] [-d depth] [-f file] [-i data]",
+      "short": { "d": "depth", "f": "file", "i": "input" },
       "input_schema": {
         "type": "object",
         "properties": {
           "format": { "type": "string",  "description": "serialization format" },
           "path":   { "type": "string",  "description": "target node or mount path (default: current)" },
-          "depth":  { "type": "integer", "short": "d", "description": "export node depth: 0 = own value, 1 = direct children, negative = unlimited" },
-          "file":   { "type": "string",  "short": "f", "description": "read from / write to file" },
-          "input":  { "type": "string",  "short": "i", "description": "input data to parse into node or mount as Asset (inline or with -f)" }
+          "depth":  { "type": "integer", "description": "export node depth: 0 = own value, 1 = direct children, negative = unlimited" },
+          "file":   { "type": "string",  "description": "read from / write to file" },
+          "input":  { "type": "string",  "description": "input data to parse into node or mount as Asset (inline or with -f)" }
         },
         "required": []
       }
@@ -249,8 +258,76 @@
   "asset": {
     "instruction": {
       "description": "Switch to read-only Asset mode or manage Asset mounts.",
-      "category": "session",
-      "usage": "asset [path | ls | mount <mp> <file> [fmt] | unmount <mp> | from <data> <mp> | to <asset> [data]]"
+      "usage": "asset [path]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "optional target asset path" }
+        },
+        "required": []
+      }
+    },
+    "ls": {
+      "instruction": {
+        "description": "List mounted Asset shards.",
+        "usage": "asset ls"
+      }
+    },
+    "mount": {
+      "instruction": {
+        "description": "Mount a file as a read-only Asset shard.",
+        "usage": "asset mount <mount_path> <file> [format]",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "mount_path": { "type": "string", "description": "target mount path" },
+            "file":       { "type": "string", "description": "source file path" },
+            "format":     { "type": "string", "description": "schema format (default inferred from extension or bin)" }
+          },
+          "required": ["mount_path", "file"]
+        }
+      }
+    },
+    "unmount": {
+      "instruction": {
+        "description": "Unmount a mounted Asset shard.",
+        "usage": "asset unmount <mount_path>",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "mount_path": { "type": "string", "description": "mount path to unmount" }
+          },
+          "required": ["mount_path"]
+        }
+      }
+    },
+    "from": {
+      "instruction": {
+        "description": "Freeze a Data subtree and mount it as an Asset shard.",
+        "usage": "asset from <data_path> <mount_path>",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "data_path":  { "type": "string", "description": "source Data node path" },
+            "mount_path": { "type": "string", "description": "target Asset mount path" }
+          },
+          "required": ["data_path", "mount_path"]
+        }
+      }
+    },
+    "to": {
+      "instruction": {
+        "description": "Copy an Asset subtree into a Data node.",
+        "usage": "asset to <asset_path> [data_path]",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "asset_path": { "type": "string", "description": "source Asset path" },
+            "data_path":  { "type": "string", "description": "destination Data path (default: current)" }
+          },
+          "required": ["asset_path"]
+        }
+      }
     }
   },
 
@@ -258,7 +335,14 @@
     "instruction": {
       "description": "Switch back to mutable Data mode (optionally jumping to a path).",
       "category": "session",
-      "usage": "data [path]"
+      "usage": "data [path]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "optional Data target path" }
+        },
+        "required": []
+      }
     }
   },
 
@@ -316,11 +400,45 @@
       "input_schema": {
         "type": "object",
         "properties": {
-          "command": { "type": "string",  "description": "group or command path, with spaces between levels" },
+          "command": { "type": "array", "items": { "type": "string" }, "description": "group or command path, with spaces between levels" },
           "json":    { "type": "boolean", "description": "return structured help, or the full command list without a topic" }
         },
         "required": []
       }
+    }
+  },
+
+  "quit": {
+    "instruction": {
+      "description": "Exit the terminal session.",
+      "category": "session",
+      "usage": "quit"
+    }
+  },
+
+  "exit": {
+    "instruction": {
+      "description": "Alias for quit.",
+      "category": "session",
+      "usage": "exit"
+    }
+  },
+
+  "g": {
+    "instruction": {
+      "description": "Alias for get.",
+      "usage": "g [path] [-t]",
+      "short": { "t": "type" },
+      "input_schema": { "$ref": "#/get/instruction/input_schema" }
+    }
+  },
+
+  "s": {
+    "instruction": {
+      "description": "Alias for set.",
+      "usage": "s [path] [value] [--null] [--trigger/-t]",
+      "short": { "t": "trigger" },
+      "input_schema": { "$ref": "#/set/instruction/input_schema" }
     }
   }
 }

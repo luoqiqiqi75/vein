@@ -4,12 +4,12 @@
 #include "ve/core/schema.h"
 #include "ve/entry.h"
 #include "ve/service/rescue.h"
+#include "../util/file_io.h"
 #include "../util/session.h"
 #include "platform/os.h"
 
 #include <cstdio>
 #include <filesystem>
-#include <fstream>
 
 namespace ve {
 
@@ -125,17 +125,8 @@ bool matchStr(const SearchOpts& o, std::string_view s)
     return false;
 }
 
-// Read named fields only. When called from network with `in.args` positional
-// tokens, we first defer to command::bind — same schema-driven flag+positional
-// mapping the REPL uses, so both entrypoints share one parser.
 Result parseSearchOpts(Data* in, SearchOpts& o)
 {
-    if (Data* args = in->find("args")) {
-        Strings tokens;
-        for (auto* c : args->children()) tokens.push_back(c->getString());
-        command::bind(command::factory(), "search", tokens, in);
-    }
-
     o.pattern        = in->get("pattern").toString();
     o.root           = in->get("root").toString();
     o.case_sensitive = in->get("case_sensitive").toBool(false);
@@ -228,37 +219,6 @@ void fileOutput(Data* out, const std::string& file, const std::string& path,
     out->set("size", static_cast<int64_t>(size));
 }
 
-Result resolveDataFile(const std::string& raw_file, bool create_root, std::filesystem::path& out_path)
-{
-    namespace fs = std::filesystem;
-    const Data* dr = data::root()->find("ve/core/config/file_io/data_root");
-    const std::string data_root_str = dr ? dr->getString() : std::string{};
-    if (data_root_str.empty()) {
-        out_path = fs::u8path(raw_file);
-        return Result::ok();
-    }
-    const fs::path root_path = fs::u8path(platform::expandHome(data_root_str));
-    std::error_code ec;
-    if (create_root) fs::create_directories(root_path, ec);
-    const fs::path root_canon = fs::weakly_canonical(root_path, ec);
-    if (ec) return Result::fail("invalid data_root: " + data_root_str);
-
-    const fs::path req = fs::u8path(raw_file);
-    const fs::path full = req.is_absolute() ? req : (root_canon / req);
-    const fs::path canon = fs::weakly_canonical(full, ec);
-    if (ec) return Result::fail(service::ERR_INVALID, "invalid file path: " + raw_file);
-
-    auto r_it = root_canon.begin(), r_end = root_canon.end();
-    auto c_it = canon.begin(),      c_end = canon.end();
-    for (; r_it != r_end; ++r_it, ++c_it) {
-        if (c_it == c_end || *r_it != *c_it) {
-            return Result::fail(service::ERR_INVALID, "file path outside data_root");
-        }
-    }
-    out_path = canon;
-    return Result::ok();
-}
-
 } // namespace
 
 Result CoreModule::save(Data* ctx, Data* in, Data* out)
@@ -273,16 +233,9 @@ Result CoreModule::save(Data* ctx, Data* in, Data* out)
 
     std::string file, format;
     if (auto r = fileFormat(in, target->name(), file, format); r.isError()) return r;
-    std::filesystem::path dst;
-    if (auto r = resolveDataFile(file, true, dst); r.isError()) return r;
 
     const std::string data = schema::schemaFromData(format, target);
-    auto parent = dst.parent_path();
-    std::error_code ec;
-    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-    if (ec) return Result::fail("cannot create directory: " + parent.string() + ": " + ec.message());
-    std::string write_err;
-    if (!platform::writeFileAtomic(dst, data, write_err)) return Result::fail(write_err);
+    if (auto r = file_io::writeBytes(file, data); r.isError()) return r;
     fileOutput(out, file, target->path(root), format, data.size());
     return Result::ok();
 }
@@ -311,14 +264,9 @@ Result CoreModule::load(Data* ctx, Data* in, Data* out)
     }
     std::string file, format;
     if (auto r = fileFormat(in, name, file, format); r.isError()) return r;
-    std::filesystem::path src;
-    if (auto r = resolveDataFile(file, false, src); r.isError()) return r;
 
-    std::ifstream ifs(src, std::ios::binary);
-    if (!ifs) return Result::fail("cannot read: " + file);
-    std::string data((std::istreambuf_iterator<char>(ifs)),
-                      std::istreambuf_iterator<char>());
-    if (ifs.bad()) return Result::fail("cannot read: " + file);
+    std::string data;
+    if (auto r = file_io::readBytes(file, data); r.isError()) return r;
 
     if (!target) {
         auto slash = rel.rfind('/');
@@ -358,12 +306,6 @@ Result CoreModule::search(Data* ctx, Data* in, Data* out)
 
 Result CoreModule::loadPlugin(Data*, Data* in, Data* out)
 {
-    if (Data* args = in->find("args")) {
-        Strings tokens;
-        for (Data* token : args->children()) tokens.push_back(token->getString());
-        std::string error;
-        if (!command::bind(command::factory(), "plugin", tokens, in, &error)) return Result::fail(error);
-    }
     const std::string path = in->get("path").toString();
     const std::string name = in->get("name").toString();
     const std::string target = !path.empty() ? path : name;

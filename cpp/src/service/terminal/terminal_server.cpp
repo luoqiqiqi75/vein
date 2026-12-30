@@ -95,11 +95,9 @@ static bool decodeEscapedTcpKey(TcpDecodeState& state, uint8_t ch, TerminalKeyEv
 // Per-connection state: TerminalSession + line-editing buffer
 // ============================================================================
 
-struct ConnectionState {
+struct ConnectionState : ExecutionConnection {
     std::unique_ptr<TerminalSession> session;
     std::unique_ptr<TerminalLineEditor> editor;
-    std::unique_ptr<EventLoop> loop;
-    std::atomic<bool> connected{true};
     TcpDecodeState decode;
     bool server_controls_input = false;
     bool use_ansi = true;  // false for AI mode
@@ -124,10 +122,7 @@ struct TerminalReplServer::Private
 
     std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
     transport::TcpServer server{runtime->nextLoop()};
-    ConnectionLoopCleanup loopCleanup{"terminal.cleanup"};
-    std::mutex mtx;
-    std::unordered_map<std::size_t, std::shared_ptr<ConnectionState>> connections;
-    std::atomic<int> connCount{0};
+    ConnectionLoops<ConnectionState> connections{"terminal"};
 
     void send(const std::weak_ptr<ConnectionState>& weak_state,
               const std::weak_ptr<hv::SocketChannel>& weak_ch, std::string text,
@@ -136,27 +131,6 @@ struct TerminalReplServer::Private
         sendIfConnected(weak_state, [&] {
             server.send(weak_ch, std::move(text), disconnect);
         });
-    }
-
-    void retire(std::shared_ptr<ConnectionState> state)
-    {
-        if (!state || !state->connected.exchange(false, std::memory_order_acq_rel)) return;
-        loopCleanup.retire(std::move(state));
-    }
-
-    void stopConnections(bool wait)
-    {
-        std::vector<std::shared_ptr<ConnectionState>> states;
-        {
-            std::lock_guard<std::mutex> lock(mtx);
-            states.reserve(connections.size());
-            for (auto& [_, state] : connections) states.push_back(state);
-            connections.clear();
-        }
-        for (auto& state : states) retire(std::move(state));
-        if (!states.empty())
-            connCount.fetch_sub(static_cast<int>(states.size()), std::memory_order_relaxed);
-        if (wait) loopCleanup.drain();
     }
 };
 
@@ -197,11 +171,6 @@ bool TerminalReplServer::start()
             cs->session.get(),
             cs->server_controls_input ? TerminalLineEditor::Mode::CONTROLLED : TerminalLineEditor::Mode::COOKED
         );
-        cs->loop = std::make_unique<EventLoop>("terminal." + std::to_string(key));
-        if (!cs->loop->start()) {
-            ch->close(false);
-            return;
-        }
 
         std::string welcome;
         if (_p->options.banner) welcome += banner();
@@ -225,13 +194,11 @@ bool TerminalReplServer::start()
             });
         });
 
-        int count = 0;
-        {
-            std::lock_guard<std::mutex> lock(_p->mtx);
-            _p->connections[key] = std::move(cs);
-            count = _p->connCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!_p->connections.add(key, std::move(cs))) {
+            ch->close(false);
+            return;
         }
-        _p->node->set("runtime/connections", count);
+        _p->node->set("runtime/connections", _p->connections.count());
 
         if (!welcome.empty()) {
             ch->write(welcome.data(), static_cast<int>(welcome.size()));
@@ -239,13 +206,7 @@ bool TerminalReplServer::start()
     };
 
     _p->server.onMessage = [this](const hv::SocketChannelPtr& ch, std::string_view data) {
-        auto key = connectionKey(ch);
-        std::shared_ptr<ConnectionState> cs;
-        {
-            std::lock_guard<std::mutex> lock(_p->mtx);
-            auto it = _p->connections.find(key);
-            if (it != _p->connections.end()) cs = it->second;
-        }
+        auto cs = _p->connections.get(connectionKey(ch));
         if (!cs) return;
 
         std::weak_ptr<ConnectionState> weak_state = cs;
@@ -384,21 +345,8 @@ bool TerminalReplServer::start()
     };
 
     _p->server.onClose = [this](const hv::SocketChannelPtr& ch) {
-        auto key = connectionKey(ch);
-        std::shared_ptr<ConnectionState> state;
-        {
-            std::lock_guard<std::mutex> lock(_p->mtx);
-            auto it = _p->connections.find(key);
-            if (it != _p->connections.end()) {
-                state = std::move(it->second);
-                _p->connections.erase(it);
-            }
-        }
-        if (state) {
-            _p->retire(std::move(state));
-            const int count = _p->connCount.fetch_sub(1, std::memory_order_relaxed) - 1;
-            _p->node->set("runtime/connections", count);
-        }
+        _p->connections.remove(connectionKey(ch));
+        _p->node->set("runtime/connections", _p->connections.count());
     };
 
     return bindServer(_p->server, _p->node, _p->host, "TerminalReplServer", 100, true);
@@ -408,7 +356,7 @@ void TerminalReplServer::stop(bool wait)
 {
     const bool was_running = _p->server.isRunning();
     _p->server.stop();
-    _p->stopConnections(wait);
+    _p->connections.stop(wait);
     if (was_running) {
         _p->node->set("runtime/listening", false);
         _p->node->set("runtime/connections", 0);

@@ -125,7 +125,6 @@
                   "banner": true,
                   "title": true,
                   "prompt_color": true,
-                  "use_current": false,
                   "prompt_path_color": "\u001b[36m",
                   "prompt_symbol_color": "\u001b[32m",
                   "tcp": {
@@ -141,8 +140,7 @@
                   "root": "/",
                   "banner": false,
                   "title": false,
-                  "prompt_color": false,
-                  "use_current": false
+                  "prompt_color": false
                 }
               }
             }

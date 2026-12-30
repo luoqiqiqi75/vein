@@ -3,12 +3,14 @@
 
 #include "ve_test.h"
 #include "../src/service/terminal/terminal_session.h"
+#include "../src/service/terminal/terminal_line_editor.h"
 
 #include <ve/core/command.h>
 #include <ve/core/factory.h>
 #include <ve/core/module.h>
 #include <ve/core/schema.h>
 
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -495,7 +497,10 @@ VE_TEST(terminal_asset_mode_switch_navigate_and_schema)
     VE_ASSERT(session.execute("mk cfg/new").find("read-only") != std::string::npos);
     VE_ASSERT(session.execute("rm cfg/port").find("read-only") != std::string::npos);
 
-    // Bridge helpers: asset from Data & asset to Data.
+    // Bridge helpers: asset subcommands (`asset from`, `asset to`, `asset ls`, `asset unmount`).
+    VE_ASSERT(session.complete("asset ") == Strings({"asset from", "asset ls", "asset mount", "asset to", "asset unmount"}));
+    VE_ASSERT(session.execute("help asset").find("asset mount") != std::string::npos);
+    VE_ASSERT(session.execute("asset ls").find("cfg") != std::string::npos);
     VE_ASSERT(session.execute("asset from /live frozen").find("mounted asset:/frozen") != std::string::npos);
     VE_ASSERT(session.execute("get frozen/x").find("42") != std::string::npos);
     VE_ASSERT(session.execute("asset to cfg /copied").find("/copied") != std::string::npos);
@@ -510,4 +515,89 @@ VE_TEST(terminal_asset_mode_switch_navigate_and_schema)
     asset::unmount("cfg");
     asset::unmount("docs/en");
     asset::unmount("frozen");
+}
+
+VE_TEST(terminal_repl_commands_bind_flags_aliases_quit_and_sandbox)
+{
+    namespace fs = std::filesystem;
+    Data root("root");
+    root.set("box/a", 1);
+    root.set("box/b", 2);
+    service::TerminalSession::Options options;
+    options.prompt_color = false;
+    service::TerminalSession session(&root, options);
+
+    // Boolean flag before positional works without stealing path; bundled short flags work via instruction/short.
+    VE_ASSERT(session.execute("ls -t /box").find("a") != std::string::npos);
+    VE_ASSERT(session.execute("ls -tl /box").find("a") != std::string::npos);
+    VE_ASSERT(session.execute("get -t /box/a").find("Int") != std::string::npos);
+    VE_ASSERT(session.execute("help ls").find("-t, --tree") != std::string::npos);
+    Data ls_help;
+    VE_ASSERT(schema::toData<schema::JsonS>(&ls_help, session.execute("help ls --json")));
+    VE_ASSERT_EQ(ls_help.get("short/t").toString(), std::string("tree"));
+    VE_ASSERT(!ls_help.find("input_schema/properties/tree/short"));
+    VE_ASSERT(session.execute("help --json nav").find("\"name\"") != std::string::npos);
+
+    // Aliases g / s bind via $ref input_schema + instruction/short.
+    VE_ASSERT(session.execute("g /box/a").find("1") != std::string::npos);
+    VE_ASSERT(session.execute("g -t /box/a").find("Int") != std::string::npos);
+    VE_ASSERT(session.execute("s /box/a 9").find("9") != std::string::npos);
+    VE_ASSERT_EQ(root.get("box/a").toInt(), 9);
+    VE_ASSERT(session.execute("rm -c /box").find("cleared 2") != std::string::npos);
+    VE_ASSERT(root.find("box")->empty());
+
+    // Negative index in reorder -f/-t and single-arg set.
+    root.set("box/x", 10);
+    root.set("box/y", 20);
+    VE_ASSERT(session.execute("reorder -p /box -f 0 -t -1").find("reordered") != std::string::npos);
+    VE_ASSERT(root.find("box")->ls() == Strings({"y", "x"}));
+    VE_ASSERT_EQ(session.execute("cd /box/x"), std::string(""));
+    VE_ASSERT(session.execute("set 77").find("77") != std::string::npos);
+    VE_ASSERT_EQ(root.get("box/x").toInt(), 77);
+    VE_ASSERT_EQ(session.execute("cd .."), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("/box> "));
+    VE_ASSERT_EQ(session.execute("cd /"), std::string(""));
+    VE_ASSERT_EQ(session.prompt(), std::string("/> "));
+    VE_ASSERT(session.execute("ls /").find("box") != std::string::npos);
+
+    // schema and asset mount obey ve/core/config/file_io/data_root sandbox.
+    fs::path sandbox = fs::temp_directory_path() / ("ve_repl_sandbox_" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(sandbox);
+    Data* root_cfg = data::root()->at("ve/core/config/file_io/data_root");
+    const Var prev = root_cfg->get();
+    root_cfg->set(sandbox.generic_string());
+
+    VE_ASSERT(session.execute("schema json /box -f nested/box.json").find("saved to") != std::string::npos);
+    VE_ASSERT(fs::exists(sandbox / "nested" / "box.json"));
+    VE_ASSERT(session.execute("schema json /box -f ../escape.json").find("outside data_root") != std::string::npos);
+    VE_ASSERT(!fs::exists(sandbox.parent_path() / "escape.json"));
+    VE_ASSERT(session.execute("schema json /box -i -f ../escape.json").find("outside data_root") != std::string::npos);
+    VE_ASSERT(session.execute("asset mount ok nested/box.json json").find("mounted") != std::string::npos);
+    VE_ASSERT(session.execute("asset mount bad ../escape.json json").find("outside data_root") != std::string::npos);
+    VE_ASSERT(session.execute("asset mount badbin ../escape.bin bin").find("outside data_root") != std::string::npos);
+    asset::unmount("ok");
+
+    if (prev.isNull()) data::root()->erase("ve/core/config/file_io/data_root");
+    else root_cfg->set(prev);
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+
+    // Quit uses session state instead of "\x04" magic byte; "\x04" output does not disconnect.
+    command::reg("_test.ctrl_d_out", [](Data*, Data*, Data* out) {
+        out->set("val", std::string(1, '\x04'));
+        return Result::ok();
+    });
+    service::TerminalLineEditor editor(&session, service::TerminalLineEditor::Mode::COOKED);
+    for (char ch : std::string("_test.ctrl_d_out")) editor.appendCooked(ch);
+    auto non_quit = editor.onKey({service::TerminalKey::ENTER});
+    VE_ASSERT(!non_quit.disconnect && !session.shouldQuit());
+    command::factory().data()->erase("_test");
+
+    VE_ASSERT(!session.shouldQuit());
+    for (char ch : std::string("quit")) editor.appendCooked(ch);
+    auto quit_res = editor.onKey({service::TerminalKey::ENTER});
+    VE_ASSERT(quit_res.disconnect);
+    VE_ASSERT(session.shouldQuit());
+    VE_ASSERT_EQ(quit_res.output, std::string("bye\n"));
 }

@@ -202,8 +202,7 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
       return empty(res);
     }
     if (command) {
-      const params = payload && typeof payload === "object" ? payload : {args: payload};
-      payload = {cmd: path, params, async: flag("async")};
+      payload = {cmd: path, params: payload, async: flag("async")};
     }
     const reply = await hub.handleMessage(payload);
     json(res, reply, reply.accepted ? 202 : 200);

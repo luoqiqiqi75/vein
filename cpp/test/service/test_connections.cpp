@@ -248,14 +248,52 @@ class TestHttpClient
     http_parser          _parser{};
     http_parser_settings _settings{};
     std::string          _curBody;
+    std::string          _cur_field;
+    std::string          _cur_value;
+    std::string          _cur_content_type;
+    bool                 _in_value = false;
 public:
+    struct Response {
+        int status = 0;
+        std::string content_type;
+        std::string body;
+    };
     std::function<void(std::string_view)> onBody;
+    std::function<void(const Response&)> on_response;
 
     bool connect(uint16_t port)
     {
         http_parser_settings_init(&_settings);
         _settings.on_message_begin = [](http_parser* p) -> int {
-            static_cast<TestHttpClient*>(p->data)->_curBody.clear();
+            auto* self = static_cast<TestHttpClient*>(p->data);
+            self->_curBody.clear();
+            self->_cur_field.clear();
+            self->_cur_value.clear();
+            self->_cur_content_type.clear();
+            self->_in_value = false;
+            return 0;
+        };
+        _settings.on_header_field = [](http_parser* p, const char* at, size_t len) -> int {
+            auto* self = static_cast<TestHttpClient*>(p->data);
+            if (self->_in_value) {
+                if (transport::iequals(self->_cur_field, "Content-Type")) self->_cur_content_type = self->_cur_value;
+                self->_cur_field.clear();
+                self->_cur_value.clear();
+                self->_in_value = false;
+            }
+            self->_cur_field.append(at, len);
+            return 0;
+        };
+        _settings.on_header_value = [](http_parser* p, const char* at, size_t len) -> int {
+            auto* self = static_cast<TestHttpClient*>(p->data);
+            self->_in_value = true;
+            self->_cur_value.append(at, len);
+            return 0;
+        };
+        _settings.on_headers_complete = [](http_parser* p) -> int {
+            auto* self = static_cast<TestHttpClient*>(p->data);
+            if (self->_in_value && transport::iequals(self->_cur_field, "Content-Type"))
+                self->_cur_content_type = self->_cur_value;
             return 0;
         };
         _settings.on_body = [](http_parser* p, const char* at, size_t len) -> int {
@@ -264,6 +302,7 @@ public:
         };
         _settings.on_message_complete = [](http_parser* p) -> int {
             auto* self = static_cast<TestHttpClient*>(p->data);
+            if (self->on_response) self->on_response(Response{static_cast<int>(p->status_code), self->_cur_content_type, self->_curBody});
             if (self->onBody) self->onBody(self->_curBody);
             return 0;
         };
@@ -658,6 +697,58 @@ void checkHttpRoutes(uint16_t port, Gate& gate)
     peer.expect("_test.service.bound");
     peer.request("/command/get", "", HTTP_GET);
     peer.expect("\"name\": \"get\"");
+
+    // Write/delete routes return 200 with empty body and no application/json Content-Type;
+    // invalid JSON on /ve or /command does not inject "data": null.
+    {
+        TestHttpClient raw;
+        std::mutex resp_mtx;
+        std::condition_variable resp_cv;
+        std::vector<TestHttpClient::Response> responses;
+        raw.on_response = [&](const TestHttpClient::Response& r) {
+            std::lock_guard<std::mutex> lk(resp_mtx);
+            responses.push_back(r);
+            resp_cv.notify_all();
+        };
+        require(raw.connect(port), "raw HTTP client failed to connect");
+        auto next_response = [&](std::size_t expected) {
+            std::unique_lock<std::mutex> lk(resp_mtx);
+            require(resp_cv.wait_for(lk, 2s, [&] { return responses.size() >= expected; }), "missing HTTP response");
+            return responses[expected - 1];
+        };
+
+        raw.request("/data/http_empty_ct", R"({"v":1})", HTTP_PUT);
+        auto r1 = next_response(1);
+        require(r1.status == 200 && r1.body.empty() && r1.content_type.empty(),
+                "PUT /data must return empty 200 without Content-Type");
+
+        raw.request("/data/http_empty_ct", "", HTTP_DELETE);
+        auto r2 = next_response(2);
+        require(r2.status == 200 && r2.body.empty() && r2.content_type.empty(),
+                "DELETE /data must return empty 200 without Content-Type");
+
+        raw.request("/asset/http_empty_asset", R"({"v":1})", HTTP_PUT);
+        auto r3 = next_response(3);
+        require(r3.status == 200 && r3.body.empty() && r3.content_type.empty(),
+                "PUT /asset must return empty 200 without Content-Type");
+
+        raw.request("/asset/http_empty_asset", "", HTTP_DELETE);
+        auto r4 = next_response(4);
+        require(r4.status == 200 && r4.body.empty() && r4.content_type.empty(),
+                "DELETE /asset must return empty 200 without Content-Type");
+
+        raw.request("/ve", "{bad json", HTTP_POST);
+        auto r5 = next_response(5);
+        require(r5.status == 200 && r5.body.find("\"code\"") != std::string::npos
+                && r5.body.find("\"data\"") == std::string::npos,
+                "POST /ve invalid JSON must not inject data: null");
+
+        raw.request("/command/search", "{bad json", HTTP_POST);
+        auto r6 = next_response(6);
+        require(r6.status == 200 && r6.body.find("\"code\"") != std::string::npos
+                && r6.body.find("\"data\"") == std::string::npos,
+                "POST /command invalid JSON must not inject data: null");
+    }
 
     std::cout << "PASS HTTP routes" << std::endl;
 }

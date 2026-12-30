@@ -27,9 +27,15 @@ The following paths are relative to the command or group in its factory. A descr
 
 | Tree | Path | Contents |
 | --- | --- | --- |
-| Asset | `instruction` | Static description, usage, input and output schemas |
+| Asset | `instruction` | Static `description`, `usage`, optional CLI metadata (`short`, `category`), and pure JSON Schema `input_schema` / `output_schema` |
 | Data | `_instruction` | Registration options, runtime overrides and metadata supplied by remote commands |
 | Data | `_loop` | Optional C++ target loop for dispatch |
+
+Keep `input_schema` and `output_schema` **strictly standard JSON Schema** (`type`, `properties`, `required`, `items`, `enum`, `$ref`, etc.) with no non-standard extension keywords, so `describe` and `GET /cmd/<name>` can be consumed directly by AI tool-calling, MCP hosts, and strict schema validators. CLI-only metadata lives at the outer `instruction` level alongside `description` and `usage`:
+
+- `short`: optional object mapping single-letter POSIX short flags to property names in `input_schema/properties` (for example, `{"t": "tree", "l": "long"}`).
+- `category`: optional help-group label for standalone REPL commands; nested subcommand trees are grouped by their factory path and do not use `category`.
+- Model multi-operation commands as subcommand nodes in the factory tree (for example, `asset`, `asset.ls`, `asset.mount`, `asset.unmount`, `asset.from`, `asset.to`) rather than generic `action` + `args` parameter bags.
 
 Registering a command with an omitted or empty description adds no description override. To change the description dynamically, write `_instruction/description` on that node. Removing the override restores the Asset value. Code that accesses these Data fields directly should migrate from `instruction` and `loop` to `_instruction` and `_loop`. The Asset format and the command protocol retain their existing field names.
 
@@ -46,6 +52,14 @@ Registering a command with an omitted or empty description adds no description o
 | `help --json` | Full machine-readable inventory of registered commands |
 
 Help and completion read the current level of the factory tree. A group contains at least one callable command below it. A command with subcommands shows its own help followed by the next level. A real command path takes precedence over a help category of the same name.
+
+### Terminal CLI binding
+
+CLI token parsing happens strictly at the interactive terminal boundary (`command::bind` / `command::bindJson`) and never inside `Command::run()` or network transports. `instruction` and `input_schema` are optional metadata for discovery and CLI binding—never mandatory runtime gates.
+
+- **POSIX-style flags**: Supports `--name value`, `--name=value`, boolean flags (`--flag`), short flags (`-t`), bundled short flags (`-tl`, where a trailing non-boolean flag may take the next token), and `--` to end flag parsing. Negative numbers (`-1`, `-3.5`) are treated as values/positionals rather than flags. Short flags resolve through outer `instruction/short` with fallback to single-letter property names.
+- **Positional binding**: Positional tokens bind in `input_schema/properties` declaration order, skipping `boolean` properties (flag-only). An `array` property consumes remaining positional tokens (and repeated flags append to it). Extra unconsumed positionals or missing `required` properties fail binding before command dispatch.
+- **Structured JSON input**: For nested objects, arbitrary strings, or complex payloads, pass a JSON body directly after the command name (`<cmd> {...}`), which is bound via `command::bindJson`.
 
 ---
 
@@ -112,7 +126,9 @@ Each connection owns a branch under `ve/factory/cmd/_remote/<origin>`. Disconnec
 ### Request behavior
 
 - `set` writes a scalar or array as the node value. An object is merged by key with `COPY_DEFAULT`. Use `push` to import an array as child nodes or to select copy flags. In particular, `push` with `remove: true` also removes unmatched children.
-- Use an object for named command parameters or an array for positional arguments. Python expands the array as `fn(*args)`, JavaScript passes it to the handler as one array, and C++ exposes its elements as anonymous children of the input node. This applies to `POST /command/<name>` and to `params` inside a command envelope.
+- Use an object for named command parameters or an array for positional arguments. Python expands the array as `fn(*args)`, JavaScript passes it to the handler as one array, and C++ exposes its elements as anonymous children of the input node. This applies to `POST /command/<name>` and to `params` inside a command envelope (no legacy `{"args": ...}` wrapper).
+- Envelope replies are constructed from an explicit field whitelist (`id`, `code`, non-empty `message`, success `path`/`data`, error non-empty `data`)—servers never echo unrelated request fields or inject `"data": null` on errors.
+- HTTP write/delete routes (`PUT`, `POST`, `DELETE` on `/data/...` and `/asset/...`) return an empty `200 OK` body without a misleading `Content-Type: application/json` header.
 - A batch must be an array. Servers validate every operation and command name before execution or async acceptance. An empty batch returns `data: []`. Execution stops at the first failure and returns that step's error and optional data. Earlier writes remain in effect. In Python and JavaScript, `NodeClient.batch` returns the results array on success and raises an exception with `code` and `data` on a negative reply.
 - WebSocket clients can wait for the final reply after `accepted: true`. HTTP returns only the acknowledgement for an async request. A timeout or lost connection can leave the outcome unknown. The Python HTTP client does not replay the POST.
 - To call the same C++ `BinTcpClient` synchronously from a callback, pass a running worker loop to `callAsync(request, callback, timeoutMs, &worker)` or `onNotify(callback, &worker)`. The default callback runs on the I/O thread that handles replies and timeouts. On that thread, chain `callAsync`. A synchronous `call` logs a warning and returns `false` before sending.

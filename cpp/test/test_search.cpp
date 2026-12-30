@@ -18,10 +18,12 @@ VE_SETUP(core_commands) {
     core->exeState<Module::INIT>();
 }
 
-static void runSearch(Data& root, Pipeline& pipe)
+static void runSearch(Data& root, Pipeline& pipe, Data& out)
 {
     auto session = std::make_shared<service::Session>(&root, &root);
-    service::executeNodeRequest(pipe, session, [](const Data&) {});
+    service::executeNodeRequest(pipe, session, [&](const Data& reply) {
+        out.copy(&reply, Data::COPY_STRICT);
+    });
 }
 
 VE_TEST(search_missing_pattern_returns_err_invalid) {
@@ -29,9 +31,10 @@ VE_TEST(search_missing_pattern_returns_err_invalid) {
 
     Pipeline pipe;
     pipe.contextData()->set("cmd", "search");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), int(service::ERR_INVALID));
+    VE_ASSERT_EQ(reply.get("code").toInt(0), int(service::ERR_INVALID));
 }
 
 VE_TEST(search_registered_and_empty_call_ok) {
@@ -40,9 +43,10 @@ VE_TEST(search_registered_and_empty_call_ok) {
     Pipeline pipe;
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "anything");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
+    VE_ASSERT_EQ(reply.get("code").toInt(-1), 0);
 }
 
 static Data* mkTree(Data& root)
@@ -62,16 +66,17 @@ VE_TEST(search_contains_matches_by_name) {
     Pipeline pipe;
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "config");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(-1), 0);
-    Data* matches = pipe.contextData()->find("data/matches");
+    VE_ASSERT_EQ(reply.get("code").toInt(-1), 0);
+    Data* matches = reply.find("data/matches");
     VE_ASSERT(matches != nullptr);
     // "config" (top-level) + "config/nested/config" (leaf)
     VE_ASSERT_EQ(matches->count(), 2);
     VE_ASSERT_EQ(matches->child(0)->getString(), std::string("config"));
     VE_ASSERT_EQ(matches->child(1)->getString(), std::string("config/nested/config"));
-    VE_ASSERT_EQ(pipe.contextData()->get("data/count").toInt(-1), 2);
+    VE_ASSERT_EQ(reply.get("data/count").toInt(-1), 2);
 }
 
 VE_TEST(search_paths_use_native_keys) {
@@ -87,9 +92,10 @@ VE_TEST(search_paths_use_native_keys) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "hit");
     pipe.contextData()->at("params")->set("mode", "exact");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("list/item#1/#1/hit"));
     VE_ASSERT_EQ(m->child(0)->getString(), root.find("list/item#1/#1/hit")->path(&root));
@@ -102,9 +108,10 @@ VE_TEST(search_contains_case_insensitive_by_default) {
     Pipeline pipe;
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "CONFIG");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 1);
 }
 
@@ -116,9 +123,10 @@ VE_TEST(search_root_narrowing) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "config");
     pipe.contextData()->at("params")->set("root", "logs");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 0);
 }
 
@@ -129,9 +137,10 @@ VE_TEST(search_root_not_found) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "x");
     pipe.contextData()->at("params")->set("root", "nope");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), int(service::ERR_NOT_FOUND));
+    VE_ASSERT_EQ(reply.get("code").toInt(0), int(service::ERR_NOT_FOUND));
 }
 
 VE_TEST(search_top_limits_results) {
@@ -142,9 +151,10 @@ VE_TEST(search_top_limits_results) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "hit");
     pipe.contextData()->at("params")->set("top", int64_t(3));
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 3);
 }
 
@@ -155,9 +165,10 @@ VE_TEST(search_top_zero_returns_err_invalid) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "x");
     pipe.contextData()->at("params")->set("top", int64_t(0));
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), int(service::ERR_INVALID));
+    VE_ASSERT_EQ(reply.get("code").toInt(0), int(service::ERR_INVALID));
 }
 
 VE_TEST(search_glob_wildcards) {
@@ -170,9 +181,10 @@ VE_TEST(search_glob_wildcards) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "*_port");
     pipe.contextData()->at("params")->set("mode", "glob");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 2);
 }
 
@@ -186,9 +198,10 @@ VE_TEST(search_glob_single_char) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "c?t");
     pipe.contextData()->at("params")->set("mode", "glob");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 2); // cat, cot; coat 长度不符
 }
 
@@ -201,9 +214,10 @@ VE_TEST(search_exact_matches_full_name) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "port");
     pipe.contextData()->at("params")->set("mode", "exact");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("port"));
 }
@@ -215,9 +229,10 @@ VE_TEST(search_unknown_mode_err_invalid) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "x");
     pipe.contextData()->at("params")->set("mode", "regex");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    VE_ASSERT_EQ(pipe.contextData()->get("code").toInt(0), int(service::ERR_INVALID));
+    VE_ASSERT_EQ(reply.get("code").toInt(0), int(service::ERR_INVALID));
 }
 
 VE_TEST(search_value_matches_string_values) {
@@ -230,9 +245,10 @@ VE_TEST(search_value_matches_string_values) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "localhost");
     pipe.contextData()->at("params")->set("target", "value");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 2);
 }
 
@@ -245,9 +261,10 @@ VE_TEST(search_value_skips_null_values) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "hello");
     pipe.contextData()->at("params")->set("target", "value");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("real"));
 }
@@ -261,103 +278,63 @@ VE_TEST(search_value_matches_numeric_toString) {
     pipe.contextData()->set("cmd", "search");
     pipe.contextData()->at("params")->set("pattern", "8080");
     pipe.contextData()->at("params")->set("target", "value");
-    runSearch(root, pipe);
+    Data reply;
+    runSearch(root, pipe, reply);
 
-    Data* m = pipe.contextData()->find("data/matches");
+    Data* m = reply.find("data/matches");
     VE_ASSERT(m && m->count() == 1);
 }
 
-VE_TEST(search_positional_pattern_only) {
+static Command runSearchTokens(Data& root, const Strings& tokens)
+{
+    service::Session session(&root, &root);
+    Command cmd = command::create("search");
+    cmd.contextData()->set("_session", Var::ptr(&session));
+    VE_ASSERT(command::bind(command::factory(), "search", tokens, cmd.inputData()));
+    cmd.run();
+    return cmd;
+}
+
+VE_TEST(search_cli_bind_positional_pattern_only) {
     Data root("root");
     root.at("configA")->set(int64_t(0));
     root.at("configB")->set(int64_t(0));
 
-    Pipeline pipe;
-    pipe.contextData()->set("cmd", "search");
-    Data* argv = pipe.contextData()->at("params")->at("args");
-    argv->append()->set(std::string("config"));
-    runSearch(root, pipe);
-
-    Data* m = pipe.contextData()->find("data/matches");
+    Command cmd = runSearchTokens(root, {"config"});
+    Data* m = cmd.outputData()->find("matches");
     VE_ASSERT(m && m->count() == 2);
 }
 
-VE_TEST(search_positional_with_root_and_flags) {
+VE_TEST(search_cli_bind_positional_with_root_and_flags) {
     Data root("root");
     root.at("logs/error_port")->set(std::string("localhost"));
     root.at("logs/error_other")->set(int64_t(1));
     root.at("other/x")->set(int64_t(1));
 
-    Pipeline pipe;
-    pipe.contextData()->set("cmd", "search");
-    Data* argv = pipe.contextData()->at("params")->at("args");
-    argv->append()->set(std::string("*_port"));
-    argv->append()->set(std::string("logs"));
-    argv->append()->set(std::string("--mode"));
-    argv->append()->set(std::string("glob"));
-    argv->append()->set(std::string("--top"));
-    argv->append()->set(std::string("5"));
-    runSearch(root, pipe);
-
-    Data* m = pipe.contextData()->find("data/matches");
+    Command cmd = runSearchTokens(root, {"*_port", "logs", "--mode", "glob", "--top", "5"});
+    Data* m = cmd.outputData()->find("matches");
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("error_port"));
 }
 
-VE_TEST(search_positional_case_sensitive_flag) {
+VE_TEST(search_cli_bind_case_sensitive_flag) {
     Data root("root");
     root.at("Config")->set(int64_t(0));
     root.at("config")->set(int64_t(0));
 
-    Pipeline pipe;
-    pipe.contextData()->set("cmd", "search");
-    Data* argv = pipe.contextData()->at("params")->at("args");
-    argv->append()->set(std::string("Config"));
-    argv->append()->set(std::string("")); // root 占位 = 用 session root
-    argv->append()->set(std::string("--case_sensitive"));
-    argv->append()->set(std::string("--mode"));
-    argv->append()->set(std::string("exact"));
-    runSearch(root, pipe);
-
-    Data* m = pipe.contextData()->find("data/matches");
+    Command cmd = runSearchTokens(root, {"--case_sensitive", "Config", "--mode", "exact"});
+    Data* m = cmd.outputData()->find("matches");
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("Config"));
 }
 
-// command::bind fills what tokens provide; named fields left untouched by
-// tokens survive. Here `top` is set on named and args carry only pattern,
-// so top stays at 5.
-VE_TEST(search_named_and_positional_compose) {
-    Data root("root");
-    for (int i = 0; i < 20; ++i) root.at("hit_" + std::to_string(i))->set(int64_t(i));
-
-    Pipeline pipe;
-    pipe.contextData()->set("cmd", "search");
-    Data* args_d = pipe.contextData()->at("params");
-    Data* argv = args_d->at("args");
-    argv->append()->set(std::string("hit"));    // positional pattern
-    args_d->set("top", int64_t(5));             // named top; args don't touch it
-
-    runSearch(root, pipe);
-    Data* m = pipe.contextData()->find("data/matches");
-    VE_ASSERT(m && m->count() == 5);
-}
-
-VE_TEST(search_target_value_via_named_flag) {
+VE_TEST(search_cli_bind_target_value_via_named_flag) {
     Data root("root");
     root.at("host")->set(std::string("localhost"));
     root.at("port")->set(int64_t(8080));
 
-    Pipeline pipe;
-    pipe.contextData()->set("cmd", "search");
-    Data* argv = pipe.contextData()->at("params")->at("args");
-    argv->append()->set(std::string("localhost"));
-    argv->append()->set(std::string("")); // root 占位
-    argv->append()->set(std::string("--target"));
-    argv->append()->set(std::string("value"));
-    runSearch(root, pipe);
-
-    Data* m = pipe.contextData()->find("data/matches");
+    Command cmd = runSearchTokens(root, {"localhost", "--target", "value"});
+    Data* m = cmd.outputData()->find("matches");
     VE_ASSERT(m && m->count() == 1);
     VE_ASSERT_EQ(m->child(0)->getString(), std::string("host"));
 }

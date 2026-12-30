@@ -24,7 +24,6 @@ public:
         bool banner = true;
         bool title = true;
         bool prompt_color = true;
-        bool use_current = true;
         std::string prompt_path_color = "\x1b[36m";
         std::string prompt_symbol_color = "\x1b[32m";
 
@@ -49,6 +48,9 @@ public:
     const std::string& assetPath() const;
     void setAssetMode(bool on);
     void setAssetPath(std::string path);
+
+    bool shouldQuit() const;
+    void requestQuit();
 
 private:
     struct Private;

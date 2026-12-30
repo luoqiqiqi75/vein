@@ -2,7 +2,6 @@
   "info": {
     "instruction": {
       "description": "Show ros summary (state, backend, discovery caches).",
-      "category": "info",
       "usage": "ros.info",
       "input_schema": { "type": "object", "properties": {}, "required": [] },
       "output_schema": {
@@ -22,7 +21,6 @@
   "env": {
     "instruction": {
       "description": "Show ROS environment variables.",
-      "category": "info",
       "usage": "ros.env",
       "input_schema": { "type": "object", "properties": {}, "required": [] }
     }
@@ -32,7 +30,6 @@
     "list": {
       "instruction": {
         "description": "List available ros backends.",
-        "category": "info",
         "usage": "ros.backend.list",
         "input_schema": { "type": "object", "properties": {}, "required": [] }
       }
@@ -40,7 +37,6 @@
     "info": {
       "instruction": {
         "description": "Show backend details (default: active backend).",
-        "category": "info",
         "usage": "ros.backend.info [key]",
         "input_schema": {
           "type": "object",
@@ -57,7 +53,6 @@
     "list": {
       "instruction": {
         "description": "List available ros message parsers.",
-        "category": "info",
         "usage": "ros.parser.list",
         "input_schema": { "type": "object", "properties": {}, "required": [] }
       }
@@ -68,12 +63,12 @@
     "list": {
       "instruction": {
         "description": "List ROS graph nodes.",
-        "category": "discovery",
         "usage": "ros.node.list [filter]",
+        "short": { "f": "filter" },
         "input_schema": {
           "type": "object",
           "properties": {
-            "filter": { "type": "string", "short": "f", "description": "substring filter on node name" }
+            "filter": { "type": "string", "description": "substring filter on node name" }
           },
           "required": []
         },
@@ -91,12 +86,12 @@
     "list": {
       "instruction": {
         "description": "List ROS topics.",
-        "category": "topic",
         "usage": "ros.topic.list [filter]",
+        "short": { "f": "filter" },
         "input_schema": {
           "type": "object",
           "properties": {
-            "filter": { "type": "string", "short": "f", "description": "substring filter on topic name" }
+            "filter": { "type": "string", "description": "substring filter on topic name" }
           },
           "required": []
         },
@@ -111,7 +106,6 @@
     "info": {
       "instruction": {
         "description": "Show topic details (types, publishers, subscribers).",
-        "category": "topic",
         "usage": "ros.topic.info <name>",
         "input_schema": {
           "type": "object",
@@ -125,7 +119,6 @@
     "subscribe": {
       "instruction": {
         "description": "Subscribe to a topic and mirror messages into the node tree.",
-        "category": "topic",
         "usage": "ros.topic.subscribe <name> <topic> [type] [target_node] [payload_format]",
         "input_schema": {
           "type": "object",
@@ -147,7 +140,6 @@
     "unsubscribe": {
       "instruction": {
         "description": "Remove a topic subscription.",
-        "category": "topic",
         "usage": "ros.topic.unsubscribe <name>",
         "input_schema": {
           "type": "object",
@@ -161,7 +153,6 @@
     "publish": {
       "instruction": {
         "description": "Publish a message to a topic.",
-        "category": "topic",
         "usage": "ros.topic.publish <topic> <payload> [type] [payload_format]",
         "input_schema": {
           "type": "object",
@@ -182,7 +173,6 @@
     "once": {
       "instruction": {
         "description": "Wait for one message on a topic.",
-        "category": "topic",
         "usage": "ros.topic.once <topic> [type] [payload_format] [timeout_ms]",
         "input_schema": {
           "type": "object",
@@ -207,12 +197,12 @@
     "list": {
       "instruction": {
         "description": "List ROS services.",
-        "category": "service",
         "usage": "ros.service.list [filter]",
+        "short": { "f": "filter" },
         "input_schema": {
           "type": "object",
           "properties": {
-            "filter": { "type": "string", "short": "f", "description": "substring filter on service name" }
+            "filter": { "type": "string", "description": "substring filter on service name" }
           },
           "required": []
         },
@@ -227,7 +217,6 @@
     "info": {
       "instruction": {
         "description": "Show service details (type, providers).",
-        "category": "service",
         "usage": "ros.service.info <name>",
         "input_schema": {
           "type": "object",
@@ -241,7 +230,6 @@
     "call": {
       "instruction": {
         "description": "Call a ROS service and return the response.",
-        "category": "service",
         "usage": "ros.service.call <service> <type> <request> [payload_format]",
         "input_schema": {
           "type": "object",
@@ -263,7 +251,6 @@
     "list": {
       "instruction": {
         "description": "List params. No node: list nodes. With node: params + values.",
-        "category": "param",
         "usage": "ros.param.list [node]",
         "input_schema": {
           "type": "object",
@@ -277,7 +264,6 @@
     "get": {
       "instruction": {
         "description": "Get one ROS parameter.",
-        "category": "param",
         "usage": "ros.param.get <node> <name>",
         "input_schema": {
           "type": "object",
@@ -292,7 +278,6 @@
     "set": {
       "instruction": {
         "description": "Set one ROS parameter.",
-        "category": "param",
         "usage": "ros.param.set <node> <name> <value>",
         "input_schema": {
           "type": "object",
@@ -311,7 +296,6 @@
     "refresh": {
       "instruction": {
         "description": "Refresh cached ROS node/topic/service/param lists.",
-        "category": "info",
         "usage": "ros.runtime.refresh",
         "input_schema": { "type": "object", "properties": {}, "required": [] }
       }

@@ -14,10 +14,10 @@
 #include "ve/core/schema.h"
 #include "ve/core/res.h"
 #include "../../util/factory_keys.h"
+#include "../../util/file_io.h"
 #include "../../util/parse.h"
 #include "../../util/preview.h"
 
-#include <fstream>
 #include <iomanip>
 #include <optional>
 
@@ -27,7 +27,6 @@ namespace service {
 using detail::nodeSummary;
 using detail::varPreview;
 using parse::isInt;
-using parse::parseFlags;
 
 // ============================================================================
 // Helpers
@@ -94,7 +93,8 @@ static bool extractJsonBody(const std::string& line, size_t commandWordCount,
                             std::string& body)
 {
     const size_t start = line.find_first_of("{[");
-    if (start == std::string::npos) return false;
+    if (start == std::string::npos || start == 0 ||
+        !std::isspace(static_cast<unsigned char>(line[start - 1]))) return false;
 
     const auto prefixTokens = split(line.substr(0, start));
     if (prefixTokens.size() != commandWordCount) return false;
@@ -236,26 +236,22 @@ static CommandMatch resolveCommand(const std::vector<std::string>& args)
 {
     for (const auto* owner : {&factory::at("service/repl"), &command::factory()}) {
         CommandMatch match;
+        Data* cur = owner->data();
         std::string key;
-        for (size_t i = 0; i < args.size(); ++i) {
+        for (size_t i = 0; i < args.size() && cur; ++i) {
+            if (args[i].empty() || args[i][0] == '.' || args[i].find(VE_NODE_PATH_SEP) != std::string::npos)
+                break;
+            const std::string seg = Data::normalize(args[i], VE_FACTORY_KEY_SEP);
+            if (seg.empty()) break;
+            cur = cur->find(seg);
+            if (!cur) break;
             if (i) key += VE_FACTORY_KEY_SEP;
             key += args[i];
-            Data* node = owner->entry(key);
-            if (!node) break;
-            if (node->get().isCallable()) match = {owner, node, i + 1, key};
+            if (cur->get().isCallable()) match = {owner, cur, i + 1, key};
         }
         if (match.entry) return match;
     }
     return {};
-}
-
-static void prepareContext(Data* ctx,
-                           const std::vector<std::string>& args)
-{
-    Data* argv = ctx->at("argv");
-    for (const auto& arg : args) {
-        argv->append()->set(arg);
-    }
 }
 
 static void updateCurrentFromOut(Data*& current, Data* out)
@@ -351,16 +347,6 @@ static Data* resolveNode(Data* root, Data* cur, const std::string& path)
     return path[0] == '/' ? root->cd(path.substr(1)) : cur->cd(path);
 }
 
-static std::vector<std::string> argvFromContext(Data* ctx)
-{
-    std::vector<std::string> args;
-    if (auto* argv = ctx->find("argv")) {
-        for (auto* arg : *argv)
-            args.push_back(arg->getString());
-    }
-    return args;
-}
-
 static void setCurrentOut(Data* out, Data* cur, Data* root)
 {
     out->at("current")->set(Var::ptr(cur));
@@ -410,9 +396,8 @@ namespace repl {
 static Result cd(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
-    auto args = argvFromContext(ctx);
-    if (args.size() < 2) return Result::fail("usage: cd <path>");
-    auto& path = args[1];
+    const std::string path = in->get("path").toString();
+    if (path.empty()) return Result::fail("usage: cd <path>");
     if (s->isAssetMode()) {
         std::string target = joinAssetPath(s->assetPath(), path);
         if (target.empty()) {
@@ -468,8 +453,7 @@ static Result root(Data* ctx, Data*, Data* out)
 static Result up(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
-    auto args = argvFromContext(ctx);
-    int n = (args.size() > 1 && isInt(args[1])) ? std::stoi(args[1]) : 1;
+    const int n = in->get("levels").toInt(1);
     if (s->isAssetMode()) {
         if (n <= 0) return Result::ok();
         if (s->assetPath().empty()) return Result::fail("cannot go up " + std::to_string(n) + " levels");
@@ -557,11 +541,11 @@ static Result next(Data* ctx, Data*, Data* out)
     return Result::ok();
 }
 
-static Result sibling(Data* ctx, Data*, Data* out)
+static Result sibling(Data* ctx, Data* in, Data* out)
 {
-    auto args = argvFromContext(ctx);
-    if (args.size() < 2) return Result::fail("usage: sibling <offset>");
-    const int off = std::stoi(args[1]);
+    const Var off_v = in->get("offset");
+    if (!off_v.isInt()) return Result::fail("usage: sibling <offset>");
+    const int off = off_v.toInt();
     if (auto result = tryStep(ctx, out, [off](auto* n) { return n->sibling(off); })) return *result;
     return Result::fail("no sibling at offset " + std::to_string(off));
 }
@@ -570,32 +554,32 @@ static Result ls(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    const int lp = f.posCount();
-    if (lp > 1) return Result::fail("usage: ls [path] [-t] [-l] [-n]");
+    const std::string path_str = in->get("path").toString();
+    const bool show_tree = in->get("tree").toBool(false);
+    const bool show_names = in->get("names").toBool(false);
+    const bool show_long = in->get("long").toBool(false);
 
     if (s->isAssetMode()) {
-        std::string target = (lp == 0) ? s->assetPath() : joinAssetPath(s->assetPath(), f.pos(0));
+        std::string target = path_str.empty() ? s->assetPath() : joinAssetPath(s->assetPath(), path_str);
         if (target.empty() && !asset::mounted("")) {
             setTextOut(out, formatAssetMountList(c));
             return Result::ok();
         }
         std::string text;
         bool found = asset::with(target, [&](Asset* t) {
-            if (f.has("tree", 't')) {
+            if (show_tree) {
                 text = t->dump(-1, 2, 2, s->useColor());
                 return;
             }
-            if (f.has("names", 'n')) {
+            if (show_names) {
                 auto names = t->childNames();
-                int anonCnt = 0;
-                for (auto* ch : *t) if (ch->name().empty()) ++anonCnt;
-                if (anonCnt > 0) text += "  " + c.dim + "(anon) x" + std::to_string(anonCnt) + c.reset + "\n";
+                int anon_cnt = 0;
+                for (auto* ch : *t) if (ch->name().empty()) ++anon_cnt;
+                if (anon_cnt > 0) text += "  " + c.dim + "(anon) x" + std::to_string(anon_cnt) + c.reset + "\n";
                 for (auto& nm : names) text += "  " + c.cyan + nm + c.reset + "\n";
                 return;
             }
-            if (f.has("long", 'l')) {
+            if (show_long) {
                 std::string nm = t->name().empty() ? "(anon)" : std::string(t->name());
                 text += "  " + c.dim + "name:" + c.reset + "      " + c.cyan + nm + c.reset + "\n";
                 text += "  " + c.dim + "path:" + c.reset + "      " + c.cyan + "asset:/" + target + c.reset + "\n";
@@ -626,27 +610,27 @@ static Result ls(Data* ctx, Data* in, Data* out)
             }
             text += "  " + c.dim + "(" + std::to_string(total) + " total)" + c.reset + "\n";
         });
-        if (!found) return Result::fail("asset not found: " + (lp == 0 ? ("asset:/" + target) : f.pos(0)));
+        if (!found) return Result::fail("asset not found: " + (path_str.empty() ? ("asset:/" + target) : path_str));
         setTextOut(out, text);
         return Result::ok();
     }
 
-    Data* t = (lp == 0) ? s->current : resolveNode(s->root, s->current, f.pos(0));
-    if (!t) return Result::fail("not found: " + f.pos(0));
+    Data* t = path_str.empty() ? s->current : resolveNode(s->root, s->current, path_str);
+    if (!t) return Result::fail("not found: " + path_str);
 
-    if (f.has("tree", 't')) {
-        setTextOut(out, t->dump(-1, 2, 2, sess(ctx)->useColor())); return Result::ok();
+    if (show_tree) {
+        setTextOut(out, t->dump(-1, 2, 2, s->useColor())); return Result::ok();
     }
-    if (f.has("names", 'n')) {
+    if (show_names) {
         std::string text;
         auto names = t->childNames();
-        int anonCnt = 0;
-        for (auto* ch : *t) if (ch->name().empty()) ++anonCnt;
-        if (anonCnt > 0) text += "  " + c.dim + "(anon) x" + std::to_string(anonCnt) + c.reset + "\n";
+        int anon_cnt = 0;
+        for (auto* ch : *t) if (ch->name().empty()) ++anon_cnt;
+        if (anon_cnt > 0) text += "  " + c.dim + "(anon) x" + std::to_string(anon_cnt) + c.reset + "\n";
         for (auto& nm : names) text += "  " + c.cyan + nm + c.reset + "\n";
         setTextOut(out, text); return Result::ok();
     }
-    if (f.has("long", 'l')) {
+    if (show_long) {
         std::string text;
         auto nm = t->name().empty() ? "(anon)" : t->name();
         text += "  " + c.dim + "name:" + c.reset + "      " + c.cyan + nm + c.reset + "\n";
@@ -685,17 +669,15 @@ static Result get(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    const int pc = f.posCount();
-    if (pc > 1) return Result::fail("usage: get [path] [-t]");
+    const std::string path_str = in->get("path").toString();
+    const bool show_type = in->get("type").toBool(false);
 
     if (s->isAssetMode()) {
-        std::string target = (pc == 0) ? s->assetPath() : joinAssetPath(s->assetPath(), f.pos(0));
+        std::string target = path_str.empty() ? s->assetPath() : joinAssetPath(s->assetPath(), path_str);
         std::string text;
         bool found = asset::with(target, [&](Asset* t) {
             const Var v = t->get();
-            if (f.has("type", 't')) {
+            if (show_type) {
                 text = c.yellow + std::string(Var::typeName(v.type())) + c.reset + "\n";
             } else if (v.isNull()) {
                 text = "(none)\n";
@@ -703,14 +685,14 @@ static Result get(Data* ctx, Data* in, Data* out)
                 text = c.green + varPreview(v, 256) + c.reset + "  " + c.dim + "(" + Var::typeName(v.type()) + ")" + c.reset + "\n";
             }
         });
-        if (!found) return Result::fail("asset not found: " + (pc == 0 ? ("asset:/" + target) : f.pos(0)));
+        if (!found) return Result::fail("asset not found: " + (path_str.empty() ? ("asset:/" + target) : path_str));
         setTextOut(out, text);
         return Result::ok();
     }
 
-    Data* t = (pc == 0) ? s->current : resolveNode(s->root, s->current, f.pos(0));
-    if (!t) return Result::fail("not found: " + f.pos(0));
-    if (f.has("type", 't')) {
+    Data* t = path_str.empty() ? s->current : resolveNode(s->root, s->current, path_str);
+    if (!t) return Result::fail("not found: " + path_str);
+    if (show_type) {
         setTextOut(out, c.yellow + std::string(Var::typeName(t->get().type())) + c.reset + "\n");
         return Result::ok();
     }
@@ -725,51 +707,43 @@ static Result set(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    const int pc = f.posCount();
+    const Data* path_node = in->find("path");
+    const Data* val_node = in->find("value");
 
-    if (f.has("null")) {
-        Data* t = nullptr;
-        if (pc == 0) t = s->current;
-        else if (pc == 1) {
-            t = resolveNode(s->root, s->current, f.pos(0));
-            if (!t) return Result::fail("not found: " + f.pos(0));
-        } else return Result::fail("usage: set [path] --null");
+    if (in->get("null").toBool(false)) {
+        if (val_node) return Result::fail("usage: set [path] --null");
+        Data* t = path_node ? resolveNode(s->root, s->current, path_node->getString()) : s->current;
+        if (!t) return Result::fail("not found: " + path_node->getString());
         t->set(Var());
         setTextOut(out, "value cleared\n");
         return Result::ok();
     }
 
-    if (f.has("trigger", 't')) {
-        Data* t = nullptr;
-        if (pc == 0) t = s->current;
-        else if (pc == 1) {
-            t = resolveNode(s->root, s->current, f.pos(0));
-            if (!t) return Result::fail("not found: " + f.pos(0));
-        } else return Result::fail("usage: set [path] --trigger");
+    if (in->get("trigger").toBool(false)) {
+        if (val_node) return Result::fail("usage: set [path] --trigger");
+        Data* t = path_node ? resolveNode(s->root, s->current, path_node->getString()) : s->current;
+        if (!t) return Result::fail("not found: " + path_node->getString());
         t->trigger();
         setTextOut(out, "triggered: " + c.cyan + nodeSummary(t) + c.reset + "\n");
         return Result::ok();
     }
 
-    Data* t = nullptr;
-    std::string valueRaw;
-    if (pc == 0) {
-        t = s->current;
-        valueRaw = "";
-    } else if (pc == 1) {
-        t = s->current;
-        valueRaw = f.pos(0);
-    } else if (pc == 2) {
-        t = resolveNode(s->root, s->current, f.pos(0));
-        if (!t) return Result::fail("not found: " + f.pos(0));
-        valueRaw = f.pos(1);
+    Data* t = s->current;
+    Var v;
+    if (val_node) {
+        if (path_node) {
+            t = resolveNode(s->root, s->current, path_node->getString());
+            if (!t) return Result::fail("not found: " + path_node->getString());
+        }
+        const Var raw = val_node->get();
+        v = raw.isString() ? parse::parseValue(raw.toString()) : raw;
+    } else if (path_node) {
+        const Var raw = path_node->get();
+        v = raw.isString() ? parse::parseValue(raw.toString()) : raw;
     } else {
-        return Result::fail("usage: set [path] [value] [--null] [--trigger/-t]");
+        v = parse::parseValue("");
     }
 
-    Var v = parse::parseValue(valueRaw);
     t->set(std::move(v));
     setTextOut(out, "set: " + c.green + varPreview(t->get()) + c.reset + "  " + c.dim + "(" + Var::typeName(t->get().type()) + ")" + c.reset + "\n");
     return Result::ok();
@@ -780,25 +754,23 @@ static Result mk(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    auto name = f.get("name", 'n');
-    if (!name.empty() || f.has("anon", 'a')) {
-        auto path = f.pos(0);
+    const std::string path = in->get("path").toString();
+    const std::string name = in->get("name").toString();
+    const bool anon = in->get("anon").toBool(false);
+    if (!name.empty() || anon) {
         auto* t = resolveNode(s->root, s->current, path);
         if (!t) return Result::fail("not found: " + path);
-        auto ovStr = f.get("overlap", 'o', "0");
-        int overlap = isInt(ovStr) ? std::stoi(ovStr) : 0;
-        auto atStr = f.get("at");
-        bool hasAt = f.has("at") && isInt(atStr);
-        if (f.has("anon", 'a')) {
+        const int overlap = in->get("overlap").toInt(0);
+        const Data* at_node = in->find("at");
+        const bool has_at = at_node && at_node->get().isInt();
+        if (anon) {
             auto* n = t->append(overlap);
             if (n) setTextOut(out, "appended " + std::to_string(1 + overlap) + " anon -> index: " + c.cyan + std::to_string(t->indexOf(n)) + c.reset + "\n");
             else return Result::fail("append failed");
             return Result::ok();
         }
-        if (hasAt) {
-            int idx = std::stoi(atStr);
+        if (has_at) {
+            const int idx = at_node->getInt();
             auto* ch = new Data(name);
             if (t->insert(ch, idx)) setTextOut(out, "inserted " + c.cyan + "'" + name + "'" + c.reset + " at [" + std::to_string(idx) + "]\n");
             else { delete ch; return Result::fail("insert failed"); }
@@ -809,12 +781,11 @@ static Result mk(Data* ctx, Data* in, Data* out)
         else return Result::fail("append failed");
         return Result::ok();
     }
-    auto path = f.pos(0);
     if (path.empty()) return Result::fail("usage: mk <path> | mk -n <name> [-o N] [-a] [--at IDX]");
     bool absolute = path[0] == '/';
     Data* base = absolute ? s->root : s->current;
-    std::string relPath = absolute ? path.substr(1) : path;
-    auto* n = base->at(relPath);
+    std::string rel_path = absolute ? path.substr(1) : path;
+    auto* n = base->at(rel_path);
     if (n) setTextOut(out, "created: " + c.cyan + "/" + n->path(s->root) + c.reset + "\n");
     else return Result::fail("create failed");
     return Result::ok();
@@ -825,67 +796,59 @@ static Result rm(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    auto path = f.pos(0);
-    if (path.empty()) path = f.get("clear", 'c');
+    const std::string path = in->get("path").toString();
     auto* t = resolveNode(s->root, s->current, path);
     if (!t) return Result::fail("not found: " + path);
-    auto resetCurrentIfDeleted = [&](Data* victim) {
+    auto reset_current_if_deleted = [&](Data* victim) {
         if (!victim) return;
         if (s->current == victim || victim->isAncestorOf(s->current)) {
             s->current = victim->parent() ? victim->parent() : s->root;
         }
     };
-    if (f.has("clear", 'c')) {
+    if (in->get("clear").toBool(false)) {
         if (t->isAncestorOf(s->current)) s->current = t;
         int n = t->count();
         t->clear();
         setTextOut(out, "cleared " + std::to_string(n) + " children\n");
         return Result::ok();
     }
-    if (f.has("index", 'i')) {
-        auto idxStr = f.get("index", 'i');
-        if (!isInt(idxStr)) return Result::fail("usage: rm -i <index>");
-        int idx = 0;
-        if (!Convert<int>::fromString(idxStr, idx)) return Result::fail("usage: rm -i <index>");
+    if (const Data* idx_node = in->find("index")) {
+        if (!idx_node->get().isInt()) return Result::fail("usage: rm -i <index>");
+        const int idx = idx_node->getInt();
         Data* victim = t->child(idx);
-        resetCurrentIfDeleted(victim);
+        reset_current_if_deleted(victim);
         if (t->remove(victim)) setTextOut(out, "removed " + c.dim + std::string("[") + std::to_string(idx) + "]" + c.reset + "\n");
         else return Result::fail("no child at index " + std::to_string(idx));
         return Result::ok();
     }
-    if (f.has("name", 'n')) {
-        auto nm = f.get("name", 'n');
+    if (in->find("name")) {
+        const std::string nm = in->get("name").toString();
         if (nm.empty()) return Result::fail("usage: rm -n <name> [-o N]");
-        auto ovStr = f.get("overlap", 'o', "0");
-        int overlap = 0;
-        if (isInt(ovStr)) Convert<int>::fromString(ovStr, overlap);
+        const int overlap = in->get("overlap").toInt(0);
         Data* victim = t->child(nm, overlap);
-        resetCurrentIfDeleted(victim);
+        reset_current_if_deleted(victim);
         if (t->remove(victim)) setTextOut(out, "removed " + c.cyan + std::string("'") + nm + "'" + c.reset + "\n");
         else return Result::fail("no child '" + nm + "' overlap " + std::to_string(overlap));
         return Result::ok();
     }
-    if (f.has("all")) {
-        auto nm = f.get("all");
+    if (in->find("all")) {
+        const std::string nm = in->get("all").toString();
         if (nm.empty()) return Result::fail("usage: rm --all <name>");
         int n = 0;
         for (Data* victim : t->children(nm)) {
-            resetCurrentIfDeleted(victim);
+            reset_current_if_deleted(victim);
             if (t->remove(victim)) ++n;
         }
         setTextOut(out, "removed " + std::to_string(n) + " children named " + c.cyan + "'" + nm + "'" + c.reset + "\n");
         return Result::ok();
     }
-    auto childPath = f.pos(0);
-    if (!childPath.empty()) {
-        bool absolute = childPath[0] == '/';
+    if (!path.empty()) {
+        bool absolute = path[0] == '/';
         Data* base = absolute ? s->root : s->current;
-        std::string relPath = absolute ? childPath.substr(1) : childPath;
-        Data* victim = base->find(relPath);
-        if (victim && victim != base) resetCurrentIfDeleted(victim);
-        if (base->erase(relPath)) setTextOut(out, "removed\n");
+        std::string rel_path = absolute ? path.substr(1) : path;
+        Data* victim = base->find(rel_path);
+        if (victim && victim != base) reset_current_if_deleted(victim);
+        if (base->erase(rel_path)) setTextOut(out, "removed\n");
         else return Result::fail("not found or is root");
         return Result::ok();
     }
@@ -897,20 +860,17 @@ static Result mv(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    auto srcPath = f.pos(0);
-    if (srcPath.empty()) return Result::fail("usage: mv <src> [dest] [--at INDEX]");
-    auto* src = resolveNode(s->root, s->current, srcPath);
-    if (!src) return Result::fail("not found: " + srcPath);
-    auto destPath = f.pos(1);
-    auto* dest = destPath.empty() ? s->current : resolveNode(s->root, s->current, destPath);
-    if (!dest) return Result::fail("dest not found: " + destPath);
+    const std::string src_path = in->get("src").toString();
+    if (src_path.empty()) return Result::fail("usage: mv <src> [dest] [--at INDEX]");
+    auto* src = resolveNode(s->root, s->current, src_path);
+    if (!src) return Result::fail("not found: " + src_path);
+    const std::string dest_path = in->get("dest").toString();
+    auto* dest = dest_path.empty() ? s->current : resolveNode(s->root, s->current, dest_path);
+    if (!dest) return Result::fail("dest not found: " + dest_path);
     if (src == dest || src->isAncestorOf(dest)) return Result::fail("cannot move node into itself or its descendant");
-    auto atStr = f.get("at");
-    if (f.has("at") && isInt(atStr)) {
-        int idx = 0;
-        if (!Convert<int>::fromString(atStr, idx)) return Result::fail("invalid index");
+    if (const Data* at_node = in->find("at")) {
+        if (!at_node->get().isInt()) return Result::fail("invalid index");
+        const int idx = at_node->getInt();
         if (dest->insert(src, idx)) setTextOut(out, "moved to [" + std::to_string(idx) + "] " + c.cyan + src->path(s->root) + c.reset + "\n");
         else return Result::fail("insert failed");
         return Result::ok();
@@ -920,27 +880,23 @@ static Result mv(Data* ctx, Data* in, Data* out)
     return Result::ok();
 }
 
-static Result reorder(Data* ctx, Data*, Data* out)
+static Result reorder(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    auto pathStr = f.get("path", 'p');
-    Data* target = pathStr.empty() ? s->current : resolveNode(s->root, s->current, pathStr);
-    if (!target) return Result::fail("not found: " + pathStr);
+    const std::string path_str = in->get("path").toString();
+    Data* target = path_str.empty() ? s->current : resolveNode(s->root, s->current, path_str);
+    if (!target) return Result::fail("not found: " + path_str);
 
-    const bool hasFrom = f.has("from", 'f');
-    const bool hasTo   = f.has("to", 't');
-    if (hasFrom || hasTo) {
-        if (!hasFrom || !hasTo) return Result::fail("usage: reorder [-p PATH] -f FROM -t TO | reorder [-p PATH] <key|idx>...");
-        auto fromStr = f.get("from", 'f');
-        auto toStr   = f.get("to", 't');
-        if (!isInt(fromStr) || !isInt(toStr)) return Result::fail("from and to must be integers");
+    const Data* from_node = in->find("from");
+    const Data* to_node = in->find("to");
+    if (from_node || to_node) {
+        if (!from_node || !to_node) return Result::fail("usage: reorder [-p PATH] -f FROM -t TO | reorder [-p PATH] <key|idx>...");
+        if (!from_node->get().isInt() || !to_node->get().isInt()) return Result::fail("from and to must be integers");
         const int sz = target->count();
-        int from = std::stoi(fromStr);
-        int to   = std::stoi(toStr);
+        int from = from_node->getInt();
+        int to = to_node->getInt();
         if (from < 0) from += sz;
         if (to < 0) to += sz;
         if (sz == 0 || from < 0 || from >= sz || to < 0 || to >= sz) return Result::fail("index out of range");
@@ -949,18 +905,23 @@ static Result reorder(Data* ctx, Data*, Data* out)
         return Result::ok();
     }
 
-    if (f.posCount() == 0) {
+    const Data* order_node = in->find("order");
+    if (!order_node || order_node->empty()) {
         return Result::fail("usage: reorder [-p PATH] -f FROM -t TO | reorder [-p PATH] <key|idx>...");
     }
 
     Data::Datas picked;
-    picked.reserve(static_cast<size_t>(f.posCount()));
-    for (int i = 0; i < f.posCount(); ++i) {
-        const std::string& tok = f.pos(i);
-        if (isInt(tok)) {
-            if (auto* ch = target->child(std::stoi(tok))) picked.push_back(ch);
+    picked.reserve(static_cast<size_t>(order_node->count()));
+    for (const Data* item : *order_node) {
+        if (item->get().isInt()) {
+            if (auto* ch = target->child(item->getInt())) picked.push_back(ch);
         } else {
-            if (auto* ch = static_cast<const Data*>(target)->atKey(tok)) picked.push_back(ch);
+            const std::string tok = item->getString();
+            if (isInt(tok)) {
+                if (auto* ch = target->child(std::stoi(tok))) picked.push_back(ch);
+            } else if (auto* ch = static_cast<const Data*>(target)->atKey(tok)) {
+                picked.push_back(ch);
+            }
         }
     }
     bool changed = target->reorder(picked);
@@ -973,19 +934,20 @@ static Result cp(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    auto srcPath = f.pos(0);
-    if (srcPath.empty()) return Result::fail("usage: cp <src> [dest] [-r] [-u] [-I] [-R]");
-    auto* src = resolveNode(s->root, s->current, srcPath);
-    if (!src) return Result::fail("not found: " + srcPath);
-    auto destPath = f.pos(1);
-    auto* dest = destPath.empty() ? s->current : resolveNode(s->root, s->current, destPath);
-    if (!dest) return Result::fail("dest not found: " + destPath);
+    const std::string src_path = in->get("src").toString();
+    if (src_path.empty()) return Result::fail("usage: cp <src> [dest] [-r] [-u] [-I] [-R]");
+    auto* src = resolveNode(s->root, s->current, src_path);
+    if (!src) return Result::fail("not found: " + src_path);
+    const std::string dest_path = in->get("dest").toString();
+    auto* dest = dest_path.empty() ? s->current : resolveNode(s->root, s->current, dest_path);
+    if (!dest) return Result::fail("dest not found: " + dest_path);
     if (src == dest) return Result::fail("cannot copy node onto itself");
     if (src->isAncestorOf(dest) || dest->isAncestorOf(src))
         return Result::fail("cannot copy between overlapping subtrees");
-    bool ai = !f.has("no-insert", 'I'), ar = f.has("remove", 'r'), au = f.has("update", 'u'), arp = !f.has("no-replace", 'R');
+    const bool ai = !in->get("no-insert").toBool(false);
+    const bool ar = in->get("remove").toBool(false);
+    const bool au = in->get("update").toBool(false);
+    const bool arp = !in->get("no-replace").toBool(false);
     int copy_flags = (ai ? Data::COPY_INSERT : 0) | (ar ? Data::COPY_REMOVE : 0)
                    | (au ? Data::COPY_UPDATE : 0) | (arp ? Data::COPY_REPLACE : 0);
     dest->copy(src, copy_flags);
@@ -995,37 +957,50 @@ static Result cp(Data* ctx, Data* in, Data* out)
     return Result::ok();
 }
 
+static std::string formatHexDump(std::string_view bytes)
+{
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (size_t i = 0; i < bytes.size(); ++i) {
+        if (i > 0) oss << (i % 16 == 0 ? "\n" : " ");
+        oss << std::setw(2) << static_cast<int>(static_cast<uint8_t>(bytes[i]));
+    }
+    oss << "\n(" << std::dec << bytes.size() << " bytes)\n";
+    return oss.str();
+}
+
 static Result schema(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
-    auto args = argvFromContext(ctx);
-    auto f = parseFlags(args);
-    auto format = f.pos(0);
+    const std::string format = in->get("format").toString();
     if (format.empty()) {
         setTextOut(out, availableSchemaFormatsText() + "\n");
         return Result::ok();
     }
-    auto pathStr = f.pos(1);
-    bool isInput = f.has("input", 'i');
-    auto file = f.get("file", 'f');
-    auto inputContent = f.get("input", 'i');
+    const std::string path_str = in->get("path").toString();
+    const Data* input_node = in->find("input");
+    const bool is_input = (input_node != nullptr);
+    const std::string input_content = input_node ? input_node->getString() : std::string{};
+    const std::string file = in->get("file").toString();
+    const int depth = in->get("depth").toInt(-1);
 
     if (s->isAssetMode()) {
-        std::string target = pathStr.empty() ? s->assetPath() : joinAssetPath(s->assetPath(), pathStr);
-        if (isInput) {
+        std::string target = path_str.empty() ? s->assetPath() : joinAssetPath(s->assetPath(), path_str);
+        if (is_input) {
             Asset::Pack pack;
             if (!file.empty()) {
                 if (format == "bin") {
-                    pack = Asset::open(file);
+                    std::filesystem::path src;
+                    if (auto r = file_io::resolve(file, false, src); r.isError()) return r;
+                    pack = Asset::open(src.u8string());
                     if (!pack) return Result::fail("cannot open bin asset: " + file);
                 } else {
-                    std::ifstream ifs(file, std::ios::binary);
-                    if (!ifs.is_open()) return Result::fail("cannot read: " + file);
-                    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                    std::string content;
+                    if (auto r = file_io::readBytes(file, content); r.isError()) return r;
                     pack = schema::schemaToAsset(format, content);
                 }
-            } else if (!inputContent.empty()) {
-                pack = schema::schemaToAsset(format, inputContent);
+            } else if (!input_content.empty()) {
+                pack = schema::schemaToAsset(format, input_content);
             } else {
                 return Result::fail("usage: schema " + format + " [mount_path] -i <content> | -i -f <file>");
             }
@@ -1037,44 +1012,33 @@ static Result schema(Data* ctx, Data* in, Data* out)
 
         if (!schema::hasSchemaFormat(format)) return Result::fail("unknown format: " + format);
         Data opts;
-        opts.set("depth", parse::parseValueAs(f.get("depth", 'd', "-1"), Var::INT).toInt(-1));
+        opts.set("depth", depth);
         std::string result;
         bool found = asset::with(target, [&](Asset* t) {
             result = schema::schemaFromAsset(format, t, &opts);
         });
-        if (!found) return Result::fail("asset not found: " + (pathStr.empty() ? ("asset:/" + target) : pathStr));
+        if (!found) return Result::fail("asset not found: " + (path_str.empty() ? ("asset:/" + target) : path_str));
 
         if (!file.empty()) {
-            std::ofstream ofs(file, std::ios::binary);
-            if (!ofs.is_open()) return Result::fail("cannot write: " + file);
-            ofs.write(result.data(), static_cast<std::streamsize>(result.size()));
+            if (auto r = file_io::writeBytes(file, result); r.isError()) return r;
             setTextOut(out, "saved to " + file + " (" + std::to_string(result.size()) + " bytes)\n");
         } else if (format == "bin") {
-            std::ostringstream oss;
-            oss << std::hex << std::setfill('0');
-            for (size_t i = 0; i < result.size(); ++i) {
-                if (i > 0) oss << (i % 16 == 0 ? "\n" : " ");
-                oss << std::setw(2) << static_cast<int>(static_cast<uint8_t>(result[i]));
-            }
-            oss << "\n(" << std::dec << result.size() << " bytes)\n";
-            setTextOut(out, oss.str());
+            setTextOut(out, formatHexDump(result));
         } else {
             setTextOut(out, result);
         }
         return Result::ok();
     }
 
-    auto* t = pathStr.empty() ? s->current : resolveNode(s->root, s->current, pathStr);
-    if (!t) return Result::fail("not found: " + pathStr);
+    auto* t = path_str.empty() ? s->current : resolveNode(s->root, s->current, path_str);
+    if (!t) return Result::fail("not found: " + path_str);
 
-    if (isInput) {
+    if (is_input) {
         std::string content;
         if (!file.empty()) {
-            std::ifstream ifs(file, std::ios::binary);
-            if (!ifs.is_open()) return Result::fail("cannot read: " + file);
-            content.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        } else if (!inputContent.empty()) {
-            content = inputContent;
+            if (auto r = file_io::readBytes(file, content); r.isError()) return r;
+        } else if (!input_content.empty()) {
+            content = input_content;
         } else {
             return Result::fail("usage: schema " + format + " -i <content> | -i -f <file>");
         }
@@ -1086,24 +1050,14 @@ static Result schema(Data* ctx, Data* in, Data* out)
 
     if (!schema::hasSchemaFormat(format)) return Result::fail("unknown format: " + format);
     Data opts;
-    opts.set("depth", parse::parseValueAs(f.get("depth", 'd', "-1"), Var::INT).toInt(-1));
+    opts.set("depth", depth);
     std::string result = schema::schemaFromData(format, t, &opts);
 
     if (!file.empty()) {
-        std::ofstream ofs(file, std::ios::binary);
-        if (!ofs.is_open()) return Result::fail("cannot write: " + file);
-        ofs.write(result.data(), static_cast<std::streamsize>(result.size()));
+        if (auto r = file_io::writeBytes(file, result); r.isError()) return r;
         setTextOut(out, "saved to " + file + " (" + std::to_string(result.size()) + " bytes)\n");
     } else if (format == "bin") {
-        // terminal shows raw bytes as a hex dump
-        std::ostringstream oss;
-        oss << std::hex << std::setfill('0');
-        for (size_t i = 0; i < result.size(); ++i) {
-            if (i > 0) oss << (i % 16 == 0 ? "\n" : " ");
-            oss << std::setw(2) << static_cast<int>(static_cast<uint8_t>(result[i]));
-        }
-        oss << "\n(" << std::dec << result.size() << " bytes)\n";
-        setTextOut(out, oss.str());
+        setTextOut(out, formatHexDump(result));
     } else {
         setTextOut(out, result);
     }
@@ -1117,23 +1071,23 @@ static Result take(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    if (args.size() < 2) return Result::fail("usage: take <index|path>");
+    const std::string target = in->get("target").toString();
+    if (target.empty()) return Result::fail("usage: take <index|path>");
     Data* taken = nullptr;
-    if (isInt(args[1])) {
-        taken = s->current->take(std::stoi(args[1]));
+    if (isInt(target)) {
+        taken = s->current->take(std::stoi(target));
     } else {
-        auto* ch = s->current->find(args[1]);
+        auto* ch = s->current->find(target);
         if (ch && ch->parent() == s->current) taken = s->current->take(ch);
         else if (ch) return Result::fail("not a direct child");
-        else return Result::fail("not found: " + args[1]);
+        else return Result::fail("not found: " + target);
     }
     if (taken) {
-        auto& pool = static_cast<TerminalSession*>(s)->orphans();
+        auto& pool = s->orphans();
         pool.push_back(taken);
         setTextOut(out, "taken: " + c.cyan + nodeSummary(taken) + c.reset + " -> orphan pool " + c.dim + "[" + std::to_string(pool.size() - 1) + "]" + c.reset + "\n");
-    } else if (isInt(args[1])) {
-        return Result::fail("no child at index " + args[1]);
+    } else if (isInt(target)) {
+        return Result::fail("no child at index " + target);
     }
     return Result::ok();
 }
@@ -1142,7 +1096,7 @@ static Result orphans(Data* ctx, Data*, Data* out)
 {
     auto* s = sess(ctx);
     auto c = C::from(ctx);
-    auto& pool = static_cast<TerminalSession*>(s)->orphans();
+    auto& pool = s->orphans();
     if (pool.empty()) { setTextOut(out, "  (empty)\n"); return Result::ok(); }
     std::string text;
     for (size_t i = 0; i < pool.size(); ++i)
@@ -1157,10 +1111,10 @@ static Result adopt(Data* ctx, Data* in, Data* out)
     auto* s = sess(ctx);
     if (s->isAssetMode()) return assetReadOnlyError();
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    if (args.size() < 2) return Result::fail("usage: adopt <orphan_index>");
-    int idx = std::stoi(args[1]);
-    auto& pool = static_cast<TerminalSession*>(s)->orphans();
+    const Var idx_v = in->get("index");
+    if (!idx_v.isInt()) return Result::fail("usage: adopt <orphan_index>");
+    const int idx = idx_v.toInt();
+    auto& pool = s->orphans();
     if (idx < 0 || idx >= (int)pool.size()) return Result::fail("invalid orphan index");
     auto* n = pool[idx];
     pool.erase(pool.begin() + idx);
@@ -1169,110 +1123,139 @@ static Result adopt(Data* ctx, Data* in, Data* out)
     return Result::ok();
 }
 
-static Result assetCmd(Data* ctx, Data*, Data* out)
+static Result assetMode(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-
-    if (args.size() == 1) {
+    const std::string path = in->get("path").toString();
+    if (path.empty()) {
         s->setAssetMode(true);
         if (!s->assetPath().empty() && !asset::with(s->assetPath(), [](Asset*) {}))
             s->setAssetPath("");
         setTextOut(out, "asset mode: " + c.cyan + "asset:/" + s->assetPath() + c.reset + "\n");
         return Result::ok();
     }
-
-    const std::string& sub = args[1];
-    if (sub == "ls") {
-        setTextOut(out, formatAssetMountList(c));
-        return Result::ok();
-    }
-    if (sub == "mount") {
-        if (args.size() < 4) return Result::fail("usage: asset mount <mount_path> <file> [format]");
-        std::string mp = joinAssetPath("", args[2]);
-        const std::string& file = args[3];
-        std::string fmt = (args.size() >= 5) ? args[4] : inferSchemaFormat(file);
-        if (fmt.empty()) fmt = "bin";
-        Asset::Pack pack;
-        if (fmt == "bin") {
-            pack = Asset::open(file);
-            if (!pack) return Result::fail("cannot open bin asset: " + file);
-        } else {
-            if (!schema::hasSchemaFormat(fmt)) return Result::fail("unknown format: " + fmt);
-            std::ifstream ifs(file, std::ios::binary);
-            if (!ifs.is_open()) return Result::fail("cannot read: " + file);
-            std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-            pack = schema::schemaToAsset(fmt, content);
-            if (!pack) return Result::fail("parse failed (" + fmt + "): " + file);
-        }
-        uint32_t nodes = pack.nodeCount();
-        if (!asset::mount(mp, std::move(pack))) return Result::fail("mount failed: " + mp);
-        setTextOut(out, "mounted " + c.cyan + "asset:/" + mp + c.reset +
-                   "  " + c.dim + "(" + std::to_string(nodes) + " nodes)" + c.reset + "\n");
-        return Result::ok();
-    }
-    if (sub == "unmount") {
-        if (args.size() < 3) return Result::fail("usage: asset unmount <mount_path>");
-        std::string mp = joinAssetPath("", args[2]);
-        if (!asset::unmount(mp)) return Result::fail("not mounted: " + mp);
-        if (!s->assetPath().empty() && !asset::with(s->assetPath(), [](Asset*) {}))
-            s->setAssetPath("");
-        setTextOut(out, "unmounted " + c.cyan + "asset:/" + mp + c.reset + "\n");
-        return Result::ok();
-    }
-    if (sub == "from") {
-        if (args.size() < 4) return Result::fail("usage: asset from <data_path> <mount_path>");
-        Data* src = resolveNode(s->root, s->current, args[2]);
-        if (!src) return Result::fail("data not found: " + args[2]);
-        std::string mp = joinAssetPath("", args[3]);
-        Asset::Pack pack = Asset::fromData(src);
-        if (!pack) return Result::fail("failed to build asset from: " + args[2]);
-        uint32_t nodes = pack.nodeCount();
-        if (!asset::mount(mp, std::move(pack))) return Result::fail("mount failed: " + mp);
-        setTextOut(out, "mounted " + c.cyan + "asset:/" + mp + c.reset +
-                   "  " + c.dim + "(" + std::to_string(nodes) + " nodes)" + c.reset + "\n");
-        return Result::ok();
-    }
-    if (sub == "to") {
-        if (args.size() < 3) return Result::fail("usage: asset to <asset_path> [data_path]");
-        std::string ap = joinAssetPath(s->isAssetMode() ? s->assetPath() : "", args[2]);
-        Data* dst = (args.size() >= 4)
-            ? (args[3][0] == '/' ? s->root->at(args[3].substr(1)) : s->current->at(args[3]))
-            : s->current;
-        if (!dst) return Result::fail("invalid destination data path");
-        bool found = asset::with(ap, [&](Asset* a) {
-            dst->fromAsset(a);
-        });
-        if (!found) return Result::fail("asset not found: " + args[2]);
-        setTextOut(out, "copied " + c.cyan + "asset:/" + ap + c.reset +
-                   " -> " + c.cyan + "/" + dst->path(s->root) + c.reset + "\n");
-        return Result::ok();
-    }
-
-    // `asset <path>`: switch to Asset mode and jump to <path>
-    std::string target = joinAssetPath("", sub);
+    std::string target = joinAssetPath("", path);
     if (!target.empty() && !asset::with(target, [](Asset*) {}))
-        return Result::fail("asset not found: " + sub);
+        return Result::fail("asset not found: " + path);
     s->setAssetMode(true);
     s->setAssetPath(std::move(target));
     setTextOut(out, "asset mode: " + c.cyan + "asset:/" + s->assetPath() + c.reset + "\n");
     return Result::ok();
 }
 
-static Result dataCmd(Data* ctx, Data*, Data* out)
+static Result assetLs(Data* ctx, Data*, Data* out)
+{
+    setTextOut(out, formatAssetMountList(C::from(ctx)));
+    return Result::ok();
+}
+
+static Result assetMount(Data* ctx, Data* in, Data* out)
+{
+    auto c = C::from(ctx);
+    const std::string raw_mount = in->get("mount_path").toString();
+    const std::string file = in->get("file").toString();
+    if (raw_mount.empty() || file.empty())
+        return Result::fail("usage: asset mount <mount_path> <file> [format]");
+    std::string mp = joinAssetPath("", raw_mount);
+    std::string fmt = in->get("format").toString();
+    if (fmt.empty()) fmt = inferSchemaFormat(file);
+    if (fmt.empty()) fmt = "bin";
+    Asset::Pack pack;
+    if (fmt == "bin") {
+        std::filesystem::path src;
+        if (auto r = file_io::resolve(file, false, src); r.isError()) return r;
+        pack = Asset::open(src.u8string());
+        if (!pack) return Result::fail("cannot open bin asset: " + file);
+    } else {
+        if (!schema::hasSchemaFormat(fmt)) return Result::fail("unknown format: " + fmt);
+        std::string content;
+        if (auto r = file_io::readBytes(file, content); r.isError()) return r;
+        pack = schema::schemaToAsset(fmt, content);
+        if (!pack) return Result::fail("parse failed (" + fmt + "): " + file);
+    }
+    uint32_t nodes = pack.nodeCount();
+    if (!asset::mount(mp, std::move(pack))) return Result::fail("mount failed: " + mp);
+    setTextOut(out, "mounted " + c.cyan + "asset:/" + mp + c.reset +
+               "  " + c.dim + "(" + std::to_string(nodes) + " nodes)" + c.reset + "\n");
+    return Result::ok();
+}
+
+static Result assetUnmount(Data* ctx, Data* in, Data* out)
 {
     auto* s = sess(ctx);
     auto c = C::from(ctx);
-    auto args = argvFromContext(ctx);
-    if (args.size() >= 2) {
-        Data* target = resolveNode(s->root, s->current, args[1]);
-        if (!target) return Result::fail("not found: " + args[1]);
+    const std::string raw_mount = in->get("mount_path").toString();
+    if (raw_mount.empty()) return Result::fail("usage: asset unmount <mount_path>");
+    std::string mp = joinAssetPath("", raw_mount);
+    if (!asset::unmount(mp)) return Result::fail("not mounted: " + mp);
+    if (!s->assetPath().empty() && !asset::with(s->assetPath(), [](Asset*) {}))
+        s->setAssetPath("");
+    setTextOut(out, "unmounted " + c.cyan + "asset:/" + mp + c.reset + "\n");
+    return Result::ok();
+}
+
+static Result assetFrom(Data* ctx, Data* in, Data* out)
+{
+    auto* s = sess(ctx);
+    auto c = C::from(ctx);
+    const std::string data_path = in->get("data_path").toString();
+    const std::string raw_mount = in->get("mount_path").toString();
+    if (data_path.empty() || raw_mount.empty())
+        return Result::fail("usage: asset from <data_path> <mount_path>");
+    Data* src = resolveNode(s->root, s->current, data_path);
+    if (!src) return Result::fail("data not found: " + data_path);
+    std::string mp = joinAssetPath("", raw_mount);
+    Asset::Pack pack = Asset::fromData(src);
+    if (!pack) return Result::fail("failed to build asset from: " + data_path);
+    uint32_t nodes = pack.nodeCount();
+    if (!asset::mount(mp, std::move(pack))) return Result::fail("mount failed: " + mp);
+    setTextOut(out, "mounted " + c.cyan + "asset:/" + mp + c.reset +
+               "  " + c.dim + "(" + std::to_string(nodes) + " nodes)" + c.reset + "\n");
+    return Result::ok();
+}
+
+static Result assetTo(Data* ctx, Data* in, Data* out)
+{
+    auto* s = sess(ctx);
+    auto c = C::from(ctx);
+    const std::string asset_path = in->get("asset_path").toString();
+    const std::string data_path = in->get("data_path").toString();
+    if (asset_path.empty()) return Result::fail("usage: asset to <asset_path> [data_path]");
+    std::string ap = joinAssetPath(s->isAssetMode() ? s->assetPath() : "", asset_path);
+    Data* dst = !data_path.empty()
+        ? (data_path[0] == '/' ? s->root->at(data_path.substr(1)) : s->current->at(data_path))
+        : s->current;
+    if (!dst) return Result::fail("invalid destination data path");
+    bool found = asset::with(ap, [&](Asset* a) {
+        dst->fromAsset(a);
+    });
+    if (!found) return Result::fail("asset not found: " + asset_path);
+    setTextOut(out, "copied " + c.cyan + "asset:/" + ap + c.reset +
+               " -> " + c.cyan + "/" + dst->path(s->root) + c.reset + "\n");
+    return Result::ok();
+}
+
+static Result dataCmd(Data* ctx, Data* in, Data* out)
+{
+    auto* s = sess(ctx);
+    auto c = C::from(ctx);
+    const std::string path = in->get("path").toString();
+    if (!path.empty()) {
+        Data* target = resolveNode(s->root, s->current, path);
+        if (!target) return Result::fail("not found: " + path);
         s->current = target;
         setCurrentOut(out, s->current, s->root);
     }
     s->setAssetMode(false);
     setTextOut(out, "data mode: " + c.cyan + "/" + s->current->path(s->root) + c.reset + "\n");
+    return Result::ok();
+}
+
+static Result quit(Data* ctx, Data*, Data* out)
+{
+    sess(ctx)->requestQuit();
+    setTextOut(out, "bye\n");
     return Result::ok();
 }
 
@@ -1331,7 +1314,7 @@ static HelpPage helpPage(const std::string& topic)
     for (const auto* owner : {&repl, &cmd}) {
         for (const auto& item : impl::factoryItems(owner->data())) {
             const auto& key = item.key;
-            if (owner == &repl && (key == "g" || key == "s")) continue;
+            if (owner == &repl && (key == "g" || key == "s" || key == "exit")) continue;
             if (owner == &cmd && repl.has(key)) continue;
             if (hasSubcommands(item.data)) {
                 if (topic.empty()) page.items[key] = {owner, true};
@@ -1382,14 +1365,17 @@ static std::string renderHelp(const std::string& topic, const Data& instruction,
             std::unordered_set<std::string> required;
             if (auto* r = instruction.find("input_schema/required"))
                 for (auto* ch : *r) required.insert(ch->getString());
+            std::unordered_map<std::string, std::string> short_of;
+            if (auto* s = instruction.find("short"))
+                for (auto* ch : *s) short_of[ch->getString()] = ch->name();
 
             text += "\n" + c.dim + "Parameters:" + c.reset + "\n";
             for (auto* p : *props) {
                 const auto type = p->get("type").toString();
                 const auto description = p->get("description").toString();
-                const auto alias = p->get("short").toString();
+                auto it = short_of.find(p->name());
                 text += "  ";
-                if (!alias.empty()) text += c.cyan + "-" + alias + c.reset + ", ";
+                if (it != short_of.end() && !it->second.empty()) text += c.cyan + "-" + it->second + c.reset + ", ";
                 text += c.cyan + "--" + p->name() + c.reset;
                 if (!type.empty()) text += " " + c.dim + "(" + type + ")" + c.reset;
                 if (required.count(p->name())) text += " " + c.yellow + "[required]" + c.reset;
@@ -1419,15 +1405,19 @@ static std::string renderHelp(const std::string& topic, const Data& instruction,
     return text;
 }
 
-static Result help(Data* ctx, Data*, Data* out)
+static Result help(Data* ctx, Data* in, Data* out)
 {
-    const auto args = argvFromContext(ctx);
-    bool json = false;
+    const bool json = in->get("json").toBool(false);
     std::string topic;
-    for (size_t i = 1; i < args.size(); ++i) {
-        if (args[i] == "--json") { json = true; continue; }
-        if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
-        topic += args[i];
+    if (const Data* cmd_node = in->find("command")) {
+        if (!cmd_node->empty()) {
+            for (const Data* part : *cmd_node) {
+                if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
+                topic += part->getString();
+            }
+        } else {
+            topic = cmd_node->getString();
+        }
     }
 
     const auto& repl = factory::at("service/repl");
@@ -1499,14 +1489,21 @@ void registerReplCommands(Factory& f)
     command::reg(f, "take",     repl::take);
     command::reg(f, "orphans",  repl::orphans);
     command::reg(f, "adopt",    repl::adopt);
-    command::reg(f, "asset",    repl::assetCmd);
+    command::reg(f, "asset",         repl::assetMode);
+    command::reg(f, "asset.ls",      repl::assetLs);
+    command::reg(f, "asset.mount",   repl::assetMount);
+    command::reg(f, "asset.unmount", repl::assetUnmount);
+    command::reg(f, "asset.from",    repl::assetFrom);
+    command::reg(f, "asset.to",      repl::assetTo);
     command::reg(f, "data",     repl::dataCmd);
     command::reg(f, "history",  repl::history);
     command::reg(f, "help",     repl::help);
+    command::reg(f, "quit",     repl::quit);
 
     // aliases
-    command::reg(f, "g", repl::get);
-    command::reg(f, "s", repl::set);
+    command::reg(f, "exit",     repl::quit);
+    command::reg(f, "g",        repl::get);
+    command::reg(f, "s",        repl::set);
 }
 
 // ============================================================================
@@ -1521,6 +1518,7 @@ struct TerminalSession::Private
     TerminalSession::Options opts;
     bool asset_mode = false;
     std::string asset_path;
+    bool quit = false;
 
     ~Private() { for (auto* o : orphan_pool) delete o; }
 };
@@ -1531,7 +1529,6 @@ TerminalSession::Options::Options(const Data* config)
     banner = config->get("banner").toBool(banner);
     title = config->get("title").toBool(title);
     prompt_color = config->get("prompt_color").toBool(prompt_color);
-    use_current = config->get("use_current").toBool(use_current);
     prompt_path_color = config->get("prompt_path_color").toString(prompt_path_color);
     prompt_symbol_color = config->get("prompt_symbol_color").toString(prompt_symbol_color);
 }
@@ -1557,6 +1554,8 @@ bool TerminalSession::isAssetMode() const { return _p->asset_mode; }
 const std::string& TerminalSession::assetPath() const { return _p->asset_path; }
 void TerminalSession::setAssetMode(bool on) { _p->asset_mode = on; }
 void TerminalSession::setAssetPath(std::string path) { _p->asset_path = std::move(path); }
+bool TerminalSession::shouldQuit() const { return _p->quit; }
+void TerminalSession::requestQuit() { _p->quit = true; }
 
 std::string TerminalSession::execute(const std::string& line)
 {
@@ -1567,8 +1566,6 @@ std::string TerminalSession::execute(const std::string& line)
 
     _p->hist.push_back(line);
     std::string cmd = args[0];
-
-    if (cmd == "quit" || cmd == "exit") return "\x04";
 
     bool asyncMode = false;
     if ((cmd == "async" || cmd == "a") && args.size() > 1) {
@@ -1587,7 +1584,7 @@ std::string TerminalSession::execute(const std::string& line)
     };
 
     Pipeline pipe;
-    if (isCommand) {
+    {
         std::string json, error;
         auto* in = pipe.inputData();
         bool bound = extractJsonBody(line, match.words + (asyncMode ? 1 : 0), json)
@@ -1596,7 +1593,6 @@ std::string TerminalSession::execute(const std::string& line)
         if (!bound) return render(nullptr, Result::fail(error.empty() ? "invalid command arguments" : error));
     }
 
-    prepareContext(pipe.contextData(), args);
     pipe.contextData()->set("_session", Var::ptr(static_cast<Session*>(this)));
     pipe.add(match.entry);
     if (!asyncMode) {
@@ -1683,11 +1679,6 @@ std::vector<std::string> TerminalSession::complete(const std::string& partial)
             if (item.data->get().isCallable() || repl::hasSubcommands(item.data))
                 matches.push_back(std::move(candidate));
         }
-    }
-    if (base.empty()) {
-        for (const char* extra : {"quit", "exit"})
-            if (std::string(extra).compare(0, typedPrefix.size(), typedPrefix) == 0)
-                matches.push_back(extra);
     }
     if (pastCmd && matches.empty()) {
         const std::string prefix = endsWithSpace ? "" : tokens.back();
