@@ -10,25 +10,33 @@
 
   "modules": {
     "ve": {
-      "server": {
-        "terminal": { "repl": { "enable": false }, "ai": { "enable": false } },
-        "bin": { "tcp": { "enable": false } },
+      "service": {
+        "customize": true,
         "node": {
-          "http": { "enable": false },
-          "tcp": { "enable": false },
-          "udp": { "enable": false },
-          "ws": { "enable": true }
-        },
-        "static": {
-          "enable": true,
-          "config": {
-            "mounts": [
-              {
-                "prefix": "/",
-                "root": "./webapp",
-                "spa_fallback": true
+          "server": {
+            "ws": {
+              "config": {
+                "transport": "ws",
+                "schema": "json",
+                "port": 12100
               }
-            ]
+            }
+          }
+        },
+        "hosting": {
+          "server": {
+            "http": {
+              "enable": true,
+              "config": {
+                "mounts": [
+                  {
+                    "prefix": "/",
+                    "root": "./webapp",
+                    "spa_fallback": true
+                  }
+                ]
+              }
+            }
           }
         }
       },

@@ -732,7 +732,7 @@ def test_failed_mount_detaches_config_watcher(monkeypatch):
         monkeypatch.setattr(AsyncVeClient, "_open_socket", fail)
         with pytest.raises(ConnectionError):
             await ve.rpc.mount("broken", "ws://offline", reconnect=False)
-        ve.d("ve/client/node/broken/config/url").update("ws://other")
+        ve.d("ve/service/node/client/broken/config/url").update("ws://other")
         await asyncio.sleep(0.01)
         assert opened == ["ws://offline"]
 
@@ -913,8 +913,8 @@ def test_fastapi_shared_tree_fifo_origins_and_limits(attach):
     assets = AssetMountTable()
     assets.mount("catalog", Asset.from_native({"part": 17}))
     root.at("mode").set("old")
-    root.at("ve/server/node/http/config/max_payload").set(256)
-    root.at("ve/server/node/ws/config/max_payload").set(160)
+    root.at("ve/service/node/server/http/config/max_payload").set(256)
+    root.at("ve/service/node/server/ws/config/max_payload").set(160)
 
     @registry.reg("set_mode")
     async def set_mode(mode: str):
@@ -922,11 +922,14 @@ def test_fastapi_shared_tree_fifo_origins_and_limits(attach):
         root.at("mode").set(mode)
         return mode
 
-    options = dict(root_getter=lambda: root, registry=registry, assets=assets)
+    allowed_origin = "http://localhost:5173"
+    options = dict(root_getter=lambda: root, registry=registry, assets=assets, origins=[allowed_origin])
     app = attach_to(FastAPI(), **options) if attach else create_app(**options)
+    assert root.find("ve/service/node/server/http/config/origins").to_native() == [allowed_origin]
     with TestClient(app, base_url="http://127.0.0.1:12345") as client:
         origin = "http://127.0.0.1:12345"
         assert client.get("/d/mode", headers={"origin": origin}).json() == "old"
+        assert client.get("/d/mode", headers={"origin": allowed_origin}).json() == "old"
         assert client.get("/cmd/set_mode").json()["code"] == 0
         assert client.post("/ve", json={"cmd": "set_mode", "params": {"mode": "new"}}).json()["code"] == 0
         assert client.get("/d/mode").json() == "new"
@@ -943,7 +946,7 @@ def test_fastapi_shared_tree_fifo_origins_and_limits(attach):
             with client.websocket_connect("/ws", headers={"origin": "https://other.invalid"}):
                 pytest.fail("unexpected cross-origin connection")
         with client.websocket_connect("/ws") as ws:
-            assert root.get("ve/server/node/ws/runtime/connections") == 1
+            assert root.get("ve/service/node/server/ws/runtime/connections") == 1
             ws.send_json({"cmd": "set_mode", "params": {"mode": "first"}, "id": 1})
             ws.send_json({"op": "get", "params": {"path": "mode"}, "id": 2})
             assert ws.receive_json()["id"] == 1
@@ -962,9 +965,9 @@ def test_fastapi_shared_tree_fifo_origins_and_limits(attach):
             with pytest.raises(WebSocketDisconnect) as exc:
                 ws.receive_json()
             assert exc.value.code == 1009
-    assert root.get("ve/server/node/ws/runtime/connections") == 0
+    assert root.get("ve/service/node/server/ws/runtime/connections") == 0
     for name in ("ws", "http"):
-        assert root.get(f"ve/server/node/{name}/runtime/listening") is False
+        assert root.get(f"ve/service/node/server/{name}/runtime/listening") is False
 
 
 def test_serve_binds_an_ephemeral_port_and_resets_runtime(monkeypatch):
@@ -980,14 +983,18 @@ def test_serve_binds_an_ephemeral_port_and_resets_runtime(monkeypatch):
         port = sockets[0].getsockname()[1]
         assert port > 0
         for name in ("ws", "http"):
-            assert root.get(f"ve/server/node/{name}/runtime/port") == port
+            assert root.find(f"ve/service/node/server/{name}/enable") is None
+            assert root.get(f"ve/service/node/server/{name}/config/transport") == name
+            assert root.get(f"ve/service/node/server/{name}/config/schema") == "json"
+            assert root.get(f"ve/service/node/server/{name}/config/port") == 0
+            assert root.get(f"ve/service/node/server/{name}/runtime/port") == port
         bound.append(port)
 
     monkeypatch.setattr(uvicorn.Server, "serve", capture)
     asyncio.run(serve(host="127.0.0.1", port=0))
     assert len(bound) == 1
     for name in ("ws", "http"):
-        assert root.get(f"ve/server/node/{name}/runtime/listening") is False
+        assert root.get(f"ve/service/node/server/{name}/runtime/listening") is False
 
 def test_gzip_asset_output_is_bounded():
     compressed = Asset.from_native({"value": 1}).to_bytes(compress=True)

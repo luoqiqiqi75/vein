@@ -1,21 +1,21 @@
 #include "ve_test.h"
 
-#include "../src/service/node_commands.h"
-#include "../src/service/cmd_commands.h"
+#include "../src/service/node/node_commands.h"
 
 #include <ve/core/data.h>
 #include <ve/core/command.h>
-#include <ve/core/factory.h>
-#include <ve/core/schema.h>
+#include <ve/core/module.h>
 #include <ve/core/pipeline.h>
-#include <ve/core/res.h>
+
+#include <memory>
 
 using namespace ve;
 
-VE_SETUP(service_commands) {
-    auto& f = factory::at("cmd");
-    f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/cmd.json"))));
-    service::registerCmdCommands(f);
+VE_SETUP(core_commands) {
+    data::root()->set("ve/core/config/rescue/enabled", false);
+    std::unique_ptr<Module> core(module::factory().exec<Module*>("ve.core"));
+    VE_ASSERT(core);
+    core->exeState<Module::INIT>();
 }
 
 static void runSearch(Data& root, Pipeline& pipe)

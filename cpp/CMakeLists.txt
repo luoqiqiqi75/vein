@@ -41,8 +41,9 @@ add_library(${VE_CORE_LIBRARY}
 
 ve_add_core_library_alias(${VE_CORE_LIBRARY})
 
-# --- Embedded resources (command docs etc.) -> ve::res::read("ve/service/op.json") ---
+# --- Embedded resources (command docs etc.) -> ve::res::read("ve/service/node/op.json") ---
 ve_collect_resources(${VE_CORE_LIBRARY} ${CMAKE_CURRENT_SOURCE_DIR} PREFIX ve)
+ve_embed_files(${VE_CORE_LIBRARY} PREFIX ve FILES ${CMAKE_CURRENT_SOURCE_DIR}/program/ve_full.json)
 
 target_compile_definitions(${VE_CORE_LIBRARY} PRIVATE VE_LIBRARY)
 

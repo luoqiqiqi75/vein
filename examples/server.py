@@ -36,6 +36,6 @@ if __name__ == "__main__":
         ve.serve(
             host="127.0.0.1",
             port=port,
-            cors_origins=["http://127.0.0.1:8000", "http://localhost:8000"],
+            origins=["http://127.0.0.1:8000", "http://localhost:8000"],
         )
     )

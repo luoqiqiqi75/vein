@@ -17,13 +17,9 @@ class Data;
 // ============================================================================
 // ve::entry — application lifecycle: setup() -> init() -> run() -> deinit()
 // ============================================================================
-// Startup config (default "ve.json", override via -c/--config or bare *.json):
-//   reserved keys: app, log, version, blacklist, plugins, modules.
-//   CLI flags: -c/--config, -v/--verbose, -t/--terminal, -r/--remote [host:port],
-//              bare *.json (config), bare *.dll/.so/.dylib (plugins).
-//   Precedence: defaults < config file < CLI. /ve/entry is erased after READY.
-//   Module policy: registered modules auto-load unless blacklisted; ve.service.*
-//   are opt-in under "modules"; plugins load only when listed under "plugins".
+// Settings are merged in order: defaults, config file, caller options.
+// The staging tree /ve/entry is erased after READY. Module names in whitelist
+// and blacklist select whole branches. Blacklist takes precedence.
 
 namespace entry {
 
@@ -32,7 +28,8 @@ namespace entry {
 // instead of silently ignoring the parts it does not know.
 constexpr int VE_ENTRY_VERSION = 2;
 
-// Parse argv into a fresh options node and hand off to setup(Data*).
+// Parse startup options. Module arguments stay under /ve/entry/options
+// for the selected modules to consume during init(). Stop parsing at --.
 VE_API bool setup(int argc, char** argv);
 
 // Shortcut: run with defaults but override the config file path.
@@ -56,14 +53,15 @@ VE_API void deinit();
 // Request run() to return. The caller then deinitializes on the entry thread.
 VE_API void requestQuit(int exit_code = 0);
 
-// Convenience: setup + init + run + deinit
+// Complete command-line entry point used by the ve executable.
+// Runs setup + init + run + deinit. Help returns 0, setup errors return 2.
 VE_API int  exec(int argc, char** argv);
 
 // --- queries ---
 
 // Original argv as passed to setup() — kept for host frameworks that
-// need to see the process argv, and for apps parsing their own flags. argc()
-// reflects the original count. /ve/entry/argv holds the same tokens until
+// need to see the process argv, and for apps parsing their own flags. The count is
+// the original argc. /ve/entry/argv holds the same tokens until
 // init() erases the staging area.
 VE_API std::pair<int, char**> args();
 

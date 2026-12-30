@@ -3,11 +3,9 @@
 #include "ve/core/command.h"
 #include "ve/core/schema.h"
 
-#include "parse_util.h"
+#include "../util/parse.h"
 
-#include <algorithm>
 #include <exception>
-#include <unordered_set>
 
 namespace ve {
 

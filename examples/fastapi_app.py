@@ -16,7 +16,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 register_example()
-ve.d("ve/server/node/http/config/allowed_origins").from_native(_ORIGINS, ve.COPY_STRICT)
+ve.d("ve/service/node/server/http/config/origins").from_native(_ORIGINS, ve.COPY_STRICT)
 
 
 @app.get("/dashboard")

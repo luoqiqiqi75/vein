@@ -133,16 +133,16 @@ test("subscriptions are per peer, once-only and cleaned up on shutdown", async t
   const seen = [];
   await one.subscribe("system/tick", (_, value) => seen.push(value), {once: true, immediate: true});
   await two.subscribe("system/tick", () => {});
-  assert.equal(root.get("ve/server/node/ws/runtime/connections"), 2);
+  assert.equal(root.get("ve/service/node/server/ws/runtime/connections"), 2);
   await one.set("system/tick", 1);
   await one.trigger("system/tick");
   assert.deepEqual(seen, [0, 1]);
   one.close();
-  for (let i = 0; i < 100 && root.get("ve/server/node/ws/runtime/connections") === 2; i++) await delay(5);
-  assert.equal(root.get("ve/server/node/ws/runtime/connections"), 1);
+  for (let i = 0; i < 100 && root.get("ve/service/node/server/ws/runtime/connections") === 2; i++) await delay(5);
+  assert.equal(root.get("ve/service/node/server/ws/runtime/connections"), 1);
   await server.close();
-  assert.equal(root.get("ve/server/node/ws/runtime/connections"), 0);
-  assert.equal(root.get("ve/server/node/http/runtime/listening"), false);
+  assert.equal(root.get("ve/service/node/server/ws/runtime/connections"), 0);
+  assert.equal(root.get("ve/service/node/server/http/runtime/listening"), false);
   root.at("system/tick").set(10);
   two.close();
 });
@@ -156,6 +156,8 @@ test("a port conflict rejects serve() and keeps the existing service alive", asy
 test("HTTP rejects invalid bodies and unknown origins without applying changes", async t => {
   const origin = "http://localhost:5173";
   const {server, root} = await fixture(t, {maxPayload: 128, origins: [origin]});
+  assert.deepEqual(root.find("ve/service/node/server/http/config/origins")?.toNative(), [origin]);
+  assert.deepEqual(root.find("ve/service/node/server/ws/config/origins")?.toNative(), [origin]);
   const url = server.httpUrl + "/ve";
   const post = (body, headers = {}) => fetch(url, {method: "POST", body, headers});
   const body = JSON.stringify({op: "set", params: {path: "flag", value: 1}});
@@ -304,7 +306,7 @@ test("failed mount detaches the config watcher", async () => {
     rootGetter: () => root, reconnect: false,
     socketFactory() { opens++; throw new Error("offline"); },
   }));
-  root.at("ve/client/node/broken/config/url").update("ws://other");
+  root.at("ve/service/node/client/broken/config/url").update("ws://other");
   await delay(10);
   assert.equal(opens, 1);
 });
@@ -370,7 +372,7 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   assert.equal(r1b, c1);
   assert.equal(openedCount, 1);
   assert.equal(stateNode.get(), "connected");
-  assert.equal(root.get("ve/client/node/robot1/runtime/state"), "connected");
+  assert.equal(root.get("ve/service/node/client/robot1/runtime/state"), "connected");
 
   await c2.connect();
   assert.equal((await c1.registry.run("shared.cmd")).data.echo, "shared.cmd");
@@ -435,10 +437,18 @@ test("NodeClient keeps subscriptions across a missing path and matches canonical
 
 test("serve reads per-transport limits and asset text formats from the configured runtime", async t => {
   const root = new ve.Data("");
-  root.at("ve/server/node/ws/config/max_payload").set(128);
-  root.at("ve/server/node/http/config/max_payload").set(64);
+  root.at("ve/service/node/server/ws/config/max_payload").set(128);
+  root.at("ve/service/node/server/http/config/max_payload").set(64);
   const {server, assets} = await fixture(t, {rootGetter: () => root});
-  assert.equal(root.get("ve/server/node/ws/config/max_payload"), 128);
+  assert.equal(root.get("ve/service/node/server/ws/config/max_payload"), 128);
+  for (const transport of ["http", "ws"]) {
+    assert.equal(root.find(`ve/service/node/server/${transport}/enable`), null);
+    const config = root.find(`ve/service/node/server/${transport}/config`);
+    assert.equal(config.get("transport"), transport);
+    assert.equal(config.get("schema"), "json");
+    assert.equal(config.get("port"), 0);
+    assert.equal(root.get(`ve/service/node/server/${transport}/runtime/port`), server.port);
+  }
   const post = await fetch(server.httpUrl + "/ve", {method: "POST", body: "x".repeat(65)});
   assert.equal(post.status, 413);
   for (const route of ["/a/", "/asset/"]) {

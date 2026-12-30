@@ -1,8 +1,8 @@
 """Unified VE NodeClient speaking Envelope v2.2 + Node HTTP routes (/d, /a, /cmd, /data, /asset, /command).
 
 Supports Data, Asset, and Command under a single client concept:
-  - Config lives at ``ve/client/node/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,timeout_ms}``
-  - Runtime state lives at ``ve/client/node/<linkKey>/runtime/{connected,last_error,bytes_sent,bytes_received,messages_received,events_received}``
+  - Config lives at ``ve/service/node/client/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,timeout_ms}``
+  - Runtime state lives at ``ve/service/node/client/<linkKey>/runtime/{connected,last_error,bytes_sent,bytes_received,messages_received,events_received}``
 """
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ class NodeClient:
         self.registry = self._cmd
         self._http_transport = http_transport
         link_key = self._mount_path or "root"
-        self._link_path = f"ve/client/node/{link_key}"
+        self._link_path = f"ve/service/node/client/{link_key}"
         self._origin = f"link:{link_key}:{id(self)}"
         self.service: Optional[AsyncVeClient] = None
         self._active_url = ""

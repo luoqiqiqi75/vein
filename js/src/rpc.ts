@@ -3,8 +3,8 @@
  *
  * Speaks standard C++ Envelope v2.2 + NodeHttpServer routes (`/d`, `/a`, `/cmd`, `/data`, `/asset`, `/command`),
  * interoperating directly with both C++ `NodeWsServer` / `NodeHttpServer` and Python `SyncHub`:
- *   - Client parameters live at `ve/client/node/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,timeout_ms}`.
- *   - Live telemetry & state live at `ve/client/node/<linkKey>/runtime/{connected,last_error,bytes_sent,bytes_received,messages_received,events_received}`.
+ *   - Client parameters live at `ve/service/node/client/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,timeout_ms}`.
+ *   - Live telemetry & state live at `ve/service/node/client/<linkKey>/runtime/{connected,last_error,bytes_sent,bytes_received,messages_received,events_received}`.
  */
 
 import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
@@ -201,7 +201,7 @@ export class NodeClient {
     this.#socketFactory = options.socketFactory;
     this.#initialTargets = options.subscribePaths;
     const linkKey = this.#mountPath || "root";
-    this.#linkPath = `ve/client/node/${linkKey}`;
+    this.#linkPath = `ve/service/node/client/${linkKey}`;
     this.#origin = `link:${linkKey}:${Math.random().toString(36).slice(2, 8)}`;
 
     const cfg = this.#configNode();

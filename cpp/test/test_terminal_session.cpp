@@ -2,11 +2,11 @@
 // ----------------------------------------------------------------------------
 
 #include "ve_test.h"
-#include "../src/service/terminal_session.h"
+#include "../src/service/terminal/terminal_session.h"
 
 #include <ve/core/command.h>
 #include <ve/core/factory.h>
-#include <ve/core/res.h>
+#include <ve/core/module.h>
 #include <ve/core/schema.h>
 
 #include <memory>
@@ -16,9 +16,9 @@
 using namespace ve;
 
 VE_SETUP(terminal_repl) {
-    auto& f = factory::at("service/repl");
-    f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/repl.json"))));
-    service::registerReplCommands(f);
+    std::unique_ptr<Module> terminal(module::factory().exec<Module*>("ve.service.terminal"));
+    VE_ASSERT(terminal);
+    terminal->exeState<Module::INIT>();
 }
 
 namespace {

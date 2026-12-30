@@ -2,10 +2,13 @@
 #include "ve/entry.h"
 #include "ve/core/log.h"
 #include "ve/core/loop.h"
+#include "ve/core/res.h"
+#include "ve/core/schema.h"
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 
 using namespace ve;
 namespace fs = std::filesystem;
@@ -90,6 +93,7 @@ VE_TEST(runtime_uses_live_module_tree_for_order_config_and_instances) {
     overrides.at("blacklist")->append()->set("probe.excluded");
     VE_ASSERT(setupJson(R"({"modules":{"probe":{
         "group":{"first":{"config":{"port":42}}},
+        "excluded":{"config":{"port":13}},
         "dependent":{"depends":["probe.second"]}
     }}})", &overrides));
     const Strings expected{"probe", "probe.early", "probe.group.first", "probe.second", "probe.dependent"};
@@ -98,6 +102,7 @@ VE_TEST(runtime_uses_live_module_tree_for_order_config_and_instances) {
     VE_ASSERT(first && first->data()->get("config/port").toInt() == 42);
     VE_ASSERT(!module::instance("probe.group"));
     VE_ASSERT(!module::instance("probe.excluded"));
+    VE_ASSERT(!data::root()->find("probe/excluded"));
     entry::deinit();
     VE_ASSERT(!module::instance("probe.group.first"));
     Strings lifecycle = expected;
@@ -389,6 +394,80 @@ VE_TEST(runtime_json_can_disable_both_outputs_and_log_levels) {
     VE_ASSERT(_disable_logging());
 }
 
+VE_TEST(runtime_full_reference_preserves_default_services) {
+    std::ifstream file(fs::path(VE_CONFIG_SOURCE_DIR) / "ve_full.json", std::ios::binary);
+    std::string json{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    VE_ASSERT(json == res::read("ve/ve_full.json"));
+    Data config;
+    VE_ASSERT(schema::JsonS::toData(&config, json));
+    VE_ASSERT(!config.get("modules/ve/service/customize").toBool(true));
+    auto* service = config.find("modules/ve/service/default");
+    VE_ASSERT(service);
+    if (!service) return;
+    auto* listeners = service->find("node/server");
+    VE_ASSERT(listeners && listeners->count() == 5);
+    if (!listeners) return;
+    struct Endpoint { const char* name; const char* transport; const char* schema; int port; };
+    const Endpoint expected[] = {
+        {"http", "http", "json", 12000}, {"ws", "ws", "json", 12100},
+        {"tcp", "tcp", "json", 12200}, {"udp", "udp", "json", 12300},
+        {"bin", "tcp", "msgpack", 11000}
+    };
+    for (const auto& endpoint : expected) {
+        auto* listener = listeners->find(endpoint.name);
+        VE_ASSERT(listener && !listener->find("enable"));
+        if (!listener) continue;
+        VE_ASSERT_EQ(listener->get("config/transport").toString(), std::string(endpoint.transport));
+        VE_ASSERT_EQ(listener->get("config/schema").toString(), std::string(endpoint.schema));
+        VE_ASSERT_EQ(listener->get("config/port").toInt(), endpoint.port);
+    }
+    VE_ASSERT(!service->find("node/enable"));
+    VE_ASSERT(!service->find("node/client"));
+    VE_ASSERT(!service->get("hosting/server/http/enable").toBool(true));
+    VE_ASSERT(service->get("terminal/enable").toBool());
+    VE_ASSERT(service->get("terminal/client/mode").toString().empty());
+    VE_ASSERT(service->get("terminal/server/repl/enable").toBool());
+    VE_ASSERT_EQ(service->get("terminal/server/repl/config/port").toInt(), 10000);
+    VE_ASSERT(service->get("terminal/server/ai/enable").toBool());
+    VE_ASSERT_EQ(service->get("terminal/server/ai/config/port").toInt(), 10100);
+}
+
+VE_TEST(runtime_service_applies_defaults_only_to_selected_modules) {
+    // Only the disabled hosting endpoint is eligible, so the test opens no sockets.
+    auto check = [](const char* json, std::optional<int> expectedPort) {
+        Data options;
+        options.set("config_file", "__ve_no_service_config__.json");
+        options.set("log/file/enabled", false);
+        options.at("whitelist")->append()->set("ve.service.hosting");
+        if (json) VE_ASSERT(schema::JsonS::toData(options.at("modules/ve/service"), json));
+        VE_ASSERT(entry::setup(&options));
+        const auto* staged = data::root()->find("ve/entry/modules/ve/service");
+        if (!json) VE_ASSERT(!staged);
+        if (options.find("modules/ve/service/default")) VE_ASSERT(staged && staged->find("default"));
+        entry::init();
+        auto* service = data::root()->find("ve/service");
+        VE_ASSERT(service && !service->find("default"));
+        VE_ASSERT(!module::instance("ve.service.node") && !module::instance("ve.service.terminal"));
+        VE_ASSERT(module::instance("ve.service.hosting"));
+        VE_ASSERT(service && !service->find("node") && !service->find("terminal"));
+        VE_ASSERT(service && service->count("hosting") == 1);
+        VE_ASSERT(service && !service->find("hosting/server/http/runtime"));
+        if (expectedPort) {
+            VE_ASSERT(service && service->get("hosting/server/http/config/port").toInt() == *expectedPort);
+            VE_ASSERT(service && !service->get("hosting/server/http/enable").toBool(true));
+        } else {
+            VE_ASSERT(service && !service->find("hosting/server"));
+        }
+        entry::deinit();
+        data::root()->erase("ve/service");
+    };
+    check(nullptr, 12400);
+    check(R"({"customize":false})", 12400);
+    check(R"({"default":{"hosting":{"server":{"http":{"enable":false,"config":{"port":7531}}}}}})", 7531);
+    check(R"({"hosting":{"server":{"http":{"config":{"port":7532}}}}})", 7532);
+    check(R"({"customize":true})", std::nullopt);
+    check(R"({"customize":true,"default":{"hosting":{"server":{"http":{"enable":false}}}}})", std::nullopt);
+}
 
 VE_TEST(runtime_minimal_and_full_reference_have_equal_log_defaults) {
     for (const char* name : {"ve.json", "ve_full.json"}) {

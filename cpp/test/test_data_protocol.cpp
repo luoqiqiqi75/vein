@@ -1,6 +1,7 @@
 #include "ve_test.h"
 
-#include "../src/service/node_commands.h"
+#include "../src/service/node/node_commands.h"
+#include "../src/service/node/message_pack_schema.h"
 
 #include <ve/core/data.h>
 #include <ve/core/command.h>
@@ -8,15 +9,47 @@
 #include <ve/core/loop.h>
 #include <ve/core/schema.h>
 #include <ve/core/pipeline.h>
-#include <ve/core/res.h>
+#include <ve/core/module.h>
 #include <ve/core/impl/json.h>
 
 using namespace ve;
 
 VE_SETUP(node_protocol) {
-    auto& f = factory::at("service/op");
-    f.mount(schema::toAsset<schema::JsonS>(std::string(res::read("ve/service/op.json"))));
-    service::registerNodeCommands(f);
+    std::unique_ptr<Module> node(module::factory().exec<Module*>("ve.service.node"));
+    VE_ASSERT(node);
+    node->exeState<Module::INIT>();
+}
+
+VE_TEST(node_message_pack_schema_round_trip)
+{
+    Data src;
+    src.set("id", 42);
+    src.set("params/path", "a/b");
+    src.set("_session", "internal");
+    const auto bytes = schema::fromData<schema::MessagePackS>(&src);
+    Data decoded;
+    VE_ASSERT(schema::toData<schema::MessagePackS>(&decoded, bytes.data(), bytes.size()));
+    VE_ASSERT_EQ(decoded.get("id").toInt(), 42);
+    VE_ASSERT_EQ(decoded.get("params/path").toString(), std::string("a/b"));
+    VE_ASSERT(!decoded.find("_session"));
+    auto pack = schema::toAsset<schema::MessagePackS>(bytes.data(), bytes.size());
+    VE_ASSERT(pack.root());
+    VE_ASSERT(schema::fromAsset<schema::MessagePackS>(pack.root()) == bytes);
+}
+
+VE_TEST(node_message_pack_requires_one_complete_value)
+{
+    Data target;
+    target.set("keep", 1);
+    // A valid map followed by a second value, an incomplete map and empty input.
+    const Bytes payload{0x81, 0xa1, 'a', 0x01, 0xc0};
+    for (auto size : {5, 3, 0}) {
+        VE_ASSERT(!schema::toData<schema::MessagePackS>(&target, payload.data(), size));
+        VE_ASSERT(!target.find("a"));
+        VE_ASSERT_EQ(target.get("keep").toInt(), 1);
+    }
+    Var value(1);
+    VE_ASSERT(schema::MessagePackS::toVar(payload.data() + 4, 1, value) && value.isNull());
 }
 
 static void runEnvelope(const std::shared_ptr<service::Session>& session, Pipeline& pipe)

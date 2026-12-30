@@ -1,6 +1,6 @@
 #include "ve_test.h"
 
-#include "../src/service/terminal_session.h"
+#include "../src/service/terminal/terminal_session.h"
 
 #include <ve/core/command.h>
 
@@ -293,7 +293,7 @@ VE_TEST(save_load_enforces_data_root_sandbox)
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(sandbox);
 
-    Data* root_cfg = data::root()->at("ve/server/file_io/data_root");
+    Data* root_cfg = data::root()->at("ve/core/config/file_io/data_root");
     const Var prev = root_cfg->get();
     root_cfg->set(sandbox.generic_string());
 
@@ -316,7 +316,7 @@ VE_TEST(save_load_enforces_data_root_sandbox)
     VE_ASSERT(escape_abs.result().isError());
     VE_ASSERT(!fs::exists(outside));
 
-    if (prev.isNull()) data::root()->erase("ve/server/file_io/data_root");
+    if (prev.isNull()) data::root()->erase("ve/core/config/file_io/data_root");
     else root_cfg->set(prev);
 
     std::error_code ec;

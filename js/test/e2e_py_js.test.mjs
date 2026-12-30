@@ -155,7 +155,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
       assert.equal(await standalone.get("system/status"), "running");
       assert.deepEqual(await standalone.command("job.compute", {x:21}), {result:42});
       assert.equal(d("system", false), null);
-      assert.equal(d("ve/client", false), null);
+      assert.equal(d("ve/service/node/client", false), null);
       assert.equal(cmd.has("job.compute"), false);
     } finally {
       standalone.close();
@@ -301,15 +301,18 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     assert.equal(registry.has("job.compute"), false);
     assert.equal(cmd.has("job.compute"), true);
 
-    // 7. Verify C++-aligned `ve/client/node/...` and `ve/server/node/...` subtrees
-    assert.equal(d("ve/client/node/root/runtime/connected")?.get(), true);
-    assert.ok((d("ve/client/node/root/runtime/bytes_received")?.get() ?? 0) > 1000);
-    assert.ok((d("ve/client/node/root/runtime/events_received")?.get() ?? 0) >= ticks * 2);
+    // 7. Verify C++-aligned `ve/service/node/client/...` and `ve/service/node/server/...` subtrees
+    assert.equal(d("ve/service/node/client/root/runtime/connected")?.get(), true);
+    assert.equal(d("ve/client", false), null);
+    assert.ok((d("ve/service/node/client/root/runtime/bytes_received")?.get() ?? 0) > 1000);
+    assert.ok((d("ve/service/node/client/root/runtime/events_received")?.get() ?? 0) >= ticks * 2);
     assert.ok(cmd.describe("bench.burst").origin.startsWith("link:root:"));
 
-    const srvVe = await fetch(`http://127.0.0.1:${port}/d/ve/server`).then((r) => r.json());
-    assert.equal(srvVe.node.http.runtime.listening, true);
-    assert.equal(srvVe.node.ws.runtime.connections, 1);
+    const srvVe = await fetch(`http://127.0.0.1:${port}/d/ve/service/node/server`).then((r) => r.json());
+    assert.equal(srvVe.http.runtime.listening, true);
+    assert.equal(srvVe.ws.runtime.connections, 1);
+    assert.equal(srvVe.http.config.transport, "http");
+    assert.equal(srvVe.ws.config.schema, "json");
 
     console.log(
       `\n[VE Py<->JS Envelope v2.2 Proof]\n` +

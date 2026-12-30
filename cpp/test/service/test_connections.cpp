@@ -4,14 +4,12 @@
 #include <ve/core/command.h>
 #include <ve/core/pipeline.h>
 #include <ve/core/schema.h>
-#include <ve/service/bin_service.h>
 #include <ve/service/node_service.h>
-#include <ve/service/static_service.h>
-#include <ve/service/terminal_service.h>
+#include <ve/service/hosting_service.h>
 
-#include "../../src/service/node_server_util.h"
-#include "../../src/service/terminal_session.h"
-#include "../../src/transport/runtime.h"
+#include "../../src/service/node/node_server_util.h"
+#include "../../src/service/terminal/terminal_session.h"
+#include "../../src/util/transport/runtime.h"
 
 #ifdef _MSC_VER
 #pragma warning(push, 0)
@@ -581,9 +579,9 @@ void checkTransport(const char* name, uint16_t port, Gate& gate)
     std::cout << "PASS " << name << std::endl;
 }
 
-void checkStatic(uint16_t port, Gate& gate)
+void checkHosting(uint16_t port, Gate& gate)
 {
-    std::cout << "CHECK static proxy" << std::endl;
+    std::cout << "CHECK hosting proxy" << std::endl;
     std::vector<std::unique_ptr<Peer<HttpClientTag>>> busy;
     gate.reset();
     ReleaseGate release{gate};
@@ -602,7 +600,7 @@ void checkStatic(uint16_t port, Gate& gate)
     probe.expect("static-probe-424242");
     gate.release();
     for (auto& peer : busy) peer->expect("finished");
-    std::cout << "PASS static proxy" << std::endl;
+    std::cout << "PASS hosting proxy" << std::endl;
 }
 
 void checkHttpRoutes(uint16_t port, Gate& gate)
@@ -946,9 +944,8 @@ void checkHostAndEphemeralPorts()
     checkTcpServer([](Data* n) { return std::make_unique<service::NodeHttpServer>(n); }, "NodeHttpServer port:0");
     checkTcpServer([](Data* n) { return std::make_unique<service::NodeWsServer>(n); }, "NodeWsServer port:0");
     checkTcpServer([](Data* n) { return std::make_unique<service::NodeTcpServer>(n); }, "NodeTcpServer port:0");
-    checkTcpServer([](Data* n) { return std::make_unique<service::BinTcpServer>(n); }, "BinTcpServer port:0");
-    checkTcpServer([](Data* n) { return std::make_unique<service::StaticServer>(n); }, "StaticServer port:0");
-    checkTcpServer([](Data* n) { return std::make_unique<service::TerminalReplServer>(n); }, "TerminalReplServer port:0");
+    checkTcpServer([](Data* n) { n->set("config/schema", "msgpack"); return std::make_unique<service::NodeTcpServer>(n); }, "MessagePack TCP port:0");
+    checkTcpServer([](Data* n) { return std::make_unique<service::HostingServer>(n); }, "HostingServer port:0");
 
     {
         Data node;
@@ -965,21 +962,24 @@ void checkHostAndEphemeralPorts()
         require(!node.get("runtime/listening").toBool(true), "NodeUdpServer stop runtime/listening");
     }
 
-    // Also verify ServerModule openServer with port: 0 and host: 127.0.0.1 (set in main)
-    require(d("ve/server/terminal/repl/runtime/listening")->getBool(false),
-            "ServerModule ephemeral terminal/repl did not listen");
-    const int replPort = d("ve/server/terminal/repl/runtime/port")->getInt(0);
-    require(replPort > 0, "ServerModule ephemeral runtime/port was not populated");
-    require(d("ve/server/terminal/repl/config/port")->getInt(-1) == 0,
-            "ServerModule overwrote config/port:0");
-    checkTcpReachable(static_cast<uint16_t>(replPort), "ServerModule ephemeral port unreachable");
+    // Also verify TerminalModule openServer with port: 0 and host: 127.0.0.1 (set in main)
+    require(module::instance("ve.service.terminal"), "TerminalModule was not initialized");
+    require(d("ve/service/terminal/server/repl/runtime/host")->getString() == "127.0.0.1",
+            "TerminalModule ignored the terminal bind address");
+    require(d("ve/service/terminal/server/repl/runtime/listening")->getBool(false),
+            "TerminalModule ephemeral terminal/repl did not listen");
+    const int replPort = d("ve/service/terminal/server/repl/runtime/port")->getInt(0);
+    require(replPort > 0, "TerminalModule ephemeral runtime/port was not populated");
+    require(d("ve/service/terminal/server/repl/config/port")->getInt(-1) == 0,
+            "TerminalModule overwrote config/port:0");
+    checkTcpReachable(static_cast<uint16_t>(replPort), "TerminalModule ephemeral port unreachable");
 
     std::cout << "PASS config/host and ephemeral port: 0" << std::endl;
 }
 
 void checkWebSecurity()
 {
-    std::cout << "CHECK WsServer Host/Origin/allowed_origins and NodeHttpServer CORS" << std::endl;
+    std::cout << "CHECK WsServer and NodeHttpServer Host/Origin security" << std::endl;
 
     auto rawExchange = [](uint16_t port, const std::string& req) -> std::string {
         transport::TcpClient cli;
@@ -1021,7 +1021,7 @@ void checkWebSecurity()
         server->stop();
     };
     checkPayloadLimit([](Data* n) { return std::make_unique<service::NodeTcpServer>(n); }, std::string(17, 'x'));
-    checkPayloadLimit([](Data* n) { return std::make_unique<service::BinTcpServer>(n); },
+    checkPayloadLimit([](Data* n) { n->set("config/schema", "msgpack"); return std::make_unique<service::NodeTcpServer>(n); },
                       std::string("\x00\x11\x00\x00\x00", 5));
 
     auto wsHandshake = [](const std::string& host_hdr, const std::string& origin_hdr) {
@@ -1056,53 +1056,54 @@ void checkWebSecurity()
         ws.stop();
     }
 
-    // 2. Explicit config/allowed_origins allowlist
+    // 2. Explicit config/origins allowlist
     {
         Data node;
         node.set("config/host", "127.0.0.1");
         node.set("config/port", 0);
-        node.at("config/allowed_origins")->append()->set("https://hmi.example");
+        node.at("config/origins")->append()->set("https://hmi.example");
         service::NodeWsServer ws(&node);
         require(ws.start(), "allowlist WsServer start failed");
         const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
 
         auto allowed = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), "https://hmi.example"));
-        require(allowed.find("101 Switching Protocols") != std::string::npos, "allowed_origins entry was rejected");
+        require(allowed.find("101 Switching Protocols") != std::string::npos, "origins entry was rejected");
 
         auto blocked = rawExchange(p, wsHandshake("127.0.0.1:" + std::to_string(p), "http://localhost:5173"));
-        require(blocked.find("403 Forbidden") != std::string::npos, "non-listed Origin bypassed allowed_origins");
+        require(blocked.find("403 Forbidden") != std::string::npos, "non-listed Origin bypassed origins");
         ws.stop();
     }
 
-    // 3. Optional NodeHttpServer CORS
+    // 3. NodeHttpServer config/origins & CORS preflight
     {
         Data node;
         node.set("config/host", "127.0.0.1");
         node.set("config/port", 0);
-        node.set("config/cors_origin", "https://hmi.example");
+        node.at("config/origins")->append()->set("https://hmi.example");
+        node.at("config/origins")->append()->set("http://localhost:5173");
         node.set("config/max_payload", 4);
         service::NodeHttpServer http(&node);
-        require(http.start(), "CORS NodeHttpServer start failed");
+        require(http.start(), "NodeHttpServer start failed");
         const uint16_t p = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
 
         for (const char* headers : {"Host: evil.example", "Host: localhost\r\nOrigin: https://other.example"}) {
             auto rejected = rawExchange(p, std::string("GET /health HTTP/1.1\r\n") + headers + "\r\n\r\n");
             require(rejected.find("403 Forbidden") != std::string::npos, "HTTP Host/Origin check failed");
         }
-        for (const char* origin : {"https://hmi.example", "http://localhost:80"}) {
+        for (const char* origin : {"https://hmi.example", "http://localhost:5173", "http://localhost:80"}) {
             auto allowed = rawExchange(p, std::string("GET /health HTTP/1.1\r\nHost: localhost\r\nOrigin: ")
                                           + origin + "\r\n\r\n");
             require(allowed.find("200 OK") != std::string::npos, "HTTP allowed Origin rejected");
         }
-        auto preflight = rawExchange(p, "OPTIONS /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        require(preflight.find("204 No Content") != std::string::npos, "CORS OPTIONS preflight failed");
+        auto preflight = rawExchange(p, "OPTIONS /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://hmi.example\r\nConnection: close\r\n\r\n");
+        require(preflight.find("204 No Content") != std::string::npos, "OPTIONS preflight failed");
         require(preflight.find("Access-Control-Allow-Origin: https://hmi.example") != std::string::npos,
-                "CORS preflight missing ACAO header");
+                "preflight missing ACAO header");
 
-        auto get_rep = rawExchange(p, "GET /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-        require(get_rep.find("200 OK") != std::string::npos, "CORS GET failed");
-        require(get_rep.find("Access-Control-Allow-Origin: https://hmi.example") != std::string::npos,
-                "CORS GET missing ACAO header");
+        auto get_rep = rawExchange(p, "GET /d/probe HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:5173\r\nConnection: close\r\n\r\n");
+        require(get_rep.find("200 OK") != std::string::npos, "cross-origin GET failed");
+        require(get_rep.find("Access-Control-Allow-Origin: http://localhost:5173") != std::string::npos,
+                "cross-origin GET missing ACAO header");
         for (const char* verb : {"PUT", "POST"}) {
             const auto bad = rawExchange(p, std::string(verb) + " /data/foo%23abc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\n\r\n1");
             require(bad.find("400 Bad Request") != std::string::npos, "invalid path must produce HTTP 400");
@@ -1244,14 +1245,12 @@ void checkEntryShutdown()
     options.set("config_file", "__ve_service_test_absent.json");
     options.set("log/level", "error");
     options.set("modules/ve/core/config/rescue/enabled", false);
-    options.set("modules/ve/client/terminal/stdio/enabled", false);
-    options.set("modules/ve/client/terminal/tcp/enabled", false);
-    const char* paths[] = {"node/ws", "node/tcp", "node/udp", "bin/tcp", "terminal/repl", "terminal/ai", "static"};
-    for (const char* path : paths) options.set("modules/ve/server/" + std::string(path) + "/enable", false);
+    options.set("modules/ve/service/customize", true);
     const auto port = unusedPort();
-    options.set("modules/ve/server/node/http/enable", true);
-    options.set("modules/ve/server/node/http/config/port", port);
-    options.set("modules/ve/server/node/http/config/max_retry", 0);
+    options.set("modules/ve/service/node/server/http/config/transport", "http");
+    options.set("modules/ve/service/node/server/http/config/schema", "json");
+    options.set("modules/ve/service/node/server/http/config/port", port);
+    options.set("modules/ve/service/node/server/http/config/max_retry", 0);
     entry::setup(&options);
     entry::init();
     main_loop = loop::main();
@@ -1331,37 +1330,62 @@ int main(int argc, char** argv)
     options.set("config_file", "__ve_service_test_absent.json");
     options.set("log/level", "error");
     options.set("modules/ve/core/config/rescue/enabled", false);
-    options.set("modules/ve/client/terminal/stdio/enabled", false);
-    options.set("modules/ve/client/terminal/tcp/enabled", false);
-    options.set("modules/ve/server/terminal/repl/enable", true);
-    options.set("modules/ve/server/terminal/repl/config/host", "127.0.0.1");
-    options.set("modules/ve/server/terminal/repl/config/port", 0);
-    const char* paths[] = {"node/http", "node/ws", "node/tcp", "node/udp", "bin/tcp", "terminal/ai"};
+    options.set("modules/ve/service/customize", true);
+    options.set("modules/ve/service/default/node/server/ignored/config/port", 0);
+    options.set("modules/ve/service/terminal/server/repl/enable", true);
+    options.set("modules/ve/service/terminal/server/repl/config/host", "127.0.0.1");
+    options.set("modules/ve/service/terminal/server/repl/config/port", 0);
+    struct Endpoint { const char* path; const char* transport; const char* schema; };
+    const Endpoint endpoints[] = {
+        {"node/server/api", "http", "json"},
+        {"node/server/events", "ws", "json"},
+        {"node/server/commands", "tcp", "json"},
+        {"node/server/datagrams", "udp", "json"},
+        {"node/server/fast", "tcp", "msgpack"},
+        {"terminal/server/ai", nullptr, nullptr},
+        {"node/server/second", "tcp", "json"},
+    };
     std::vector<uint16_t> ports;
-    for (const char* path : paths) {
-        const bool isUdp = std::string_view(path) == "node/udp";
-        ports.push_back(unusedPort(isUdp ? SOCK_DGRAM : SOCK_STREAM));
-        auto server = options.at("modules/ve/server/" + std::string(path));
-        server->set("enable", true);
-        server->set("config/port", ports.back());
-        server->set("config/max_retry", 0);
+    for (const auto& endpoint : endpoints) {
+        const bool udp = endpoint.transport && std::string_view(endpoint.transport) == "udp";
+        ports.push_back(unusedPort(udp ? SOCK_DGRAM : SOCK_STREAM));
+        auto* listener = options.at("modules/ve/service/" + std::string(endpoint.path));
+        if (endpoint.transport) {
+            listener->set("config/transport", endpoint.transport);
+            listener->set("config/schema", endpoint.schema);
+        } else {
+            listener->set("enable", true);
+        }
+        listener->set("config/port", ports.back());
+        listener->set("config/max_retry", 0);
     }
-    auto static_port = unusedPort();
-    auto static_root = std::filesystem::temp_directory_path()
-        / ("ve_service_test_" + std::to_string(static_port));
-    std::filesystem::create_directory(static_root);
-    std::ofstream(static_root / "probe.txt") << "static-probe-424242";
-    auto static_config = options.at("modules/ve/server/static");
-    static_config->set("enable", true);
-    static_config->set("config/port", static_port);
-    static_config->set("config/max_retry", 0);
-    auto mount = static_config->at("config/mounts")->append();
+    auto* invalid = options.at("modules/ve/service/node/server/invalid/config");
+    invalid->set("transport", "tcp");
+    invalid->set("schema", "unknown");
+    invalid->set("port", 0);
+    auto* outbound = options.at("modules/ve/service/node/client/local/config");
+    outbound->set("transport", "tcp");
+    outbound->set("schema", "msgpack");
+    outbound->set("port", ports[4]);
+    auto hosting_port = unusedPort();
+    auto hosting_root = std::filesystem::temp_directory_path()
+        / ("ve_service_test_" + std::to_string(hosting_port));
+    std::filesystem::create_directory(hosting_root);
+    std::ofstream(hosting_root / "probe.txt") << "static-probe-424242";
+    auto hosting_config = options.at("modules/ve/service/hosting/server/http");
+    hosting_config->set("enable", true);
+    hosting_config->set("config/port", hosting_port);
+    hosting_config->set("config/max_retry", 0);
+    auto mount = hosting_config->at("config/mounts")->append();
     mount->set("prefix", "/");
-    mount->set("root", static_root.string());
+    mount->set("root", hosting_root.string());
     auto proxy = mount->at("proxy")->append();
     proxy->set("prefix", "/proxy");
     proxy->set("target", "http://127.0.0.1:" + std::to_string(ports[0]) + "/command/_test.service.slow");
     entry::setup(&options);
+    int replListeningEvents = 0;
+    auto* listening = d("ve/service/terminal/server/repl/runtime/listening");
+    listening->onChanged(nullptr, [&](const Var&, const Var&) { ++replListeningEvents; });
     entry::init();
     d("probe")->set(424242);
     Data* read_probe = d("read_probe");
@@ -1390,9 +1414,43 @@ int main(int argc, char** argv)
 
     int result = 0;
     try {
+        for (std::size_t i = 0; i < ports.size(); ++i) {
+            const std::string path = std::string("ve/service/") + endpoints[i].path;
+            auto* endpoint = data::root()->find(path);
+            require(endpoint && endpoint->get("runtime/listening").toBool()
+                    && endpoint->get("runtime/port").toInt() == ports[i],
+                    ("Missing listener state under " + path).c_str());
+        }
         checkAsyncBatchShutdown(true);
         checkAsyncBatchShutdown(false);
         checkReplAsyncShutdown();
+        require(!data::root()->find("ve/service/default"), "service template survived startup");
+        require(!data::root()->find("ve/service/node/server/ignored"), "customized services inherited the file template");
+        require(!data::root()->find("ve/service/node/server/http"), "default HTTP endpoint leaked into named config");
+        auto* invalidState = data::root()->find("ve/service/node/server/invalid/runtime");
+        require(invalidState && !invalidState->get("listening").toBool(true)
+                && !invalidState->get("last_error").toString().empty(), "invalid schema was not reported");
+        require(!data::root()->find("ve/service/node/client/local/enable"),
+                "the node client added an enable flag");
+        auto* local = service::binTcpClient("local");
+        require(local && local->isConnected() && data::root()->get("ve/service/node/client/local/runtime/connected").toBool(),
+                "configured binary client did not connect");
+        {
+            Data request;
+            request.set("op", "get");
+            request.set("params/path", "probe");
+            Var response;
+            require(local->call(schema::VarS::fromData(&request), response, 2000),
+                    "named MessagePack request failed");
+            Data reply;
+            require(schema::VarS::toData(&reply, response) && reply.get("data/value").toInt() == 424242,
+                    "named MessagePack client received an incorrect value");
+        }
+        {
+            Peer<TcpClientTag> second(ports[6]);
+            second.send(R"({"op":"get","params":{"path":"probe"}})");
+            second.expect("424242");
+        }
         checkTransport<HttpClientTag>("HTTP", ports[0], gate);
         checkTransport<WsClientTag>("WS", ports[1], gate);
         checkTransport<TcpClientTag>("TCP", ports[2], gate);
@@ -1400,7 +1458,7 @@ int main(int argc, char** argv)
         checkTransport<TcpClientTag, Wire::Binary>("Bin TCP", ports[4], gate);
         checkTransport<TcpClientTag, Wire::Repl>("REPL", ports[5], gate);
         checkHttpRoutes(ports[0], gate);
-        checkStatic(static_port, gate);
+        checkHosting(hosting_port, gate);
         checkBinTcpClient(ports[4], gate);
         checkHostAndEphemeralPorts();
         checkWebSecurity();
@@ -1411,8 +1469,16 @@ int main(int argc, char** argv)
     }
     gate.release();
     entry::deinit();
+    if (data::root()->get("ve/service/node/client/local/runtime/connected").toBool(true)) {
+        std::cerr << "FAIL configured binary client did not disconnect" << std::endl;
+        result = 1;
+    }
+    if (listening->getBool(true) || replListeningEvents < 2) {
+        std::cerr << "FAIL terminal listener did not report start and stop" << std::endl;
+        result = 1;
+    }
     bound->remove("_loop");
     command_loop.stop();
-    std::filesystem::remove_all(static_root);
+    std::filesystem::remove_all(hosting_root);
     return result;
 }

@@ -100,7 +100,7 @@ int main() {
 
 C++ also provides `ve::Pipeline`, loop scheduling and `ve::Var` storage for pointers and callables. These are local execution features. The wire protocol carries serializable values, command metadata and results.
 
-The C++ source dependencies are bundled. HTTPS upstreams in the static proxy use system OpenSSL when available. Set `VE_ENABLE_SSL=ON` to require it or `OFF` to omit it.
+The C++ source dependencies are bundled. HTTPS upstreams in the hosting service use system OpenSSL when available. Set `VE_ENABLE_SSL=ON` to require it or `OFF` to omit it.
 
 ## Optional C++ adapters
 

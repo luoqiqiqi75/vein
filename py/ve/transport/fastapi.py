@@ -43,10 +43,8 @@ def _http_norm(raw_path: str) -> str:
 
 
 def _origins(node: Data) -> list[str]:
-    config = node.find("config/allowed_origins")
-    if config is None:
-        config = node.find("config/cors_origins")
-    value = config.to_native() if config is not None else node.get("config/cors_origin")
+    config = node.find("config/origins")
+    value = config.to_native() if config is not None else None
     if isinstance(value, list):
         return [str(o) for o in value if o]
     return [value] if isinstance(value, str) and value else []
@@ -98,6 +96,7 @@ def attach_to(
     assets: AssetMountTable = global_asset,
     registry: Optional[CommandRegistry] = None,
     ws_path: Optional[str] = None,
+    origins: Optional[Sequence[str]] = None,
 ) -> Any:
     """Attach VE Node WS + unified HTTP (/d, /a, /cmd, /data, /asset, /command, /ve, /health) endpoints."""
     from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
@@ -111,10 +110,14 @@ def attach_to(
                else SyncHub(root_getter, registry))
     start_mono = time.monotonic()
     root0 = root_getter()
-    http_d = root0.at("ve/server/node/http")
-    ws_d = root0.at("ve/server/node/ws")
-    http_origins = _origins(http_d) if http_d.get("config/cors", True) else []
-    ws_origins = _origins(ws_d) if ws_d.find("config/allowed_origins") is not None else http_origins
+    http_d = root0.at("ve/service/node/server/http")
+    ws_d = root0.at("ve/service/node/server/ws")
+    if origins is not None:
+        origin_list = list(origins)
+        http_d.at("config/origins").from_native(origin_list, COPY_STRICT)
+        ws_d.at("config/origins").from_native(origin_list, COPY_STRICT)
+    http_origins = _origins(http_d)
+    ws_origins = _origins(ws_d) if ws_d.find("config/origins") is not None else http_origins
     http_limit = _limit(http_d)
     ws_limit = _limit(ws_d, http_limit)
 
@@ -133,7 +136,9 @@ def attach_to(
     routes = APIRouter(dependencies=[Depends(check_origin)])
     eff_ws_path = ws_path or ws_d.get("config/path") or "/ws"
     with batch():
-        ws_d.update("enable", True)
+        for transport, endpoint in (("http", http_d), ("ws", ws_d)):
+            endpoint.at("config").update("transport", transport)
+            endpoint.at("config").update("schema", "json")
         ws_d.at("config").update("path", eff_ws_path)
         ws_d.at("config").update("root", "/")
         ws_d.at("runtime").update("listening", True)
@@ -351,8 +356,7 @@ def attach_to(
 def create_app(
     hub: Optional[SyncHub] = None,
     *,
-    cors: Optional[bool] = None,
-    cors_origins: Optional[Sequence[str]] = None,
+    origins: Optional[Sequence[str]] = None,
     lifespan: Any = None,
     root_getter=global_data.root,
     assets: AssetMountTable = global_asset,
@@ -362,25 +366,21 @@ def create_app(
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
 
-    http_d = root_getter().at("ve/server/node/http")
-    origins = list(cors_origins) if cors_origins is not None else _origins(http_d)
-    eff_cors = bool(http_d.get("config/cors", bool(origins)) if cors is None else cors)
-    if cors is None and cors_origins is not None:
-        eff_cors = bool(origins)
+    http_d = root_getter().at("ve/service/node/server/http")
+    eff_origins = list(origins) if origins is not None else _origins(http_d)
 
     with batch():
-        http_d.update("enable", True)
-        http_d.at("config").update("cors", eff_cors)
-        http_d.at("config/allowed_origins").from_native(origins, COPY_STRICT)
+        if origins is not None or eff_origins:
+            http_d.at("config/origins").from_native(eff_origins, COPY_STRICT)
         http_d.at("config").update("root", http_d.get("config/root", default="/") or "/")
         http_d.at("runtime").update("listening", True)
 
     app = FastAPI(title="VE Python Node Service", lifespan=lifespan)
-    if eff_cors and origins:
+    if eff_origins:
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=origins,
-            allow_credentials=("*" not in origins),
+            allow_origins=eff_origins,
+            allow_credentials=("*" not in eff_origins),
             allow_methods=["*"],
             allow_headers=["*"],
         )
@@ -393,15 +393,14 @@ async def serve(
     hub: Optional[SyncHub] = None,
     log_level: str = "warning",
     *,
-    cors: Optional[bool] = None,
-    cors_origins: Optional[Sequence[str]] = None,
+    origins: Optional[Sequence[str]] = None,
 ) -> None:
     """Start standalone VE Node server (FastAPI + Uvicorn)."""
     import uvicorn
 
     root = global_data.root()
-    http_d = root.at("ve/server/node/http")
-    ws_d = root.at("ve/server/node/ws")
+    http_d = root.at("ve/service/node/server/http")
+    ws_d = root.at("ve/service/node/server/ws")
     eff_host = str(host or http_d.get("config/host", default="127.0.0.1") or "127.0.0.1")
     eff_port = int(http_d.get("config/port", default=12000) if port is None else port)
     raw_ping = ws_d.get("config/ping_interval_ms", default=0)
@@ -409,12 +408,13 @@ async def serve(
     with batch():
         http_d.at("config").update("host", eff_host)
         http_d.at("config").update("port", eff_port)
+        ws_d.at("config").update("port", eff_port)
         ws_d.at("config").update("ping_interval_ms", ping_ms)
         http_d.at("runtime").update("host", eff_host)
         http_d.at("runtime").update("port", eff_port)
         http_d.at("runtime").update("listening", True)
 
-    app = create_app(hub, cors=cors, cors_origins=cors_origins)
+    app = create_app(hub, origins=origins)
     ws_ping = (ping_ms / 1000.0) if ping_ms > 0 else None
     config = uvicorn.Config(
         app,

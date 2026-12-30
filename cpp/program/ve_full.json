@@ -33,112 +33,119 @@
           },
           "plugin": {
             "fixed": true
-          }
-        }
-      },
-      "client": {
-        "terminal": {
-          "stdio": {
-            "enabled": false
           },
-          "tcp": {
-            "enabled": false,
-            "config": {
-              "host": "127.0.0.1",
-              "port": 10000,
-              "connect_timeout_ms": 2000,
-              "disconnect_timeout_ms": 2000
-            }
+          "file_io": {
+            "data_root": "./data"
           }
         }
       },
-      "server": {
-        "file_io": {
-          "data_root": "./data"
-        },
-        "terminal": {
-          "repl": {
-            "enable": true,
-            "config": {
-              "port": 10000,
-              "max_retry": -1,
-              "root": "/",
-              "banner": true,
-              "title": true,
-              "prompt_color": true,
-              "use_current": false,
-              "prompt_path_color": "\u001b[36m",
-              "prompt_symbol_color": "\u001b[32m",
+      "service": {
+        "customize": false,
+        "default": {
+          "node": {
+            "server": {
+              "http": {
+                "config": {
+                  "transport": "http",
+                  "schema": "json",
+                  "port": 12000,
+                  "max_retry": -1,
+                  "root": "/"
+                }
+              },
+              "ws": {
+                "config": {
+                  "transport": "ws",
+                  "schema": "json",
+                  "port": 12100,
+                  "max_retry": -1,
+                  "root": "/",
+                  "max_payload": 16777216
+                }
+              },
               "tcp": {
-                "server_line_echo": false
+                "config": {
+                  "transport": "tcp",
+                  "schema": "json",
+                  "port": 12200,
+                  "max_retry": -1,
+                  "root": "/"
+                }
+              },
+              "udp": {
+                "config": {
+                  "transport": "udp",
+                  "schema": "json",
+                  "port": 12300,
+                  "max_retry": -1,
+                  "root": "/",
+                  "reply": true
+                }
+              },
+              "bin": {
+                "config": {
+                  "transport": "tcp",
+                  "schema": "msgpack",
+                  "port": 11000,
+                  "max_retry": -1,
+                  "root": "/"
+                }
               }
             }
           },
-          "ai": {
-            "enable": true,
-            "config": {
-              "port": 10100,
-              "max_retry": -1,
-              "root": "/",
-              "banner": false,
-              "title": false,
-              "prompt_color": false,
-              "use_current": false
-            }
-          }
-        },
-        "bin": {
-          "tcp": {
-            "enable": true,
-            "config": {
-              "port": 11000,
-              "max_retry": -1,
-              "root": "/"
-            }
-          }
-        },
-        "node": {
-          "http": {
-            "enable": true,
-            "config": {
-              "port": 12000,
-              "max_retry": -1,
-              "root": "/"
+          "hosting": {
+            "server": {
+              "http": {
+                "enable": false,
+                "config": {
+                  "port": 12400,
+                  "max_retry": -1,
+                  "mounts": []
+                }
+              }
             }
           },
-          "ws": {
+          "terminal": {
             "enable": true,
-            "config": {
-              "port": 12100,
-              "max_retry": -1,
-              "root": "/",
-              "max_payload": 16777216
+            "client": {
+              "mode": "",
+              "config": {
+                "host": "127.0.0.1",
+                "port": 10000,
+                "connect_timeout_ms": 2000
+              }
+            },
+            "server": {
+              "repl": {
+                "enable": true,
+                "config": {
+                  "port": 10000,
+                  "max_retry": -1,
+                  "root": "/",
+                  "banner": true,
+                  "title": true,
+                  "prompt_color": true,
+                  "use_current": false,
+                  "prompt_path_color": "\u001b[36m",
+                  "prompt_symbol_color": "\u001b[32m",
+                  "tcp": {
+                    "server_line_echo": false
+                  }
+                }
+              },
+              "ai": {
+                "enable": true,
+                "config": {
+                  "port": 10100,
+                  "max_retry": -1,
+                  "root": "/",
+                  "banner": false,
+                  "title": false,
+                  "prompt_color": false,
+                  "use_current": false
+                }
+              }
             }
-          },
-          "tcp": {
-            "enable": true,
-            "config": {
-              "port": 12200,
-              "max_retry": -1,
-              "root": "/"
-            }
-          },
-          "udp": {
-            "enable": true,
-            "config": {
-              "port": 12300,
-              "max_retry": -1,
-              "root": "/",
-              "reply": true
-            }
-          }
-        },
-        "static": {
-          "enable": false,
-          "config": {
-            "port": 12400,
-            "max_retry": -1,
-            "mounts": []
           }
         }
       }

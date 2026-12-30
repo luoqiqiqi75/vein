@@ -5,7 +5,7 @@
 
 #include <QtWebView>
 
-// ready() runs in reverse priority order. Read the bound ports after ve.server
+// ready() runs in reverse priority order. Read the bound ports after ve.service
 // (50) and publish the URL before ve.qt.launch (6) loads the QML page.
 VE_REGISTER_PRIORITY_MODULE(browser, BrowserModule, 30)
 
@@ -17,10 +17,10 @@ BrowserModule::BrowserModule()
 void BrowserModule::ready()
 {
     const auto* root = ve::data::root();
-    const int http = root->get("ve/server/static/runtime/port").toInt();
-    const int ws = root->get("ve/server/node/ws/runtime/port").toInt();
+    const int http = root->get("ve/service/hosting/server/http/runtime/port").toInt();
+    const int ws = root->get("ve/service/node/server/ws/runtime/port").toInt();
     if (http <= 0 || http > 65535 || ws <= 0 || ws > 65535) {
-        veLogE << "[browser] Static HTTP and WebSocket listeners are required";
+        veLogE << "[browser] HTTP hosting and WebSocket listeners are required";
         return;
     }
 

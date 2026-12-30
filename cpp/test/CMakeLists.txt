@@ -50,11 +50,14 @@ target_link_libraries(ve_data_value_bench PRIVATE Vein::ve)
 add_executable(ve_var_copy_bench EXCLUDE_FROM_ALL runtime/bench_var_copy.cpp)
 target_link_libraries(ve_var_copy_bench PRIVATE Vein::ve)
 
+add_executable(ve_terminal_test runtime/test_terminal_client.cpp)
+target_link_libraries(ve_terminal_test PRIVATE Vein::ve ve_dep_libhv)
+
 add_executable(ve_service_test service/test_connections.cpp)
 target_link_libraries(ve_service_test PRIVATE Vein::ve ve_dep_libhv)
 
-add_executable(ve_static_proxy_test service/test_static_proxy.cpp)
-target_link_libraries(ve_static_proxy_test PRIVATE Vein::ve ve_dep_libhv)
+add_executable(ve_hosting_proxy_test service/test_hosting_proxy.cpp)
+target_link_libraries(ve_hosting_proxy_test PRIVATE Vein::ve ve_dep_libhv)
 
 if(UNIX AND NOT ANDROID)
     target_link_libraries(ve_test PRIVATE pthread dl)
@@ -70,6 +73,14 @@ message(STATUS "")
 
 add_test(NAME core COMMAND ve_test)
 add_test(NAME runtime_config COMMAND ve_runtime_config_test)
+add_test(NAME terminal_client COMMAND ve_terminal_test)
+add_test(NAME terminal_remote COMMAND ve_terminal_test tcp)
+add_test(NAME terminal_configured COMMAND ve_terminal_test configured)
+add_test(NAME terminal_excluded COMMAND ve_terminal_test excluded)
+add_test(NAME terminal_conflict COMMAND ve_terminal_test conflict)
+set_tests_properties(terminal_client terminal_remote terminal_configured terminal_excluded terminal_conflict
+    PROPERTIES TIMEOUT 10 FAIL_REGULAR_EXPRESSION "command queue timeout|unknown: help|unknown: plugin")
 add_test(NAME service COMMAND ve_service_test)
-add_test(NAME static_proxy COMMAND ve_static_proxy_test)
-set_tests_properties(service static_proxy PROPERTIES TIMEOUT 90)
+add_test(NAME service_shutdown COMMAND ve_service_test --entry-shutdown)
+add_test(NAME hosting_proxy COMMAND ve_hosting_proxy_test)
+set_tests_properties(service service_shutdown hosting_proxy PROPERTIES TIMEOUT 90)

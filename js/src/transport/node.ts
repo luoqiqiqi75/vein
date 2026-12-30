@@ -215,9 +215,9 @@ export function attachTo(server: Server, options: AttachOptions = {}): AttachedS
   return attach(server, options, false);
 }
 
-function attach(server: Server, options: AttachOptions, standalone: boolean): AttachedService {
+function attach(server: Server, options: ServerOptions, standalone: boolean): AttachedService {
   const rootGetter = options.rootGetter ?? data.root;
-  const config = rootGetter().at("ve/server/node");
+  const config = rootGetter().at("ve/service/node/server");
   const wsPath = options.wsPath ?? config.get<string>("ws/config/path") ?? "/ws";
   const maxPayload = options.maxPayload
     ?? Number(config.get("ws/config/max_payload") ?? config.get("http/config/max_payload") ?? 16 * 1024 * 1024);
@@ -230,7 +230,8 @@ function attach(server: Server, options: AttachOptions, standalone: boolean): At
   config.at("ws/config").update("max_payload", maxPayload);
   config.at("ws/config").update("ping_interval_ms", pingIntervalMs);
   if (options.origins !== undefined) {
-    config.at("ws/config/allowed_origins").fromNative([...options.origins], COPY_STRICT);
+    config.at("http/config/origins").fromNative([...options.origins], COPY_STRICT);
+    config.at("ws/config/origins").fromNative([...options.origins], COPY_STRICT);
   }
   const assets = options.assets ?? asset;
   let registry = options.registry;
@@ -241,8 +242,8 @@ function attach(server: Server, options: AttachOptions, standalone: boolean): At
   const hub = new SyncHub(rootGetter, registry);
   const handle = requestHandler(hub, assets, httpLimit);
 
-  function readAllowedOrigins(): { allowed: Set<string>; allowedHosts: Set<string> } {
-    const node = config.find("ws/config/allowed_origins") ?? config.find("http/config/allowed_origins");
+  function readOrigins(): { allowed: Set<string>; allowedHosts: Set<string> } {
+    const node = config.find("ws/config/origins") ?? config.find("http/config/origins");
     const raw = node?.toNative();
     const list = Array.isArray(raw) ? raw.map(String) : (typeof raw === "string" && raw ? [raw] : []);
     const allowed = new Set(list);
@@ -270,7 +271,7 @@ function attach(server: Server, options: AttachOptions, standalone: boolean): At
     const origin = req.headers.origin;
     const loopback = isServerLoopback();
     const needAllowed = Boolean(origin) || (loopback && Boolean(rawHost) && !isLoopbackHost(parseHostName(rawHost!)));
-    const { allowed, allowedHosts } = needAllowed ? readAllowedOrigins() : { allowed: new Set<string>(), allowedHosts: new Set<string>() };
+    const { allowed, allowedHosts } = needAllowed ? readOrigins() : { allowed: new Set<string>(), allowedHosts: new Set<string>() };
     if (loopback && rawHost) {
       const hostName = parseHostName(rawHost);
       if (!isLoopbackHost(hostName) && !allowedHosts.has(hostName)) {
@@ -429,6 +430,10 @@ function attach(server: Server, options: AttachOptions, standalone: boolean): At
     if (!address || typeof address === "string") return;
     const host = options.host ?? address.address;
     for (const transport of ["http", "ws"]) {
+      const settings = config.at(transport + "/config");
+      settings.update("transport", transport);
+      settings.update("schema", "json");
+      settings.update("port", options.port ?? address.port);
       const runtime = config.at(transport + "/runtime");
       runtime.update("host", host);
       runtime.update("port", address.port);
@@ -473,7 +478,7 @@ function attach(server: Server, options: AttachOptions, standalone: boolean): At
 /** Serve the native JS runtime over HTTP and WebSocket on one port. */
 export async function serve(options: ServerOptions = {}): Promise<RunningServer> {
   const root = (options.rootGetter ?? data.root)();
-  const config = root.at("ve/server/node");
+  const config = root.at("ve/service/node/server");
   const host = options.host ?? config.get<string>("http/config/host") ?? "127.0.0.1";
   const port = options.port ?? config.get<number>("http/config/port") ?? 12000;
   const server = createServer();
@@ -487,7 +492,7 @@ export async function serve(options: ServerOptions = {}): Promise<RunningServer>
   }
   let attached: AttachedService;
   try {
-    attached = attach(server, { ...options, host, http: true }, true);
+    attached = attach(server, { ...options, host, port, http: true }, true);
   } catch (error) {
     server.close();
     throw error;

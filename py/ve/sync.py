@@ -1,4 +1,4 @@
-"""Framework-agnostic VE Envelope v2.2 engine (aligned with C++ ``cpp/src/service/node_commands.cpp``).
+"""Framework-agnostic VE Envelope v2.2 engine (aligned with C++ ``cpp/src/service/node/node_commands.cpp``).
 
 Zero web-framework dependencies: transport adapters (FastAPI, Starlette, aiohttp,
 websockets, etc.) only implement the tiny PeerConnection protocol.
@@ -110,13 +110,13 @@ class SyncHub:
         loop = asyncio.get_running_loop()
         self._loop = loop
         self._peers[conn.peer_id] = _PeerSession(conn, loop)
-        self._root_getter().at("ve/server/node/ws/runtime").update("connections", len(self._peers))
+        self._root_getter().at("ve/service/node/server/ws/runtime").update("connections", len(self._peers))
 
     def on_disconnect(self, peer_id: str) -> None:
         session = self._peers.pop(peer_id, None)
         if session is not None:
             session.clear_subscriptions()
-        self._root_getter().at("ve/server/node/ws/runtime").update("connections", len(self._peers))
+        self._root_getter().at("ve/service/node/server/ws/runtime").update("connections", len(self._peers))
 
     async def _safe_send(self, conn: PeerConnection, payload: Dict[str, Any]) -> None:
         try:

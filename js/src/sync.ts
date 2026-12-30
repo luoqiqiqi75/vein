@@ -82,7 +82,7 @@ export class SyncHub {
   open(send: Peer["send"]) {
     const peer: Peer = {send, subscriptions: new Map()};
     this.#peers.add(peer);
-    const updateCount = () => this.rootGetter().at("ve/server/node/ws/runtime").update("connections", this.#peers.size);
+    const updateCount = () => this.rootGetter().at("ve/service/node/server/ws/runtime").update("connections", this.#peers.size);
     updateCount();
     return {
       handle: (message: unknown) => this.handleMessage(message, peer),

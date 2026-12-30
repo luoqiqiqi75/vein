@@ -1,18 +1,17 @@
 // ----------------------------------------------------------------------------
-// entry.cpp - ve::entry, ve::version, ve::plugin implementations
+// entry.cpp - ve::entry and ve::plugin implementations
 // ----------------------------------------------------------------------------
 #include "ve/entry.h"
 #include "ve/core/loop.h"
 #include "ve/core/schema.h"
-#include "ve/core/impl/json.h"
+#include "ve/core/res.h"
 #include "ve/core/log.h"
 #include "platform/os.h"
 #include "platform/process_signal.h"
 
-#include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <queue>
-#include <filesystem>
 
 #define VE_MIN_API 0
 
@@ -36,6 +35,7 @@ struct EntryState {
     char**             argv = nullptr;
     std::string        app_name;
     bool               verbose = false;
+    bool               help = false;
     bool               deinitializing = false;
 };
 
@@ -62,14 +62,6 @@ bool endsWith(const std::string& s, const std::string& suffix)
         });
 }
 
-/// Avoid treating the next argv after `-r` as host:port when it is clearly a config or plugin path
-/// (e.g. `ve.exe -r ve.json` must still load ve.json as config).
-bool looksLikeConfigOrPluginArg(std::string_view arg)
-{
-    std::string s(arg);
-    return endsWith(s, ".json") || endsWith(s, ".dll") || endsWith(s, ".so") || endsWith(s, ".dylib");
-}
-
 bool isPluginPath(const std::string& s)
 {
     return endsWith(s, ".dll") || endsWith(s, ".so") || endsWith(s, ".dylib");
@@ -82,39 +74,6 @@ std::string canonicalPluginName(const std::string& path)
     if (isPluginPath(name)) name.resize(name.rfind('.'));
     if (name.size() > 3 && name.compare(0, 3, "lib") == 0) name.erase(0, 3);
     return name;
-}
-
-bool parseHostPort(std::string_view input, std::string& host, int& port)
-{
-    if (input.empty()) {
-        return false;
-    }
-
-    std::string value(input);
-    size_t colon = value.rfind(':');
-    if (colon == std::string::npos) {
-        host = value;
-        return !host.empty();
-    }
-
-    std::string maybe_port = value.substr(colon + 1);
-    if (maybe_port.empty()) {
-        return false;
-    }
-    if (!std::all_of(maybe_port.begin(), maybe_port.end(), [](char ch) { return ch >= '0' && ch <= '9'; })) {
-        host = value;
-        return !host.empty();
-    }
-
-    host = value.substr(0, colon);
-    if (host.empty()) {
-        return false;
-    }
-    int parsed = 0;
-    auto [ptr, ec] = std::from_chars(maybe_port.data(), maybe_port.data() + maybe_port.size(), parsed);
-    if (ec != std::errc{} || ptr != maybe_port.data() + maybe_port.size()) return false;
-    port = parsed;
-    return port > 0 && port <= 65535;
 }
 
 std::string parentKey(const std::string& key)
@@ -131,101 +90,88 @@ std::string parentKey(const std::string& key)
 
 namespace entry {
 
-// --- CLI parse -------------------------------------------------------------
-//
-// Parse argv into a fresh options node, plus fill in argc/argv/app_name on the
-// entry state. Every flag writes straight to the path it will occupy on
-// /ve/entry, so there is no second representation to keep in sync. Tokens VE
-// does not recognize are left alone — they stay in the argv subtree for the
-// application to parse, so adding a flag here cannot break a downstream
-// launcher. On error prints to stderr and returns false.
+// --- Startup options -------------------------------------------------------
 
-namespace {
-
-bool parseArgs(int argc, char** argv, Data* opts_d)
+bool setup(int argc, char** argv)
 {
+    Data settings;
     auto& g = G();
+    g.help = false;
     g.argc = argc;
     g.argv = argv;
-    g.verbose = false;
+    if (argc > 0 && argv[0]) g.app_name = std::filesystem::path(argv[0]).stem().string();
 
-    if (argc > 0 && argv[0]) {
-        namespace fs = std::filesystem;
-        g.app_name = fs::path(argv[0]).stem().string();
-    }
-
-    // Every token, verbatim — VE-consumed or not.
-    Data* argv_d = opts_d->at("argv");
+    auto* args = settings.at("argv");
     for (int i = 0; i < argc; ++i) {
-        if (argv[i]) argv_d->append("")->set(Var(std::string(argv[i])));
+        if (argv[i]) args->append()->set(argv[i]);
     }
-
-    bool terminal = false;
-    bool remote_terminal = false;
-    std::string remote_host = "127.0.0.1";
-    int remote_port = 10000;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if ((arg == "--config" || arg == "-c") && i + 1 < argc) {
-            opts_d->at("config_file")->set(Var(std::string(argv[++i])));
-        } else if (arg == "--verbose" || arg == "-v") {
-            opts_d->at("verbose")->set(Var(true));
-        } else if (arg == "--terminal" || arg == "--local-terminal" || arg == "-t") {
-            terminal = true;
-        } else if (arg == "--remote" || arg == "--remote-terminal" || arg == "-r") {
-            remote_terminal = true;
-            if (i + 1 < argc && argv[i + 1][0] != '-') {
-                const char* next = argv[i + 1];
-                if (!looksLikeConfigOrPluginArg(next)) {
-                    if (!parseHostPort(next, remote_host, remote_port)) {
-                        std::cerr << "Invalid remote endpoint: " << next << '\n';
-                        return false;
-                    }
-                    ++i;
-                }
-            }
-        } else if (arg.rfind("--remote=", 0) == 0) {
-            remote_terminal = true;
-            if (!parseHostPort(arg.substr(9), remote_host, remote_port)) {
-                std::cerr << "Invalid remote endpoint: " << arg.substr(9) << '\n';
+        const std::string_view arg(argv[i]);
+        if (arg == "--") break;
+        if (arg.size() < 2 || arg.front() != '-') {
+            std::cerr << "Unexpected argument: " << arg << '\n';
+            return false;
+        }
+
+        const bool long_form = arg[1] == '-';
+        auto tail = arg.substr(long_form ? 2 : 1);
+        while (!tail.empty()) {
+            const auto split = long_form ? tail.find('=') : 1;
+            const auto name = tail.substr(0, split);
+            tail.remove_prefix(name.size());
+            const bool attached = !tail.empty() && tail.front() == '=';
+            const bool verbose = name == "v" || name == "verbose";
+            const bool help = name == "h" || name == "help";
+            if (name.empty() || (attached && (verbose || help))) {
+                std::cerr << "Invalid option: " << arg << '\n';
                 return false;
             }
-        } else if (arg.rfind("--remote-terminal=", 0) == 0) {
-            remote_terminal = true;
-            if (!parseHostPort(arg.substr(18), remote_host, remote_port)) {
-                std::cerr << "Invalid remote endpoint: " << arg.substr(18) << '\n';
+            if (verbose || help) {
+                settings.set(verbose ? "verbose" : "help", true);
+                continue;
+            }
+
+            const bool config = name == "c" || name == "config";
+            const bool plugin = name == "p" || name == "plugin";
+            std::string_view value;
+            if (attached || ((config || plugin) && !tail.empty())) {
+                value = attached ? tail.substr(1) : tail;
+                tail = {};
+            } else if (tail.empty() && i + 1 < argc && argv[i + 1][0] != '-') {
+                value = argv[++i];
+            }
+
+            if ((config || plugin) && value.empty()) {
+                std::cerr << "Missing value for " << arg << '\n';
                 return false;
             }
-        } else if (arg[0] != '-') {
-            if (isPluginPath(arg)) {
-                opts_d->at("plugins")->append("")->at("path")->set(Var(arg));
-            } else if (endsWith(arg, ".json") && !opts_d->find("config_file")) {
-                opts_d->at("config_file")->set(Var(arg));
+            if (config) settings.set("config_file", std::string(value));
+            else if (plugin) settings.at("plugins")->append()->set("path", std::string(value));
+            else {
+                // A plugin can load after setup(). Preserve each occurrence
+                // and let its module interpret the name and value.
+                auto* option = settings.at("options")->append(std::string(name));
+                if (value.data()) option->set(std::string(value));
+                else option->set(true);
             }
         }
-        // Anything else: not ours. It is already in the argv subtree.
     }
-
-    if (terminal && remote_terminal) {
-        std::cerr << "Local terminal (-t/--terminal) and remote terminal (-r/--remote) are mutually exclusive.\n";
+    if (settings.get("help").toBool()) {
+        g.help = true;
+        std::cout << "Usage: " << g.app_name << " [options] [-- application-arguments]\n"
+                  << "  -c, --config FILE       Load startup configuration (default ve.json)\n"
+                  << "  -p, --plugin PATH       Load a plugin (repeatable)\n"
+                  << "  -v, --verbose           Log startup and shutdown\n"
+                  << "  -h, --help              Show this help\n";
+        for (const auto& key : module::factory().keys())
+            std::cout << res::read(Data::normalize(key, VE_FACTORY_KEY_SEP) + "/options.txt");
         return false;
     }
-    if (terminal) {
-        opts_d->at("modules/ve/client/terminal/stdio/enabled")->set(Var(true));
-    }
-    if (remote_terminal) {
-        // A CLI remote terminal is a thin client.  Remember that distinction
-        // explicitly so init() does not construct the application's drivers,
-        // inference engines, and servers before attempting the TCP connection.
-        opts_d->at("remote_client")->set(Var(true));
-        Data* tcp = opts_d->at("modules/ve/client/terminal/tcp");
-        tcp->at("enabled")->set(Var(true));
-        tcp->at("config/host")->set(Var(remote_host));
-        tcp->at("config/port")->set(Var(remote_port));
-    }
-    return true;
+    return setup(&settings);
 }
+
+namespace {
 
 // Startup settings are applied after the file/caller overlay, before modules.
 bool applyRuntimeSettings(Data* entry_d)
@@ -298,7 +244,7 @@ bool setup(Data* options_d)
     // anonymous (#0, #1, ...), so a regular tree copy would otherwise merge
     // the CLI's first element onto the file's first element and silently
     // replace it. Keep the documented load order instead: file entries first,
-    // then positional .so/.dll/.dylib arguments.
+    // then explicit --plugin arguments.
     if (options_d) {
         if (Data* cli_plugins = options_d->find("plugins")) {
             Data* file_plugins = entry_d->at("plugins");
@@ -326,15 +272,6 @@ bool setup(Data* options_d)
     return true;
 }
 
-bool setup(int argc, char** argv)
-{
-    Data opts("options");
-    if (!parseArgs(argc, argv, &opts)) {
-        return false;
-    }
-    return setup(&opts);
-}
-
 bool setup(const std::string& config_file)
 {
     Data opts("options");
@@ -345,6 +282,27 @@ bool setup(const std::string& config_file)
 // --- init ------------------------------------------------------------------
 
 namespace {
+
+bool selectsModule(const Data& settings, std::string_view key)
+{
+    auto inBranch = [](std::string_view name, std::string_view prefix) {
+        return !prefix.empty() && name.substr(0, prefix.size()) == prefix
+            && (name.size() == prefix.size() || name[prefix.size()] == VE_FACTORY_KEY_SEP);
+    };
+    if (const auto* excluded = settings.find("blacklist")) {
+        for (auto* item : *excluded) {
+            if (inBranch(key, item->getString())) return false;
+        }
+    }
+    const auto* included = settings.find("whitelist");
+    if (!included || included->empty()) return true;
+    for (auto* item : *included) {
+        const auto branch = item->getString();
+        // Selecting a branch also selects its registered ancestors.
+        if (inBranch(key, branch) || inBranch(branch, key)) return true;
+    }
+    return false;
+}
 
 void loadPlugins(const Data* plugins, bool verbose)
 {
@@ -377,34 +335,22 @@ struct ModuleCandidate {
 };
 using ModuleTree = Hash<Vector<ModuleCandidate>>;
 
-ModuleTree selectModules(const Factory& module_factory, const Data* entry_d)
+ModuleTree selectModules(const Factory& module_factory, Data* entry_d)
 {
-    const Data* modules_config = entry_d->find("modules");
-    const bool remote_client = entry_d->get("remote_client").toBool(false);
-
-    Vector<std::string> blacklist;
-    if (Data* black = entry_d->find("blacklist")) {
-        for (Data* item : black->children()) blacklist.push_back(item->getString());
-    }
-
+    auto* modules_config = entry_d->at("modules");
     // Factory traversal visits parents first. Skip namespace-only ancestors
     // while keeping the tree's sibling order for equal priorities.
     ModuleTree children;
     children.try_emplace("");
     for (const auto& key : module_factory.keys()) {
-        auto inBranch = [&](std::string_view prefix) {
-            return !prefix.empty() && key.compare(0, prefix.size(), prefix) == 0
-                && (key.size() == prefix.size() || key[prefix.size()] == VE_FACTORY_KEY_SEP);
-        };
-        if (remote_client && !inBranch("ve.core") && !inBranch("ve.client")) continue;
-        if (std::any_of(blacklist.begin(), blacklist.end(), inBranch)) continue;
-
-        // Service modules are opt-in and need a matching config subtree.
-        const Data* config = modules_config ? modules_config->find(key, VE_FACTORY_KEY_SEP) : nullptr;
-        if (!config && key.rfind("ve.service.", 0) == 0) continue;
-
+        auto* config = modules_config->find(key, VE_FACTORY_KEY_SEP);
+        if (!selectsModule(*entry_d, key)) {
+            // A selected parent copies its subtree. Drop skipped descendants from
+            // the staging tree before copying so they cannot appear as live modules.
+            if (config) config->parent()->remove(config);
+            continue;
+        }
         const Data* entry = module_factory.entry(key);
-        if (!entry) continue;
         std::string parent = parentKey(key);
         while (!children.has(parent)) parent = parentKey(parent);
         children[parent].push_back({key, entry->get("priority").toInt(100), config});
@@ -437,7 +383,8 @@ Vector<ModuleSlot> planModules(ModuleTree children, bool verbose)
                 ++indegree[i];
             }
             Data* node = root->at(key, VE_FACTORY_KEY_SEP);
-            if (candidate.config) node->copy(candidate.config);
+            // A configured ancestor already copied this branch.
+            if (candidate.config && parent_index < 0) node->copy(candidate.config);
             append_children(key, i);
         }
     };
@@ -621,13 +568,11 @@ void deinit()
     log::stopWorkers();
 }
 
-// --- convenience -----------------------------------------------------------
-
 int exec(int argc, char** argv)
 {
-    if (!setup(argc, argv)) return 2;
+    if (!setup(argc, argv)) return G().help ? 0 : 2;
     init();
-    int code = run();
+    const int code = run();
     deinit();
     return code;
 }

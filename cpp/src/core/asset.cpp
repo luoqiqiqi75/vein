@@ -10,7 +10,7 @@
 #include "ve/core/data.h"
 #include "ve/core/impl/bin.h"
 #include "impl/export_children.h"
-#include "impl/gzip.h"
+#include "../util/gzip.h"
 #include "platform/mmap.h"
 
 #include <cstddef>
@@ -18,10 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <map>
 #include <queue>
 #include <shared_mutex>
-#include <unordered_map>
 
 namespace ve {
 
