@@ -63,16 +63,17 @@ class TerminalModule : public Module
     void ready() override
     {
         if (!data()->get("enable").toBool(true)) return;
-        auto listen = [&](const char* path, int port, const char* name, bool interactive) {
+        auto listen = [&](const char* path, int port, bool interactive) {
             auto* endpoint = find(path);
             if (!endpoint || !endpoint->get("enable").toBool()) return;
             auto* config = endpoint->at("config");
+            if (!config->find("port")) config->set("port", port);
             for (auto setting : {"banner", "title", "prompt_color"})
                 if (!config->find(setting)) config->set(setting, interactive);
-            openServer<TerminalReplServer>(endpoint, port, name);
+            openServer<TerminalReplServer>(endpoint);
         };
-        listen("server/repl", 10000, "TerminalReplServer", true);
-        listen("server/ai", 10100, "TerminalAiServer", false);
+        listen("server/repl", 10000, true);
+        listen("server/ai", 10100, false);
 
         auto* client = find("client");
         if (!client || client->get("mode").toString().empty()) return;

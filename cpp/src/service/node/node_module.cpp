@@ -38,19 +38,18 @@ private:
     {
         const auto transport = endpoint->get("config/transport").toString();
         const auto port = endpoint->get("config/port");
-        const auto name = endpoint->path();
         if (!port.isInt() || port.toInt64() < 0 || port.toInt64() > 65535) {
             reject(endpoint, "expected a port from 0 to 65535");
         } else if (!endpoint->get("config/schema").isString() || !NodeProtocol(endpoint).valid()) {
             reject(endpoint, "unknown or missing schema");
         } else if (transport == "http") {
-            openServer<NodeHttpServer>(endpoint, port.toInt(), name.c_str());
+            openServer<NodeHttpServer>(endpoint);
         } else if (transport == "ws") {
-            openServer<NodeWsServer>(endpoint, port.toInt(), name.c_str());
+            openServer<NodeWsServer>(endpoint);
         } else if (transport == "tcp") {
-            openServer<NodeTcpServer>(endpoint, port.toInt(), name.c_str());
+            openServer<NodeTcpServer>(endpoint);
         } else if (transport == "udp") {
-            openServer<NodeUdpServer>(endpoint, port.toInt(), name.c_str());
+            openServer<NodeUdpServer>(endpoint);
         } else {
             reject(endpoint, "unknown or missing transport");
         }

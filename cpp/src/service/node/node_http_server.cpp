@@ -86,10 +86,10 @@ struct NodeHttpServer::Private
     Data*       node = nullptr;
     Data*       root = nullptr;
     std::string host;
-    uint16_t    port = 12000;
     std::vector<std::string> origins;
 
-    transport::HttpServer server{serverRuntime().nextLoop()};
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::HttpServer server{runtime->nextLoop()};
     std::chrono::steady_clock::time_point startTime;
     ConnectionLoops<NodeConnection> connections{"node.http"};
 
@@ -311,7 +311,6 @@ NodeHttpServer::NodeHttpServer(Data* node) : _p(std::make_unique<Private>(node))
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
-    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
     const int limit = node->get("config/max_payload").toInt(0);
     if (limit > 0) _p->server.maxPayload = static_cast<std::size_t>(limit);
     _p->origins = readOrigins(node);
@@ -324,7 +323,7 @@ NodeHttpServer::~NodeHttpServer()
 
 bool NodeHttpServer::start()
 {
-    if (!_p->protocol.valid()) return false;
+    if (!_p->protocol.valid() || _p->server.isRunning()) return false;
     _p->startTime = std::chrono::steady_clock::now();
 
     _p->server.onConnect = [this](const hv::SocketChannelPtr& ch) {
@@ -345,15 +344,7 @@ bool NodeHttpServer::start()
             });
     };
 
-    if (!_p->server.start(_p->host, _p->port)) {
-        _p->node->set("runtime/listening", false);
-        return false;
-    }
-    const uint16_t bound = _p->server.localPort();
-    _p->node->set("runtime/host", _p->host);
-    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
-    _p->node->set("runtime/listening", true);
-    return true;
+    return bindServer(_p->server, _p->node, _p->host, "NodeHttpServer");
 }
 
 void NodeHttpServer::stop(bool wait)

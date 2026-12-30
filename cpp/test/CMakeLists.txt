@@ -82,5 +82,6 @@ set_tests_properties(terminal_client terminal_remote terminal_configured termina
     PROPERTIES TIMEOUT 10 FAIL_REGULAR_EXPRESSION "command queue timeout|unknown: help|unknown: plugin")
 add_test(NAME service COMMAND ve_service_test)
 add_test(NAME service_shutdown COMMAND ve_service_test --entry-shutdown)
+add_test(NAME service_standalone COMMAND ve_service_test --standalone)
 add_test(NAME hosting_proxy COMMAND ve_hosting_proxy_test)
-set_tests_properties(service service_shutdown hosting_proxy PROPERTIES TIMEOUT 90)
+set_tests_properties(service service_shutdown service_standalone hosting_proxy PROPERTIES TIMEOUT 90)

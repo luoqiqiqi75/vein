@@ -13,8 +13,8 @@ struct NodeWsServer::Private
     Data* node = nullptr;
     Data* root = nullptr;
     std::string host;
-    uint16_t port = 12100;
-    transport::WsServer server{serverRuntime().nextLoop()};
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::WsServer server{runtime->nextLoop()};
     ConnectionLoops<NodeConnection> connections{"node.ws"};
 };
 
@@ -24,7 +24,6 @@ NodeWsServer::NodeWsServer(Data* node) : _p(std::make_unique<Private>(node))
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
-    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
     _p->server.ping_interval_ms = node->get("config/ping_interval_ms").toInt(0);
     const int64_t limit = node->get("config/max_payload").toInt64(0);
     if (limit > 0) _p->server.max_payload = static_cast<std::size_t>(limit);
@@ -35,7 +34,7 @@ NodeWsServer::~NodeWsServer() { stop(); }
 
 bool NodeWsServer::start()
 {
-    if (!_p->protocol.valid()) return false;
+    if (!_p->protocol.valid() || _p->server.isRunning()) return false;
     _p->server.onOpen = [this](const hv::SocketChannelPtr& ch) {
         auto state = std::make_shared<NodeConnection>();
         std::weak_ptr<NodeConnection> weak_state = state;
@@ -69,17 +68,7 @@ bool NodeWsServer::start()
         _p->connections.remove(connectionKey(ch));
         _p->node->set("runtime/connections", _p->connections.count());
     };
-    if (!_p->server.start(_p->host, _p->port)) {
-        _p->node->set("runtime/listening", false);
-        _p->node->set("runtime/connections", 0);
-        return false;
-    }
-    const uint16_t bound = _p->server.localPort();
-    _p->node->set("runtime/host", _p->host);
-    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
-    _p->node->set("runtime/listening", true);
-    _p->node->set("runtime/connections", 0);
-    return true;
+    return bindServer(_p->server, _p->node, _p->host, "NodeWsServer", 100, true);
 }
 
 void NodeWsServer::stop(bool wait)

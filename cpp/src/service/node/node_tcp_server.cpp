@@ -21,9 +21,9 @@ struct NodeTcpServer::Private
     Data* node = nullptr;
     Data* root = nullptr;
     std::string host = "0.0.0.0";
-    uint16_t port = 12200;
     std::size_t maxPayload = 64u * 1024u * 1024u;
-    transport::TcpServer server{serverRuntime().nextLoop()};
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::TcpServer server{runtime->nextLoop()};
     ConnectionLoops<TcpConnection> connections{"node.tcp"};
 
     void send(const std::weak_ptr<hv::SocketChannel>& ch, uint8_t flag, std::string payload)
@@ -42,14 +42,13 @@ NodeTcpServer::NodeTcpServer(Data* node) : _p(std::make_unique<Private>(node))
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
-    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
 }
 
 NodeTcpServer::~NodeTcpServer() { stop(); }
 
 bool NodeTcpServer::start()
 {
-    if (!_p->protocol.valid()) return false;
+    if (!_p->protocol.valid() || _p->server.isRunning()) return false;
     _p->server.onConnect = [this](const hv::SocketChannelPtr& ch) {
         auto state = std::make_shared<TcpConnection>();
         std::weak_ptr<NodeConnection> weak_state = state;
@@ -116,17 +115,7 @@ bool NodeTcpServer::start()
         _p->connections.remove(connectionKey(ch));
         _p->node->set("runtime/connections", _p->connections.count());
     };
-    if (!_p->server.start(_p->host, _p->port)) {
-        _p->node->set("runtime/listening", false);
-        _p->node->set("runtime/connections", 0);
-        return false;
-    }
-    const uint16_t bound = _p->server.localPort();
-    _p->node->set("runtime/host", _p->host);
-    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
-    _p->node->set("runtime/listening", true);
-    _p->node->set("runtime/connections", 0);
-    return true;
+    return bindServer(_p->server, _p->node, _p->host, "NodeTcpServer", 100, true);
 }
 
 void NodeTcpServer::stop(bool wait)

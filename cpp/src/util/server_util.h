@@ -15,8 +15,6 @@
 #include "transport/runtime.h"
 #include "transport/http_server.h"
 
-#include <stdexcept>
-
 namespace ve {
 namespace service {
 
@@ -45,22 +43,19 @@ public:
 
     hv::EventLoopPtr nextLoop() { return _pool.nextLoop(); }
 
-    template <typename Server, typename... Args>
-    std::shared_ptr<Server> make(Args&&... args)
+    template <typename Server>
+    bool track(const std::shared_ptr<Server>& server)
     {
-        auto server = std::make_shared<Server>(std::forward<Args>(args)...);
         std::weak_ptr<Server> weak = server;
         std::lock_guard<std::mutex> lock(_mutex);
-        if (_shutdown) {
-            throw std::logic_error("ServerRuntime is shut down");
-        }
+        if (_shutdown) return false;
         _resources.push_back(Resource{
             server,
             [weak]() {
                 if (auto s = weak.lock()) s->stop(false);
             }
         });
-        return server;
+        return true;
     }
 
     void shutdown()
@@ -91,10 +86,7 @@ private:
 class ConnectionLoopCleanup
 {
 public:
-    explicit ConnectionLoopCleanup(std::string name) : _loop(std::move(name))
-    {
-        _loop.start();
-    }
+    explicit ConnectionLoopCleanup(std::string name) : _loop(std::move(name)) {}
 
     ~ConnectionLoopCleanup()
     {
@@ -105,6 +97,7 @@ public:
     template<typename State>
     void retire(std::shared_ptr<State> state)
     {
+        std::call_once(_start, [this] { _loop.start(); });
         // Finish request registration on the connection thread before waiting.
         auto done = std::make_shared<std::promise<void>>();
         auto ready = done->get_future().share();
@@ -118,6 +111,7 @@ public:
 
     void drain()
     {
+        if (!_loop.isRunning()) return;
         auto done = std::make_shared<std::promise<void>>();
         auto future = done->get_future();
         _loop.post([done] { done->set_value(); });
@@ -133,6 +127,7 @@ public:
 
 private:
     EventLoop _loop;
+    std::once_flag _start;
 };
 
 struct ExecutionConnection
@@ -264,60 +259,80 @@ void postHttpRequest(Server& server,
     });
 }
 
-// All listeners share the I/O pool owned by ve.service.
-ServerRuntime& serverRuntime();
+// Shared I/O pool: owned by ve.service when active, or ref-counted per standalone servers.
+std::shared_ptr<ServerRuntime> serverRuntime();
 
-template<typename T>
-std::shared_ptr<T> openServer(Data* n, int default_port, const char* name, int fallback_mod = 100)
+template<typename TransportServer>
+bool bindServer(TransportServer& server, Data* node, const std::string& host,
+                const char* label, int fallback_mod = 100, bool track_connections = false)
 {
-    int port = n->get("config/port").toInt(default_port);
-    if (port < 0 || port > 65535) {
-        n->set("runtime/listening", false);
-        veLogEs(name, "invalid port", port);
-        return {};
-    }
-    int max_retry = n->get("config/max_retry").toInt(-1);
-
-    int end_port = port;
-    if (port > 0) {
-        if (max_retry >= 0) {
-            end_port = (std::min)(65535, port + max_retry);
-        } else if ((port % fallback_mod) == 0) {
-            end_port = (std::min)(65535, port + fallback_mod - 1);
-        }
-    }
-
-    const bool had_port = n->find("config/port") != nullptr;
-    const Var saved_port = had_port ? n->get("config/port") : Var{};
-    auto restore_port = [&]() {
-        if (had_port) n->set("config/port", saved_port);
-        else n->erase("config/port");
+    auto fail = [&]() {
+        node->set("runtime/listening", false);
+        if (track_connections) node->set("runtime/connections", 0);
+        return false;
     };
 
-    for (int p = port; p <= end_port; ++p) {
-        n->set("config/port", p);
-        auto server = serverRuntime().make<T>(n);
-        if (server->start()) {
-            const int actual_port = n->get("runtime/port").toInt(p);
-            restore_port();
-            if (port > 0 && actual_port != port) {
-                veLogIs(name, "started on fallback port", actual_port, "(default", port, "failed)");
-            } else if (entry::verbose()) {
-                veLogIs(name, "started on port", actual_port);
-            }
-            return server;
+    const std::string path = node->path();
+    const char* tag = path.empty() ? label : path.c_str();
+    const Var port_v = node->get("config/port");
+    int64_t port = 0;
+    if (!port_v.isNull()) {
+        if (!port_v.isInt()) {
+            veLogEs(tag, "invalid port", port_v.toString());
+            return fail();
         }
-        // The runtime retains failed wrappers until pool shutdown.
-        server->stop(false);
+        port = port_v.toInt64();
     }
-    restore_port();
-    n->set("runtime/listening", false);
+    if (port < 0 || port > 65535) {
+        veLogEs(tag, "invalid port", port);
+        return fail();
+    }
+
+    const int max_retry = node->get("config/max_retry").toInt(-1);
+    int64_t end_port = port;
+    if (port > 0) {
+        if (max_retry >= 0) {
+            end_port = (std::min)(int64_t{65535}, port + max_retry);
+        } else if (fallback_mod > 0 && (port % fallback_mod) == 0) {
+            end_port = (std::min)(int64_t{65535}, port + fallback_mod - 1);
+        }
+    }
+
+    for (int64_t p = port; p <= end_port; ++p) {
+        if (server.start(host, static_cast<uint16_t>(p))) {
+            const uint16_t local = server.localPort();
+            const int bound = static_cast<int>(local ? local : p);
+            node->set("runtime/host", host);
+            node->set("runtime/port", bound);
+            node->set("runtime/listening", true);
+            if (track_connections) node->set("runtime/connections", 0);
+            if (port > 0 && bound != port) {
+                veLogIs(tag, "started on fallback port", bound, "(default", port, "failed)");
+            } else if (entry::verbose()) {
+                veLogIs(tag, "started on port", bound);
+            }
+            return true;
+        }
+    }
+
     if (port == end_port) {
-        veLogEs(name, "failed to start on port", port);
+        veLogEs(tag, "failed to start on port", port);
     } else {
-        veLogEs(name, "failed to start on any port between", port, "and", end_port);
+        veLogEs(tag, "failed to start on any port between", port, "and", end_port);
     }
-    return {};
+    return fail();
+}
+
+template<typename T>
+std::shared_ptr<T> openServer(Data* n)
+{
+    auto server = std::make_shared<T>(n);
+    if (!server->start()) return {};
+    if (!serverRuntime()->track(server)) {
+        server->stop();
+        return {};
+    }
+    return server;
 }
 
 } // namespace service

@@ -7,11 +7,11 @@ namespace ve::service {
 class ServiceModule : public Module
 {
 public:
-    ServerRuntime& runtime()
+    std::shared_ptr<ServerRuntime> runtime()
     {
         // A console or outbound client alone needs no listening threads.
-        std::call_once(_start, [this] { _runtime = std::make_unique<ServerRuntime>(); });
-        return *_runtime;
+        std::call_once(_start, [this] { _runtime = std::make_shared<ServerRuntime>(); });
+        return _runtime;
     }
 
 private:
@@ -60,16 +60,30 @@ private:
 
     void deinit() override
     {
-        if (_runtime) _runtime->shutdown();
+        if (_runtime) {
+            _runtime->shutdown();
+            _runtime.reset();
+        }
     }
 
     std::once_flag _start;
-    std::unique_ptr<ServerRuntime> _runtime;
+    std::shared_ptr<ServerRuntime> _runtime;
 };
 
-ServerRuntime& serverRuntime()
+std::shared_ptr<ServerRuntime> serverRuntime()
 {
-    return module::instance<ServiceModule>("ve.service")->runtime();
+    if (auto* mod = module::instance<ServiceModule>("ve.service")) {
+        if (auto rt = mod->runtime()) return rt;
+    }
+    static std::mutex mtx;
+    static std::weak_ptr<ServerRuntime> fallback;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto rt = fallback.lock();
+    if (!rt) {
+        rt = std::make_shared<ServerRuntime>();
+        fallback = rt;
+    }
+    return rt;
 }
 
 } // namespace ve::service

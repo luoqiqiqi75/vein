@@ -143,8 +143,8 @@ struct HostingServer::Private
 {
     Data* node = nullptr;
     std::string host = "0.0.0.0";
-    uint16_t port = 12400;
-    transport::HttpProxyServer server{serverRuntime().nextLoop()};
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::HttpProxyServer server{runtime->nextLoop()};
     uint64_t maxRequestBodyBytes = 64ull * 1024 * 1024;
     ConnectionLoops<ExecutionConnection> connections{"hosting.http"};
     std::mutex mountsMutex;
@@ -370,7 +370,6 @@ HostingServer::HostingServer(Data* node)
     _p->node = node;
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
-    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(12400));
     const auto max_body = node->get("config/max_request_body_bytes").toInt64(64ll * 1024 * 1024);
     _p->maxRequestBodyBytes = static_cast<uint64_t>((std::max)(int64_t{0}, max_body));
     if (const Data* mounts = node->find("config/mounts")) {
@@ -471,6 +470,7 @@ bool HostingServer::updateMountProxy(const std::string& mountPrefix,
 
 bool HostingServer::start()
 {
+    if (_p->server.isRunning()) return false;
     _p->server.maxRequestBodyBytes = _p->maxRequestBodyBytes;
     _p->server.resolveProxy = [this](std::string_view target) {
         return _p->resolveProxy(target);
@@ -534,15 +534,7 @@ bool HostingServer::start()
         });
     };
 
-    if (!_p->server.start(_p->host, _p->port)) {
-        _p->node->set("runtime/listening", false);
-        return false;
-    }
-    const uint16_t bound = _p->server.localPort();
-    _p->node->set("runtime/host", _p->host);
-    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
-    _p->node->set("runtime/listening", true);
-    return true;
+    return bindServer(_p->server, _p->node, _p->host, "HostingServer", 10);
 }
 
 void HostingServer::stop(bool wait)

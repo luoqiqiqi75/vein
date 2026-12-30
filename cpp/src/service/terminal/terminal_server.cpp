@@ -120,10 +120,10 @@ struct TerminalReplServer::Private
     Data*       node = nullptr;
     Data*       root = nullptr;
     std::string host = "0.0.0.0";
-    uint16_t    port = 10000;
     TerminalSession::Options options;
 
-    transport::TcpServer server{serverRuntime().nextLoop()};
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::TcpServer server{runtime->nextLoop()};
     ConnectionLoopCleanup loopCleanup{"terminal.cleanup"};
     std::mutex mtx;
     std::unordered_map<std::size_t, std::shared_ptr<ConnectionState>> connections;
@@ -170,7 +170,6 @@ TerminalReplServer::TerminalReplServer(Data* node) : _p(std::make_unique<Private
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
-    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0)); // default stop
 
     _p->options = TerminalSession::Options(node->find("config"));
 }
@@ -182,6 +181,7 @@ TerminalReplServer::~TerminalReplServer()
 
 bool TerminalReplServer::start()
 {
+    if (_p->server.isRunning()) return false;
     _p->server.onConnect = [this](const hv::SocketChannelPtr& ch) {
         auto key = connectionKey(ch);
         auto cs = std::make_shared<ConnectionState>();
@@ -401,17 +401,7 @@ bool TerminalReplServer::start()
         }
     };
 
-    if (!_p->server.start(_p->host, _p->port)) {
-        _p->node->set("runtime/listening", false);
-        _p->node->set("runtime/connections", 0);
-        return false;
-    }
-    const uint16_t bound = _p->server.localPort();
-    _p->node->set("runtime/host", _p->host);
-    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
-    _p->node->set("runtime/listening", true);
-    _p->node->set("runtime/connections", 0);
-    return true;
+    return bindServer(_p->server, _p->node, _p->host, "TerminalReplServer", 100, true);
 }
 
 void TerminalReplServer::stop(bool wait)

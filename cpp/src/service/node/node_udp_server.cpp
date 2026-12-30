@@ -21,9 +21,9 @@ struct NodeUdpServer::Private
     Data* node = nullptr;
     Data* root = nullptr;
     std::string host = "0.0.0.0";
-    uint16_t port = 12300;
     bool reply = true;
-    transport::UdpServer server{serverRuntime().nextLoop()};
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::UdpServer server{runtime->nextLoop()};
     ConnectionLoops<DatagramWorker> workers{"node.udp"};
 
     // Only the I/O loop assigns peers. Keep consecutive datagrams ordered
@@ -57,7 +57,6 @@ NodeUdpServer::NodeUdpServer(Data* node) : _p(std::make_unique<Private>(node))
     _p->root = ve::d(node->get("config/root").toString("/"));
     _p->host = node->get("config/host").toString("0.0.0.0");
     if (_p->host.empty()) _p->host = "0.0.0.0";
-    _p->port = static_cast<uint16_t>(node->get("config/port").toInt(0));
     _p->reply = node->get("config/reply").toBool(true);
 }
 
@@ -65,7 +64,7 @@ NodeUdpServer::~NodeUdpServer() { stop(); }
 
 bool NodeUdpServer::start()
 {
-    if (!_p->protocol.valid()) return false;
+    if (!_p->protocol.valid() || _p->server.isRunning()) return false;
     const bool enable_reply = _p->reply;
     _p->server.onDatagram = [this, enable_reply](const sockaddr_u& peer, std::string_view data) {
         if (data.empty()) return;
@@ -81,15 +80,7 @@ bool NodeUdpServer::start()
             --state->pending;
         });
     };
-    if (!_p->server.start(_p->host, _p->port)) {
-        _p->node->set("runtime/listening", false);
-        return false;
-    }
-    const uint16_t bound = _p->server.localPort();
-    _p->node->set("runtime/host", _p->host);
-    _p->node->set("runtime/port", static_cast<int>(bound ? bound : _p->port));
-    _p->node->set("runtime/listening", true);
-    return true;
+    return bindServer(_p->server, _p->node, _p->host, "NodeUdpServer");
 }
 
 void NodeUdpServer::stop(bool wait)

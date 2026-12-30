@@ -1298,10 +1298,160 @@ void checkEntryShutdown()
     std::cout << "PASS " << backend << " entry shutdown with connection/main/connection async batch" << std::endl;
 }
 
+struct OccupiedPorts {
+    uint16_t base = 0;
+    std::unique_ptr<transport::TcpServer> first;
+    std::unique_ptr<transport::TcpServer> second;
+    void stop()
+    {
+        if (second) second->stop();
+        if (first) first->stop();
+    }
+};
+
+OccupiedPorts occupyConsecutiveTcpPorts(const hv::EventLoopPtr& loop)
+{
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        auto first = std::make_unique<transport::TcpServer>(loop);
+        if (!first->start("127.0.0.1", 0)) continue;
+        const uint16_t base = first->localPort();
+        if (base == 0 || base > 65520) continue;
+        auto second = std::make_unique<transport::TcpServer>(loop);
+        if (!second->start("127.0.0.1", static_cast<uint16_t>(base + 1))) continue;
+        return {base, std::move(first), std::move(second)};
+    }
+    throw std::runtime_error("failed to reserve two consecutive TCP ports");
+}
+
+void checkStandaloneWithoutService()
+{
+    std::cout << "CHECK standalone servers without ve.service" << std::endl;
+    require(module::instance("ve.service") == nullptr, "ve.service unexpectedly active in standalone mode");
+    d("standalone_probe")->set(12345);
+
+    auto initNode = [](Data& n) {
+        n.set("config/host", "127.0.0.1");
+        n.set("config/port", 0);
+    };
+
+    // 1. All public server classes construct, listen and stop cleanly without ve.service.
+    auto checkStandalone = [&](auto make, const char* label, bool probeHttp = false) {
+        Data node;
+        initNode(node);
+        auto server = make(&node);
+        require(server->start(), label);
+        const uint16_t port = static_cast<uint16_t>(node.get("runtime/port").toInt(0));
+        require(node.get("runtime/listening").toBool(false) && port > 0, label);
+        if (probeHttp) {
+            Peer<HttpClientTag> client(port);
+            client.request("/d/standalone_probe", "", HTTP_GET);
+            client.expect("12345");
+        }
+        server->stop();
+        require(!node.get("runtime/listening").toBool(true), label);
+    };
+    checkStandalone([](Data* n) { return std::make_unique<service::NodeHttpServer>(n); }, "standalone NodeHttpServer", true);
+    checkStandalone([](Data* n) { return std::make_unique<service::NodeWsServer>(n); }, "standalone NodeWsServer");
+    checkStandalone([](Data* n) { return std::make_unique<service::NodeTcpServer>(n); }, "standalone NodeTcpServer");
+    checkStandalone([](Data* n) { return std::make_unique<service::NodeUdpServer>(n); }, "standalone NodeUdpServer");
+    checkStandalone([](Data* n) { return std::make_unique<service::HostingServer>(n); }, "standalone HostingServer");
+
+    // 2. Port retry never mutates config/port and reports runtime/listening once.
+    {
+        hv::EventLoopThread blockerThread;
+        blockerThread.start(true);
+        auto occupied = occupyConsecutiveTcpPorts(blockerThread.loop());
+        const uint16_t base = occupied.base;
+
+        Data retryNode;
+        retryNode.set("config/host", "127.0.0.1");
+        retryNode.set("config/port", static_cast<int>(base));
+        retryNode.set("config/max_retry", 8);
+        int configPortEvents = 0;
+        int listeningEvents = 0;
+        retryNode.at("config/port")->onChanged(nullptr, [&](const Var&, const Var&) { ++configPortEvents; });
+        retryNode.at("runtime/listening")->onChanged(nullptr, [&](const Var&, const Var&) { ++listeningEvents; });
+
+        service::NodeHttpServer retry(&retryNode);
+        require(retry.start(), "standalone port retry failed");
+        require(configPortEvents == 0, "port retry mutated live config/port");
+        require(retryNode.get("config/port").toInt() == base, "config/port value changed after retry");
+        require(listeningEvents == 1, "port retry emitted multiple runtime/listening signals");
+        const int bound = retryNode.get("runtime/port").toInt(0);
+        require(bound >= base + 2 && bound <= base + 8, "port retry bound unexpected port");
+        require(!retry.start(), "duplicate start() on running server unexpectedly succeeded");
+        require(retryNode.get("runtime/listening").toBool(false) && listeningEvents == 1,
+                "duplicate start() clobbered runtime/listening");
+        retry.stop();
+        require(!retryNode.get("runtime/listening").toBool(true) && listeningEvents == 2,
+                "stop() did not transition runtime/listening");
+
+        Data failNode;
+        failNode.set("config/host", "127.0.0.1");
+        failNode.set("config/port", static_cast<int>(base));
+        failNode.set("config/max_retry", 1);
+        int failConfigEvents = 0;
+        int failListeningEvents = 0;
+        failNode.at("config/port")->onChanged(nullptr, [&](const Var&, const Var&) { ++failConfigEvents; });
+        failNode.at("runtime/listening")->onChanged(nullptr, [&](const Var&, const Var&) { ++failListeningEvents; });
+
+        service::NodeHttpServer failed(&failNode);
+        require(!failed.start(), "all-busy port range unexpectedly succeeded");
+        require(failConfigEvents == 0, "failed bind mutated live config/port");
+        require(failNode.get("config/port").toInt() == base, "failed bind altered config/port");
+        require(failListeningEvents == 1 && !failNode.get("runtime/listening").toBool(true),
+                "failed bind did not report runtime/listening=false once");
+
+        occupied.stop();
+        blockerThread.stop(true);
+    }
+
+    // 3. ServerRuntime::track drops servers on shutdown and rejects tracking after shutdown.
+    {
+        struct TrackedProbe {
+            bool stopped = false;
+            bool* destroyed = nullptr;
+            ~TrackedProbe() { if (destroyed) *destroyed = true; }
+            void stop(bool) { stopped = true; }
+        };
+        bool destroyed = false;
+        service::ServerRuntime rt(1);
+        std::weak_ptr<TrackedProbe> weak;
+        {
+            auto probe = std::make_shared<TrackedProbe>();
+            probe->destroyed = &destroyed;
+            weak = probe;
+            require(rt.track(probe), "ServerRuntime::track failed before shutdown");
+        }
+        require(!weak.expired() && !destroyed, "ServerRuntime did not retain tracked server");
+        rt.shutdown();
+        require(weak.expired() && destroyed, "ServerRuntime::shutdown did not release tracked server");
+        auto late = std::make_shared<TrackedProbe>();
+        require(!rt.track(late), "ServerRuntime::track accepted server after shutdown");
+    }
+
+    // 4. ConnectionLoopCleanup with no retired connections drains and destroys cleanly.
+    {
+        service::ConnectionLoopCleanup idle("test.idle.cleanup");
+        idle.drain();
+    }
+
+    std::cout << "PASS standalone servers without ve.service" << std::endl;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string(argv[1]) == "--standalone") {
+        try {
+            checkStandaloneWithoutService();
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << "FAIL " << e.what() << std::endl;
+            return 1;
+        }
+    }
     if (argc == 2 && std::string(argv[1]) == "--entry-shutdown") {
         try {
             checkEntryShutdown();
@@ -1368,6 +1518,56 @@ int main(int argc, char** argv)
     outbound->set("schema", "msgpack");
     outbound->set("port", ports[4]);
     auto hosting_port = unusedPort();
+
+    hv::EventLoopThread retryBlockerThread;
+    retryBlockerThread.start(true);
+    OccupiedPorts retryOccupied;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        auto candidate = occupyConsecutiveTcpPorts(retryBlockerThread.loop());
+        bool overlaps = (hosting_port >= candidate.base && hosting_port <= candidate.base + 8);
+        for (uint16_t p : ports) {
+            if (p >= candidate.base && p <= candidate.base + 8) overlaps = true;
+        }
+        if (!overlaps) {
+            retryOccupied = std::move(candidate);
+            break;
+        }
+        candidate.stop();
+    }
+    require(retryOccupied.base != 0, "failed to reserve non-overlapping ports for retry test");
+    const uint16_t retryBase = retryOccupied.base;
+    auto* retryOkCfg = options.at("modules/ve/service/node/server/retry_ok/config");
+    retryOkCfg->set("transport", "tcp");
+    retryOkCfg->set("schema", "json");
+    retryOkCfg->set("host", "127.0.0.1");
+    retryOkCfg->set("port", static_cast<int>(retryBase));
+    retryOkCfg->set("max_retry", 8);
+    auto* retryFailCfg = options.at("modules/ve/service/node/server/retry_fail/config");
+    retryFailCfg->set("transport", "tcp");
+    retryFailCfg->set("schema", "json");
+    retryFailCfg->set("host", "127.0.0.1");
+    retryFailCfg->set("port", static_cast<int>(retryBase));
+    retryFailCfg->set("max_retry", 1);
+
+    int retryOkPortChanges = 0;
+    int retryFailPortChanges = 0;
+    struct RetryWatchProbe : Module {
+        int& ok_changes;
+        int& fail_changes;
+        RetryWatchProbe(int& ok, int& fail)
+            : Module("ve.retry_watch_test"), ok_changes(ok), fail_changes(fail) {}
+        void prepare() override
+        {
+            if (auto* p = data::root()->find("ve/service/node/server/retry_ok/config/port"))
+                p->onChanged(this, [this](const Var&, const Var&) { ++ok_changes; });
+            if (auto* p = data::root()->find("ve/service/node/server/retry_fail/config/port"))
+                p->onChanged(this, [this](const Var&, const Var&) { ++fail_changes; });
+        }
+    };
+    module::factory().reg("ve.retry_watch_test", Var::callable([&]() -> Module* {
+        return new RetryWatchProbe(retryOkPortChanges, retryFailPortChanges);
+    }));
+    module::factory().data("ve.retry_watch_test", '.')->set("priority", 60);
     auto hosting_root = std::filesystem::temp_directory_path()
         / ("ve_service_test_" + std::to_string(hosting_port));
     std::filesystem::create_directory(hosting_root);
@@ -1430,6 +1630,24 @@ int main(int argc, char** argv)
         auto* invalidState = data::root()->find("ve/service/node/server/invalid/runtime");
         require(invalidState && !invalidState->get("listening").toBool(true)
                 && !invalidState->get("last_error").toString().empty(), "invalid schema was not reported");
+        require(retryOkPortChanges == 0 && retryFailPortChanges == 0,
+                "openServer port retry mutated live config/port");
+        auto* retryOk = data::root()->find("ve/service/node/server/retry_ok");
+        require(retryOk && retryOk->get("config/port").toInt() == retryBase
+                && retryOk->get("runtime/listening").toBool(false),
+                "openServer port retry did not start on fallback port");
+        const int retryBound = retryOk->get("runtime/port").toInt(0);
+        require(retryBound >= retryBase + 2 && retryBound <= retryBase + 8,
+                "openServer port retry bound outside expected fallback range");
+        {
+            Peer<TcpClientTag> retried(static_cast<uint16_t>(retryBound));
+            retried.send(R"({"op":"get","params":{"path":"probe"}})");
+            retried.expect("424242");
+        }
+        auto* retryFail = data::root()->find("ve/service/node/server/retry_fail");
+        require(retryFail && retryFail->get("config/port").toInt() == retryBase
+                && !retryFail->get("runtime/listening").toBool(true),
+                "openServer all-busy port range unexpectedly reported listening");
         require(!data::root()->find("ve/service/node/client/local/enable"),
                 "the node client added an enable flag");
         auto* local = service::binTcpClient("local");
@@ -1469,6 +1687,9 @@ int main(int argc, char** argv)
     }
     gate.release();
     entry::deinit();
+    retryOccupied.stop();
+    retryBlockerThread.stop(true);
+    module::factory().data()->erase("ve/retry_watch_test");
     if (data::root()->get("ve/service/node/client/local/runtime/connected").toBool(true)) {
         std::cerr << "FAIL configured binary client did not disconnect" << std::endl;
         result = 1;

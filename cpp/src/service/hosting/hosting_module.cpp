@@ -10,7 +10,8 @@ class HostingModule : public Module
         if (!data()->get("enable").toBool(true)) return;
         auto* http = find("server/http");
         if (!http || !http->get("enable").toBool()) return;
-        _server = openServer<HostingServer>(http, 12400, "HostingServer", 10);
+        if (!http->find("config/port")) http->set("config/port", 12400);
+        _server = openServer<HostingServer>(http);
         if (_server) bindProxyTargets();
     }
 
