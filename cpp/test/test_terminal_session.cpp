@@ -129,31 +129,32 @@ VE_TEST(terminal_help_opens_one_command_level_at_a_time)
     VE_ASSERT(session.complete("help repo branch ") == Strings{"create"});
     VE_ASSERT(session.complete("repo br") == Strings{"branch"});
 
-    // End-to-end Tab completion through TerminalLineEditor (CONTROLLED + COOKED).
-    auto tab_line = [&](const std::string& input, service::TerminalLineEditor::Mode mode) {
-        service::TerminalLineEditor ed(&session, mode);
-        if (mode == service::TerminalLineEditor::Mode::CONTROLLED) {
-            for (char ch : input) ed.onKey({service::TerminalKey::CHARACTER, ch});
-            ed.onKey({service::TerminalKey::TAB});
-        } else {
-            for (char ch : input) ed.appendCooked(ch);
-            ed.appendCooked('\t');
-            ed.onKey({service::TerminalKey::ENTER});
-        }
+    // End-to-end Tab completion through TerminalLineEditor in interactive CONTROLLED mode.
+    auto tab_line = [&](const std::string& input) {
+        service::TerminalLineEditor ed(&session, service::TerminalLineEditor::Mode::CONTROLLED);
+        for (char ch : input) ed.onKey({service::TerminalKey::CHARACTER, ch});
+        ed.onKey({service::TerminalKey::TAB});
         return ed.line();
     };
-    for (auto mode : {service::TerminalLineEditor::Mode::CONTROLLED, service::TerminalLineEditor::Mode::COOKED}) {
-        VE_ASSERT_EQ(tab_line("he", mode), std::string("help "));
-        VE_ASSERT_EQ(tab_line("help g", mode), std::string("help get"));
-        VE_ASSERT_EQ(tab_line("help rep", mode), std::string("help repo"));
-        VE_ASSERT_EQ(tab_line("help repo b", mode), std::string("help repo branch"));
-        VE_ASSERT_EQ(tab_line("help repo.b", mode), std::string("help repo.branch"));
-        VE_ASSERT_EQ(tab_line("help repo branch ", mode), std::string("help repo branch create"));
-        VE_ASSERT_EQ(tab_line("repo br", mode), std::string("repo branch"));
-        VE_ASSERT_EQ(tab_line("asset m", mode), std::string("asset mount"));
-        VE_ASSERT_EQ(tab_line("help asset m", mode), std::string("help asset mount"));
-        VE_ASSERT_EQ(tab_line("help ", mode), std::string("help "));
-        VE_ASSERT_EQ(tab_line("asset ", mode), std::string("asset "));
+    VE_ASSERT_EQ(tab_line("he"), std::string("help "));
+    VE_ASSERT_EQ(tab_line("help g"), std::string("help get"));
+    VE_ASSERT_EQ(tab_line("help rep"), std::string("help repo"));
+    VE_ASSERT_EQ(tab_line("help repo b"), std::string("help repo branch"));
+    VE_ASSERT_EQ(tab_line("help repo.b"), std::string("help repo.branch"));
+    VE_ASSERT_EQ(tab_line("help repo branch "), std::string("help repo branch create"));
+    VE_ASSERT_EQ(tab_line("repo br"), std::string("repo branch"));
+    VE_ASSERT_EQ(tab_line("asset m"), std::string("asset mount"));
+    VE_ASSERT_EQ(tab_line("help asset m"), std::string("help asset mount"));
+    VE_ASSERT_EQ(tab_line("help "), std::string("help "));
+    VE_ASSERT_EQ(tab_line("asset "), std::string("asset "));
+
+    // COOKED mode (nc / pipes / AI port) treats literal '\t' as normal whitespace and executes directly.
+    {
+        service::TerminalLineEditor cooked(&session, service::TerminalLineEditor::Mode::COOKED);
+        for (char ch : std::string("help\tget")) cooked.appendCooked(ch);
+        auto res = cooked.onKey({service::TerminalKey::ENTER});
+        VE_ASSERT(res.output.find("Read a node's value.") != std::string::npos);
+        VE_ASSERT(cooked.line().empty());
     }
 
     Data json;

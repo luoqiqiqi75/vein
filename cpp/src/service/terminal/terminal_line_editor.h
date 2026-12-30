@@ -330,7 +330,7 @@ private:
             return out;
         }
 
-        size_t word_start = head.find_last_of(" \t");
+        size_t word_start = head.find_last_of(' ');
         size_t replace_from = (word_start == std::string::npos) ? 0 : (word_start + 1);
         std::string prefix = head.substr(replace_from);
         std::string common = commonPrefix(matches);
@@ -359,55 +359,6 @@ private:
         return out;
     }
 
-    bool applySubmittedTabs(std::string& match_output)
-    {
-        if (!_session) {
-            return false;
-        }
-
-        bool had_tab = false;
-        std::string current;
-        current.reserve(_line.size() + 16);
-
-        for (char ch : _line) {
-            if (ch != '\t') {
-                current.push_back(ch);
-                continue;
-            }
-
-            had_tab = true;
-            auto matches = _session->complete(current);
-            if (matches.empty()) {
-                continue;
-            }
-
-            size_t word_start = current.find_last_of(" \t");
-            std::string prefix = (word_start == std::string::npos) ? current : current.substr(word_start + 1);
-            std::string common = commonPrefix(matches);
-            if (common.size() > prefix.size() && common.compare(0, prefix.size(), prefix) == 0) {
-                current += common.substr(prefix.size());
-            }
-
-            bool is_first_word = (word_start == std::string::npos);
-            bool single_match = (matches.size() == 1);
-            bool ends_with_slash = !matches[0].empty() && matches[0].back() == '/';
-
-            if (single_match && is_first_word && !ends_with_slash) {
-                current.push_back(' ');
-            } else if (matches.size() > 1) {
-                match_output += formatMatches(matches);
-            }
-        }
-
-        if (!had_tab) {
-            return false;
-        }
-
-        _line = std::move(current);
-        _cursor = _line.size();
-        return true;
-    }
-
     TerminalEditResult submitLine()
     {
         TerminalEditResult out;
@@ -415,15 +366,6 @@ private:
         if (_line.empty()) {
             out.prompt_on_new_line = true;
             return out;
-        }
-
-        if (_mode == Mode::COOKED) {
-            std::string match_output;
-            if (applySubmittedTabs(match_output)) {
-                out.output = std::move(match_output);
-                out.prompt_on_new_line = true;
-                return out;
-            }
         }
 
         std::string line = std::move(_line);
