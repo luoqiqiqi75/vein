@@ -519,7 +519,7 @@ void checkReplAsyncShutdown()
     ReleaseGate release_registration{registration};
     state->loop->post([&] {
         state->session->execute("async _test.shutdown.repl");
-        state->session->execute("a _test.shutdown.repl");
+        state->session->execute("_test.shutdown.repl &");
         registration.enter();
     });
     registration.waitStarted(1);

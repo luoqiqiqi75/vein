@@ -27,15 +27,14 @@ The following paths are relative to the command or group in its factory. A descr
 
 | Tree | Path | Contents |
 | --- | --- | --- |
-| Asset | `instruction` | Static `description`, `usage`, optional CLI metadata (`short`, `category`), and pure JSON Schema `input_schema` / `output_schema` |
+| Asset | `instruction` | Static `description`, `usage`, optional CLI metadata (`short`), and pure JSON Schema `input_schema` / `output_schema` |
 | Data | `_instruction` | Registration options, runtime overrides and metadata supplied by remote commands |
 | Data | `_loop` | Optional C++ target loop for dispatch |
 
 Keep `input_schema` and `output_schema` **strictly standard JSON Schema** (`type`, `properties`, `required`, `items`, `enum`, `$ref`, etc.) with no non-standard extension keywords, so `describe` and `GET /cmd/<name>` can be consumed directly by AI tool-calling, MCP hosts, and strict schema validators. CLI-only metadata lives at the outer `instruction` level alongside `description` and `usage`:
 
 - `short`: optional object mapping single-letter POSIX short flags to property names in `input_schema/properties` (for example, `{"t": "tree", "l": "long"}`).
-- `category`: optional help-group label for standalone REPL commands; nested subcommand trees are grouped by their factory path and do not use `category`.
-- Model multi-operation commands as subcommand nodes in the factory tree (for example, `asset`, `asset.ls`, `asset.mount`, `asset.unmount`, `asset.from`, `asset.to`) rather than generic `action` + `args` parameter bags.
+- Model multi-operation commands as subcommand nodes in the factory tree (for example, `asset`, `asset.ls`, `asset.mount`, `asset.unmount`, `asset.from`, `asset.to`) rather than generic `action` + `args` parameter bags, and keep Asset instruction nodes aligned 1-to-1 with real factory command paths (no synthetic category nodes).
 
 Registering a command with an omitted or empty description adds no description override. To change the description dynamically, write `_instruction/description` on that node. Removing the override restores the Asset value. Code that accesses these Data fields directly should migrate from `instruction` and `loop` to `_instruction` and `_loop`. The Asset format and the command protocol retain their existing field names.
 
@@ -43,15 +42,13 @@ Registering a command with an omitted or empty description adds no description o
 
 | Input | Output |
 | --- | --- |
-| `help` | One summary per top-level group |
+| `help` | Top-level commands and groups in tree order |
 | `help job` | Group description and immediate subcommands |
 | `help job compute` or `help job.compute` | Command description, usage and parameters |
-| `help general` | Standalone commands |
-| `help nav`, `help inspect`, `help mutate`, `help session` | Built-in commands by category |
 | `help job --json` | Topic metadata and the next level of entries, with `callable` and `group` flags |
 | `help --json` | Full machine-readable inventory of registered commands |
 
-Help and completion read the current level of the factory tree. A group contains at least one callable command below it. A command with subcommands shows its own help followed by the next level. A real command path takes precedence over a help category of the same name.
+Help and tab completion read the real factory tree one level at a time without synthetic categories. A group contains at least one callable command below it; a command with subcommands shows its own help followed by the next level. `TerminalSession::complete` always returns candidates for the current token being edited.
 
 ### Terminal CLI binding
 
@@ -60,6 +57,7 @@ CLI token parsing happens strictly at the interactive terminal boundary (`comman
 - **POSIX-style flags**: Supports `--name value`, `--name=value`, boolean flags (`--flag`), short flags (`-t`), bundled short flags (`-tl`, where a trailing non-boolean flag may take the next token), and `--` to end flag parsing. Negative numbers (`-1`, `-3.5`) are treated as values/positionals rather than flags. Short flags resolve through outer `instruction/short` with fallback to single-letter property names.
 - **Positional binding**: Positional tokens bind in `input_schema/properties` declaration order, skipping `boolean` properties (flag-only). An `array` property consumes remaining positional tokens (and repeated flags append to it). Extra unconsumed positionals or missing `required` properties fail binding before command dispatch.
 - **Structured JSON input**: For nested objects, arbitrary strings, or complex payloads, pass a JSON body directly after the command name (`<cmd> {...}`), which is bound via `command::bindJson`.
+- **Background execution**: Prefix a command with `async ` or append a standalone trailing `&` (`<cmd> [args...] &`) to dispatch asynchronously on the command's target loop.
 
 ---
 

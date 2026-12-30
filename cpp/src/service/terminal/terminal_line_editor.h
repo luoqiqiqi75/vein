@@ -330,12 +330,12 @@ private:
             return out;
         }
 
-        size_t word_start = head.find_last_of(' ');
+        size_t word_start = head.find_last_of(" \t");
         size_t replace_from = (word_start == std::string::npos) ? 0 : (word_start + 1);
         std::string prefix = head.substr(replace_from);
         std::string common = commonPrefix(matches);
 
-        if (common.size() > prefix.size()) {
+        if (common.size() > prefix.size() && common.compare(0, prefix.size(), prefix) == 0) {
             std::string suffix = common.substr(prefix.size());
             _line.insert(_cursor, suffix);
             _cursor += suffix.size();
@@ -381,10 +381,10 @@ private:
                 continue;
             }
 
-            size_t word_start = current.find_last_of(' ');
+            size_t word_start = current.find_last_of(" \t");
             std::string prefix = (word_start == std::string::npos) ? current : current.substr(word_start + 1);
             std::string common = commonPrefix(matches);
-            if (common.size() > prefix.size()) {
+            if (common.size() > prefix.size() && common.compare(0, prefix.size(), prefix) == 0) {
                 current += common.substr(prefix.size());
             }
 

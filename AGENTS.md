@@ -45,4 +45,4 @@
 ## Collaboration & Verification
 
 - **State context clearly**: When proposing fixes or pointing out issues, explain the full architectural context and trade-offs concisely so reviewers never have to reverse-engineer intent.
-- **Verify thoroughly**: Build and run all affected test suites before concluding work.
+- **Verify thoroughly**: Build and run all affected test suites before concluding work, and exercise real end-to-end entry points for interactive, protocol, or schema changes instead of relying solely on isolated unit tests.

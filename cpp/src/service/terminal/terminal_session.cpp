@@ -105,6 +105,19 @@ static bool extractJsonBody(const std::string& line, size_t commandWordCount,
     return !body.empty();
 }
 
+static bool stripTrailingAsync(std::string& line)
+{
+    size_t end = line.size();
+    while (end > 0 && std::isspace(static_cast<unsigned char>(line[end - 1]))) --end;
+    if (end < 2 || line[end - 1] != '&' || !std::isspace(static_cast<unsigned char>(line[end - 2])))
+        return false;
+    size_t cut = end - 1;
+    while (cut > 0 && std::isspace(static_cast<unsigned char>(line[cut - 1]))) --cut;
+    if (cut == 0) return false;
+    line.resize(cut);
+    return true;
+}
+
 static std::string joinAssetPath(std::string_view cur, std::string_view input)
 {
     std::vector<std::string> segs;
@@ -1275,12 +1288,13 @@ static Result history(Data* ctx, Data* in, Data* out)
 
 struct HelpPage {
     struct Item {
+        std::string key;
         const Factory* owner;
         bool group;
     };
 
     const Factory* owner = nullptr;
-    std::map<std::string, Item> items;
+    std::vector<Item> items;
 };
 
 static bool hasSubcommands(const Data* node)
@@ -1296,44 +1310,29 @@ static HelpPage helpPage(const std::string& topic)
     HelpPage page;
     const auto& repl = factory::at("service/repl");
     const auto& cmd = command::factory();
-    if (!topic.empty()) {
-        page.owner = repl.has(topic) ? &repl : cmd.has(topic) ? &cmd : nullptr;
+    std::unordered_set<std::string> seen;
+
+    if (topic.empty()) {
         for (const auto* owner : {&repl, &cmd}) {
-            for (const auto& item : impl::factoryItems(owner->entry(topic))) {
+            for (const auto& item : impl::factoryItems(owner->data())) {
+                const auto& key = item.key;
+                if (owner == &repl && (key == "g" || key == "s" || key == "exit")) continue;
                 const bool group = hasSubcommands(item.data);
                 if (!group && !item.data->get().isCallable()) continue;
-                if (!page.owner) page.owner = owner;
-                const auto key = topic + VE_FACTORY_KEY_SEP + item.key;
-                page.items.try_emplace(key, HelpPage::Item{owner, group});
+                if (seen.insert(key).second) page.items.push_back({key, owner, group});
             }
         }
-        if (page.owner || topic.find(VE_FACTORY_KEY_SEP) != std::string::npos) return page;
+        return page;
     }
 
-    // Standalone commands use help categories. Real paths take precedence.
+    page.owner = repl.has(topic) ? &repl : cmd.has(topic) ? &cmd : nullptr;
     for (const auto* owner : {&repl, &cmd}) {
-        for (const auto& item : impl::factoryItems(owner->data())) {
-            const auto& key = item.key;
-            if (owner == &repl && (key == "g" || key == "s" || key == "exit")) continue;
-            if (owner == &cmd && repl.has(key)) continue;
-            if (hasSubcommands(item.data)) {
-                if (topic.empty()) page.items[key] = {owner, true};
-                continue;
-            }
-            if (!item.data->get().isCallable()) continue;
-            std::string category;
-            if (owner == &repl) {
-                Data instruction;
-                command::instruction(repl, key, &instruction);
-                category = instruction.get("category").toString();
-            }
-            if (category.empty()) category = "general";
-            if (topic.empty()) {
-                page.items.try_emplace(category, HelpPage::Item{&repl, true});
-            } else if (category == topic) {
-                page.owner = &repl;
-                page.items.emplace(key, HelpPage::Item{owner, false});
-            }
+        for (const auto& item : impl::factoryItems(owner->entry(topic))) {
+            const bool group = hasSubcommands(item.data);
+            if (!group && !item.data->get().isCallable()) continue;
+            if (!page.owner) page.owner = owner;
+            const auto key = topic + VE_FACTORY_KEY_SEP + item.key;
+            if (seen.insert(key).second) page.items.push_back({key, owner, group});
         }
     }
     return page;
@@ -1343,6 +1342,15 @@ static std::string commandWords(std::string key)
 {
     std::replace(key.begin(), key.end(), VE_FACTORY_KEY_SEP, ' ');
     return key;
+}
+
+static std::string firstSentence(std::string desc)
+{
+    auto line_end = desc.find_first_of("\r\n");
+    auto sentence_end = desc.find(". ");
+    if (sentence_end != std::string::npos) line_end = std::min(line_end, sentence_end + 1);
+    if (line_end != std::string::npos) desc.resize(line_end);
+    return desc;
 }
 
 static std::string renderHelp(const std::string& topic, const Data& instruction,
@@ -1357,11 +1365,11 @@ static std::string renderHelp(const std::string& topic, const Data& instruction,
         text += "\n";
 
         const auto* props = instruction.find("input_schema/properties");
-        const bool hasParams = props && !props->empty();
-        if (hasParams || !instruction.get("usage").toString().empty())
+        const bool has_params = props && !props->empty();
+        if (has_params || !instruction.get("usage").toString().empty())
             text += "\n" + c.dim + "Usage:" + c.reset + " " + command::usage(instruction, title) + "\n";
 
-        if (hasParams) {
+        if (has_params) {
             std::unordered_set<std::string> required;
             if (auto* r = instruction.find("input_schema/required"))
                 for (auto* ch : *r) required.insert(ch->getString());
@@ -1387,21 +1395,77 @@ static std::string renderHelp(const std::string& topic, const Data& instruction,
         text += "\n";
     }
 
-    text += c.bold + c.yellow + (topic.empty() ? "Command groups" : "Commands") + c.reset + "\n";
-    for (const auto& [key, item] : page.items) {
-        auto label = commandWords(key);
-        if (item.group && !topic.empty()) label += " ...";
-        auto desc = command::description(*item.owner, key);
-        auto lineEnd = desc.find_first_of("\r\n");
-        auto sentenceEnd = desc.find(". ");
-        if (sentenceEnd != std::string::npos) lineEnd = std::min(lineEnd, sentenceEnd + 1);
-        if (lineEnd != std::string::npos) desc.resize(lineEnd);
-        if (desc.empty() && item.group) desc = "Show subcommands with 'help " + commandWords(key) + "'.";
+    auto append_row = [&](const std::string& label, const std::string& desc) {
         text += "  " + c.green + label + c.reset;
         if (!desc.empty()) text += std::string(label.size() < 24 ? 24 - label.size() : 2, ' ') + desc;
         text += "\n";
+    };
+
+    auto append_item = [&](const HelpPage::Item& item, const char* alias = nullptr) {
+        auto label = commandWords(item.key);
+        if (alias) label += std::string(" (") + alias + ")";
+        if (item.group) label += " ...";
+        auto desc = firstSentence(command::description(*item.owner, item.key));
+        if (desc.empty() && item.group) desc = "Show subcommands with 'help " + commandWords(item.key) + "'.";
+        append_row(label, desc);
+    };
+
+    if (!topic.empty()) {
+        for (const auto& item : page.items) append_item(item);
+        return text;
     }
-    text += "\n" + c.dim + "Use 'help <group>' or 'help <command>' for details." + c.reset + "\n";
+
+    const auto& repl = factory::at("service/repl");
+    std::unordered_map<std::string, const HelpPage::Item*> repl_map;
+    std::vector<const HelpPage::Item*> repl_items;
+    std::vector<const HelpPage::Item*> cmd_items;
+    for (const auto& item : page.items) {
+        if (item.owner == &repl) {
+            repl_map[item.key] = &item;
+            repl_items.push_back(&item);
+        } else {
+            cmd_items.push_back(&item);
+        }
+    }
+
+    static const std::initializer_list<const char*> k_repl_groups[] = {
+        {"cd", "pwd", "root", "up", "first", "last", "prev", "next", "sibling"},
+        {"ls", "get", "schema"},
+        {"set", "mk", "rm", "mv", "cp", "reorder"},
+        {"take", "orphans", "adopt", "asset", "data", "history", "help", "quit"},
+    };
+    auto alias_of = [&](const std::string& key) -> const char* {
+        if (key == "get"  && repl.has("g"))    return "g";
+        if (key == "set"  && repl.has("s"))    return "s";
+        if (key == "quit" && repl.has("exit")) return "exit";
+        return nullptr;
+    };
+
+    std::unordered_set<std::string> emitted;
+    for (const auto& grp : k_repl_groups) {
+        bool started = false;
+        for (const char* name : grp) {
+            auto it = repl_map.find(name);
+            if (it == repl_map.end()) continue;
+            if (!started) {
+                if (!text.empty()) text += "\n";
+                started = true;
+            }
+            append_item(*it->second, alias_of(it->first));
+            emitted.insert(it->first);
+        }
+    }
+    if (!text.empty()) append_row("async / ... &", "Run a command in the background.");
+
+    for (const auto* item : repl_items) {
+        if (!emitted.count(item->key)) append_item(*item);
+    }
+
+    if (!cmd_items.empty()) {
+        if (!text.empty())
+            text += c.dim + "  ------------------------------------------------------------" + c.reset + "\n";
+        for (const auto* item : cmd_items) append_item(*item);
+    }
     return text;
 }
 
@@ -1445,13 +1509,13 @@ static Result help(Data* ctx, Data* in, Data* out)
 
     if (json) {
         info.set("name", topic);
-        for (const auto& [name, item] : page.items) {
+        for (const auto& item : page.items) {
             auto* row = info.at("commands")->append();
-            row->set("name", name);
+            row->set("name", item.key);
             row->set("group", item.group);
-            row->set("callable", item.owner->has(name));
+            row->set("callable", item.owner->has(item.key));
             row->set("source", item.owner == &repl ? "repl" : "cmd");
-            row->set("description", command::description(*item.owner, name));
+            row->set("description", command::description(*item.owner, item.key));
         }
         setTextOut(out, schema::fromData<schema::JsonS>(&info) + "\n");
     } else {
@@ -1486,9 +1550,6 @@ void registerReplCommands(Factory& f)
     command::reg(f, "reorder",  repl::reorder);
     command::reg(f, "cp",       repl::cp);
     command::reg(f, "schema",   repl::schema);
-    command::reg(f, "take",     repl::take);
-    command::reg(f, "orphans",  repl::orphans);
-    command::reg(f, "adopt",    repl::adopt);
     command::reg(f, "asset",         repl::assetMode);
     command::reg(f, "asset.ls",      repl::assetLs);
     command::reg(f, "asset.mount",   repl::assetMount);
@@ -1496,6 +1557,9 @@ void registerReplCommands(Factory& f)
     command::reg(f, "asset.from",    repl::assetFrom);
     command::reg(f, "asset.to",      repl::assetTo);
     command::reg(f, "data",     repl::dataCmd);
+    command::reg(f, "take",     repl::take);
+    command::reg(f, "orphans",  repl::orphans);
+    command::reg(f, "adopt",    repl::adopt);
     command::reg(f, "history",  repl::history);
     command::reg(f, "help",     repl::help);
     command::reg(f, "quit",     repl::quit);
@@ -1561,33 +1625,36 @@ std::string TerminalSession::execute(const std::string& line)
 {
     if (line.empty()) return {};
 
-    auto args = split(line);
+    std::string exec_line = line;
+    const bool trailing_async = stripTrailingAsync(exec_line);
+    auto args = split(exec_line);
     if (args.empty()) return {};
 
     _p->hist.push_back(line);
     std::string cmd = args[0];
 
-    bool asyncMode = false;
-    if ((cmd == "async" || cmd == "a") && args.size() > 1) {
-        asyncMode = true;
+    bool async_prefix = false;
+    if (cmd == "async" && args.size() > 1) {
+        async_prefix = true;
         args.erase(args.begin());
         cmd = args[0];
     }
+    const bool async_mode = trailing_async || async_prefix;
 
     const auto match = resolveCommand(args);
     if (!match.entry) return "unknown: " + cmd + "  (type 'help')\n";
 
-    const bool isCommand = match.owner == &command::factory();
+    const bool is_command = match.owner == &command::factory();
     const bool color = useColor();
-    auto render = [isCommand, color](Data* out, const Result& result) {
-        return isCommand ? renderCmdResult(out, result, color) : renderCommandOutput(out, result);
+    auto render = [is_command, color](Data* out, const Result& result) {
+        return is_command ? renderCmdResult(out, result, color) : renderCommandOutput(out, result);
     };
 
     Pipeline pipe;
     {
         std::string json, error;
         auto* in = pipe.inputData();
-        bool bound = extractJsonBody(line, match.words + (asyncMode ? 1 : 0), json)
+        bool bound = extractJsonBody(exec_line, match.words + (async_prefix ? 1 : 0), json)
             ? command::bindJson(json, in, &error)
             : command::bind(*match.owner, match.key, Strings(args.begin() + match.words, args.end()), in, &error);
         if (!bound) return render(nullptr, Result::fail(error.empty() ? "invalid command arguments" : error));
@@ -1595,7 +1662,7 @@ std::string TerminalSession::execute(const std::string& line)
 
     pipe.contextData()->set("_session", Var::ptr(static_cast<Session*>(this)));
     pipe.add(match.entry);
-    if (!asyncMode) {
+    if (!async_mode) {
         pipe.sync();
         updateCurrentFromOut(current, pipe.outputData());
         return render(pipe.outputData(), pipe.result());
@@ -1640,50 +1707,78 @@ std::string TerminalSession::prompt() const
 std::vector<std::string> TerminalSession::complete(const std::string& partial)
 {
     auto tokens = split(partial);
-    bool endsWithSpace = !partial.empty() && std::isspace(static_cast<unsigned char>(partial.back()));
+    const bool ends_with_space = !partial.empty() && std::isspace(static_cast<unsigned char>(partial.back()));
+    const std::string cur_prefix = (ends_with_space || tokens.empty()) ? std::string{} : tokens.back();
+    size_t prior_count = (ends_with_space || tokens.empty()) ? tokens.size() : (tokens.size() - 1);
 
-    const auto match = resolveCommand(tokens);
-    const bool pastCmd = match.entry && (endsWithSpace || tokens.size() > match.words);
-
-    std::string typedPrefix;
-    for (size_t i = 0; i < tokens.size(); ++i) {
-        if (i > 0) typedPrefix += ' ';
-        typedPrefix += tokens[i];
+    if (prior_count >= 1 && tokens[0] == "async") {
+        tokens.erase(tokens.begin());
+        --prior_count;
     }
-    if (endsWithSpace && !tokens.empty()) typedPrefix += ' ';
 
     std::vector<std::string> matches;
 
-    if (pastCmd && tokens.front() == "help") {
-        auto query = typedPrefix.substr(tokens.front().size() + 1);
-        auto space = query.rfind(' ');
-        auto topic = space == std::string::npos ? std::string{} : query.substr(0, space);
-        std::replace(topic.begin(), topic.end(), ' ', VE_FACTORY_KEY_SEP);
-        const auto page = repl::helpPage(topic);
-        for (const auto& [key, item] : page.items) {
-            auto words = repl::commandWords(key);
-            if (words.compare(0, query.size(), query) == 0) matches.push_back("help " + words);
+    // `help <topic...>` completes real command/group names for the current token.
+    if (prior_count >= 1 && tokens[0] == "help") {
+        std::string topic;
+        for (size_t i = 1; i < prior_count; ++i) {
+            if (tokens[i].empty() || tokens[i][0] == '-') continue;
+            if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
+            topic += tokens[i];
         }
+        std::string dot_prefix;
+        std::string leaf_prefix = cur_prefix;
+        if (const auto dot = cur_prefix.rfind(VE_FACTORY_KEY_SEP); dot != std::string::npos) {
+            const std::string head = cur_prefix.substr(0, dot);
+            if (!head.empty()) {
+                if (!topic.empty()) topic += VE_FACTORY_KEY_SEP;
+                topic += head;
+            }
+            dot_prefix = cur_prefix.substr(0, dot + 1);
+            leaf_prefix = cur_prefix.substr(dot + 1);
+        }
+        const auto page = repl::helpPage(topic);
+        for (const auto& item : page.items) {
+            const auto dot = item.key.rfind(VE_FACTORY_KEY_SEP);
+            const std::string leaf = (dot == std::string::npos) ? item.key : item.key.substr(dot + 1);
+            if (leaf.compare(0, leaf_prefix.size(), leaf_prefix) == 0)
+                matches.push_back(dot_prefix + leaf);
+        }
+        std::sort(matches.begin(), matches.end());
+        matches.erase(std::unique(matches.begin(), matches.end()), matches.end());
         return matches;
     }
 
-    const auto space = typedPrefix.rfind(' ');
-    const auto base = space == std::string::npos ? std::string{} : typedPrefix.substr(0, space + 1);
-    auto keyPrefix = base;
-    std::replace(keyPrefix.begin(), keyPrefix.end(), ' ', VE_FACTORY_KEY_SEP);
-    for (const auto* owner : {&factory::at("service/repl"), &command::factory()}) {
-        if (pastCmd && match.owner != owner) continue;
-        for (const auto& item : impl::factoryItems(owner->entry(keyPrefix))) {
-            auto candidate = base + item.key;
-            if (candidate.compare(0, typedPrefix.size(), typedPrefix) != 0) continue;
-            if (item.data->get().isCallable() || repl::hasSubcommands(item.data))
-                matches.push_back(std::move(candidate));
+    const auto match = resolveCommand(tokens);
+    const bool past_cmd = match.entry && (prior_count >= match.words);
+
+    bool can_be_cmd = true;
+    std::string parent_key;
+    for (size_t i = 0; i < prior_count; ++i) {
+        if (tokens[i].empty() || tokens[i][0] == '.' || tokens[i][0] == '-'
+            || tokens[i].find(VE_NODE_PATH_SEP) != std::string::npos) {
+            can_be_cmd = false;
+            break;
+        }
+        if (i) parent_key += VE_FACTORY_KEY_SEP;
+        parent_key += tokens[i];
+    }
+
+    if (can_be_cmd) {
+        for (const auto* owner : {&factory::at("service/repl"), &command::factory()}) {
+            if (past_cmd && match.owner != owner) continue;
+            const Data* parent_node = parent_key.empty() ? owner->data() : owner->entry(parent_key);
+            for (const auto& item : impl::factoryItems(parent_node)) {
+                if (item.key.compare(0, cur_prefix.size(), cur_prefix) != 0) continue;
+                if (item.data->get().isCallable() || repl::hasSubcommands(item.data))
+                    matches.push_back(item.key);
+            }
         }
     }
-    if (pastCmd && matches.empty()) {
-        const std::string prefix = endsWithSpace ? "" : tokens.back();
-        if (_p->asset_mode) return completeAssetPath(_p->asset_path, prefix);
-        return completeNodePath(root, current, prefix);
+
+    if (past_cmd && matches.empty()) {
+        if (_p->asset_mode) return completeAssetPath(_p->asset_path, cur_prefix);
+        return completeNodePath(root, current, cur_prefix);
     }
 
     std::sort(matches.begin(), matches.end());

@@ -53,7 +53,7 @@ VE_TEST(terminal_help_completion_and_execution_follow_the_same_command_tree)
         out->set("reply", "pong");
         return Result::ok();
     }));
-    VE_ASSERT(session.complete("live_test p") == Strings{"live_test ping"});
+    VE_ASSERT(session.complete("live_test p") == Strings{"ping"});
     VE_ASSERT(session.execute("help --json").find("live_test.ping") != std::string::npos);
     VE_ASSERT(session.execute("live_test").find("parent only") != std::string::npos);
     VE_ASSERT(session.execute("live_test ping").find("pong") != std::string::npos);
@@ -81,19 +81,31 @@ VE_TEST(terminal_help_opens_one_command_level_at_a_time)
     command::reg("repo.branch.create", [] {}, "Create a new branch.");
     command::reg("standalone_test", [] {}, "An independent command.");
 
+    // Asset instruction tree aligns 1-to-1 with real repl factory commands (no synthetic category nodes).
+    Strings repl_data_names = factory::at("service/repl").data()->childNames();
+    Strings repl_asset_names;
+    VE_ASSERT(asset::with("ve/factory/service/repl", [&](Asset* a) {
+        repl_asset_names = a->childNames();
+    }));
+    VE_ASSERT(repl_asset_names == repl_data_names);
+
     const auto index = session.execute("help");
+    VE_ASSERT(index.find("Built-in") == std::string::npos);
+    VE_ASSERT(index.find("Change current node.") != std::string::npos);
+    VE_ASSERT(index.find("get (g)") != std::string::npos);
+    VE_ASSERT(index.find("set (s)") != std::string::npos);
+    VE_ASSERT(index.find("quit (exit)") != std::string::npos);
+    VE_ASSERT(index.find("async / ... &") != std::string::npos);
+    VE_ASSERT(index.find("----") != std::string::npos);
+    VE_ASSERT(index.find("standalone_test") != std::string::npos);
+    VE_ASSERT(index.find("repo ...") != std::string::npos);
     VE_ASSERT(index.find("Manage repositories.") != std::string::npos);
     VE_ASSERT(index.find("Copy a repository.") == std::string::npos);
     VE_ASSERT(index.find("List branches.") == std::string::npos);
-    VE_ASSERT(index.find("standalone_test") == std::string::npos);
-    VE_ASSERT(index.find("general") != std::string::npos);
-    VE_ASSERT(index.find("Navigate the node tree.") != std::string::npos);
-    VE_ASSERT(index.find("Change current node.") == std::string::npos);
-    VE_ASSERT(index.find("Use async") == std::string::npos);
-    VE_ASSERT(session.execute("help session").find("Use async") != std::string::npos);
-    VE_ASSERT(session.complete("help rep") == Strings{"help repo"});
-    VE_ASSERT(session.execute("help general").find("standalone_test") != std::string::npos);
-    VE_ASSERT(session.execute("help nav").find("Change current node.") != std::string::npos);
+    VE_ASSERT(session.execute("help nav").find("unknown command") != std::string::npos);
+    VE_ASSERT(session.execute("help general").find("unknown command") != std::string::npos);
+    VE_ASSERT(session.complete("help rep") == Strings{"repo"});
+    VE_ASSERT(session.complete("help g") == Strings{"get"});
 
     const auto repo = session.execute("help repo");
     VE_ASSERT(repo.find("Manage repositories.") != std::string::npos);
@@ -112,18 +124,46 @@ VE_TEST(terminal_help_opens_one_command_level_at_a_time)
     const auto detail = session.execute("help repo clone");
     VE_ASSERT(detail.find("repo clone <url>") != std::string::npos);
     VE_ASSERT(detail.find("Remote address") != std::string::npos);
-    VE_ASSERT(session.complete("help repo b") == Strings{"help repo branch"});
-    VE_ASSERT(session.complete("help repo branch ") == Strings{"help repo branch create"});
-    VE_ASSERT(session.complete("repo br") == Strings{"repo branch"});
+    VE_ASSERT(session.complete("help repo b") == Strings{"branch"});
+    VE_ASSERT(session.complete("help repo.b") == Strings{"repo.branch"});
+    VE_ASSERT(session.complete("help repo branch ") == Strings{"create"});
+    VE_ASSERT(session.complete("repo br") == Strings{"branch"});
+
+    // End-to-end Tab completion through TerminalLineEditor (CONTROLLED + COOKED).
+    auto tab_line = [&](const std::string& input, service::TerminalLineEditor::Mode mode) {
+        service::TerminalLineEditor ed(&session, mode);
+        if (mode == service::TerminalLineEditor::Mode::CONTROLLED) {
+            for (char ch : input) ed.onKey({service::TerminalKey::CHARACTER, ch});
+            ed.onKey({service::TerminalKey::TAB});
+        } else {
+            for (char ch : input) ed.appendCooked(ch);
+            ed.appendCooked('\t');
+            ed.onKey({service::TerminalKey::ENTER});
+        }
+        return ed.line();
+    };
+    for (auto mode : {service::TerminalLineEditor::Mode::CONTROLLED, service::TerminalLineEditor::Mode::COOKED}) {
+        VE_ASSERT_EQ(tab_line("he", mode), std::string("help "));
+        VE_ASSERT_EQ(tab_line("help g", mode), std::string("help get"));
+        VE_ASSERT_EQ(tab_line("help rep", mode), std::string("help repo"));
+        VE_ASSERT_EQ(tab_line("help repo b", mode), std::string("help repo branch"));
+        VE_ASSERT_EQ(tab_line("help repo.b", mode), std::string("help repo.branch"));
+        VE_ASSERT_EQ(tab_line("help repo branch ", mode), std::string("help repo branch create"));
+        VE_ASSERT_EQ(tab_line("repo br", mode), std::string("repo branch"));
+        VE_ASSERT_EQ(tab_line("asset m", mode), std::string("asset mount"));
+        VE_ASSERT_EQ(tab_line("help asset m", mode), std::string("help asset mount"));
+        VE_ASSERT_EQ(tab_line("help ", mode), std::string("help "));
+        VE_ASSERT_EQ(tab_line("asset ", mode), std::string("asset "));
+    }
 
     Data json;
     VE_ASSERT(schema::toData<schema::JsonS>(&json, session.execute("help repo --json")));
     VE_ASSERT_EQ(json.get("name").toString(), std::string("repo"));
     VE_ASSERT(json.find("commands") && json.find("commands")->count() == 2);
-    VE_ASSERT_EQ(json.get("commands/#0/name").toString(), std::string("repo.branch"));
-    VE_ASSERT(json.get("commands/#0/callable").toBool() && json.get("commands/#0/group").toBool());
-    VE_ASSERT_EQ(json.get("commands/#1/name").toString(), std::string("repo.clone"));
-    VE_ASSERT(json.get("commands/#1/callable").toBool() && !json.get("commands/#1/group").toBool());
+    VE_ASSERT_EQ(json.get("commands/#0/name").toString(), std::string("repo.clone"));
+    VE_ASSERT(json.get("commands/#0/callable").toBool() && !json.get("commands/#0/group").toBool());
+    VE_ASSERT_EQ(json.get("commands/#1/name").toString(), std::string("repo.branch"));
+    VE_ASSERT(json.get("commands/#1/callable").toBool() && json.get("commands/#1/group").toBool());
     VE_ASSERT(session.execute("help --json").find("repo.branch.create") != std::string::npos);
     f.data()->erase("repo");
     VE_ASSERT(session.execute("help repo").find("unknown command") != std::string::npos);
@@ -142,8 +182,8 @@ VE_TEST(terminal_groups_follow_callable_nodes_only)
     command::reg(f, "group_test.job.stop", [] {});
     f.data("group_test/unused/_instruction/description")->set("No handler");
 
-    VE_ASSERT(session.complete("group_test ") == Strings{"group_test job"});
-    VE_ASSERT(session.complete("group_test job ") == Strings{"group_test job stop"});
+    VE_ASSERT(session.complete("group_test ") == Strings{"job"});
+    VE_ASSERT(session.complete("group_test job ") == Strings{"stop"});
     VE_ASSERT(session.execute("help group_test").find("job ...") != std::string::npos);
     job->erase("stop");
     VE_ASSERT(session.complete("group_test job ").empty());
@@ -329,7 +369,7 @@ VE_TEST(terminal_async_syntax_and_json_preserve_input)
     });
     const char* lines[] = {
         R"(async _test terminal background {"text":"--async"})",
-        R"(a _test.terminal.background {"text":"--async"})"
+        R"(_test.terminal.background {"text":"--async"} &)"
     };
     for (const char* line : lines) VE_ASSERT_EQ(session.execute(line), std::string("accepted\n"));
     VE_ASSERT_EQ(calls.load(), 0);
@@ -338,6 +378,7 @@ VE_TEST(terminal_async_syntax_and_json_preserve_input)
     VE_ASSERT_EQ(calls.load(), 2);
     VE_ASSERT_EQ(outputs.load(), 2);
     VE_ASSERT(correct_input.load());
+    VE_ASSERT(session.execute("a _test.terminal.background").find("unknown:") != std::string::npos);
     command_d->remove("_loop");
     worker.stop();
 }
@@ -362,10 +403,19 @@ VE_TEST(terminal_async_prefix_keeps_named_command_params)
     Data root;
     service::TerminalSession session(&root);
     VE_ASSERT_EQ(session.execute("async _test.terminal.named --name abc --value 123"), std::string("accepted\n"));
-    VE_ASSERT_EQ(session.execute("a _test.terminal.named --name abc --value 123"), std::string("accepted\n"));
+    VE_ASSERT_EQ(session.execute("_test.terminal.named --name abc --value 123 &"), std::string("accepted\n"));
     session.waitAsync();
     VE_ASSERT_EQ(calls.load(), 2);
     VE_ASSERT(correct.load());
+
+    // Quoted/escaped/embedded '&' stays synchronous and preserves literal value.
+    root.at("amp"); root.at("amp2"); root.at("amp3");
+    VE_ASSERT(session.execute(R"(set /amp "a &")").find("a &") != std::string::npos);
+    VE_ASSERT_EQ(root.get("amp").toString(), std::string("a &"));
+    VE_ASSERT(session.execute(R"(set /amp2 foo&)").find("foo&") != std::string::npos);
+    VE_ASSERT_EQ(root.get("amp2").toString(), std::string("foo&"));
+    VE_ASSERT(session.execute(R"(set /amp3 \&)").find("&") != std::string::npos);
+    VE_ASSERT_EQ(root.get("amp3").toString(), std::string("&"));
     command_d->remove("_loop");
     worker.stop();
 }
@@ -498,7 +548,7 @@ VE_TEST(terminal_asset_mode_switch_navigate_and_schema)
     VE_ASSERT(session.execute("rm cfg/port").find("read-only") != std::string::npos);
 
     // Bridge helpers: asset subcommands (`asset from`, `asset to`, `asset ls`, `asset unmount`).
-    VE_ASSERT(session.complete("asset ") == Strings({"asset from", "asset ls", "asset mount", "asset to", "asset unmount"}));
+    VE_ASSERT(session.complete("asset ") == Strings({"from", "ls", "mount", "to", "unmount"}));
     VE_ASSERT(session.execute("help asset").find("asset mount") != std::string::npos);
     VE_ASSERT(session.execute("asset ls").find("cfg") != std::string::npos);
     VE_ASSERT(session.execute("asset from /live frozen").find("mounted asset:/frozen") != std::string::npos);
@@ -536,7 +586,7 @@ VE_TEST(terminal_repl_commands_bind_flags_aliases_quit_and_sandbox)
     VE_ASSERT(schema::toData<schema::JsonS>(&ls_help, session.execute("help ls --json")));
     VE_ASSERT_EQ(ls_help.get("short/t").toString(), std::string("tree"));
     VE_ASSERT(!ls_help.find("input_schema/properties/tree/short"));
-    VE_ASSERT(session.execute("help --json nav").find("\"name\"") != std::string::npos);
+    VE_ASSERT(session.execute("help --json asset").find("\"name\"") != std::string::npos);
 
     // Aliases g / s bind via $ref input_schema + instruction/short.
     VE_ASSERT(session.execute("g /box/a").find("1") != std::string::npos);

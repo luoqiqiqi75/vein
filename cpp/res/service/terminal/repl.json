@@ -1,14 +1,7 @@
 {
-  "nav":     { "instruction": { "description": "Navigate the node tree." } },
-  "inspect": { "instruction": { "description": "Inspect node values and schemas." } },
-  "mutate":  { "instruction": { "description": "Create, edit and reorder nodes." } },
-  "session": { "instruction": { "description": "Manage the terminal session. Use async <command> to submit work in the background." } },
-  "general": { "instruction": { "description": "Standalone commands." } },
-
   "cd": {
     "instruction": {
       "description": "Change current node.",
-      "category": "nav",
       "usage": "cd <path>",
       "input_schema": {
         "type": "object",
@@ -23,7 +16,6 @@
   "pwd": {
     "instruction": {
       "description": "Print current node path.",
-      "category": "nav",
       "usage": "pwd"
     }
   },
@@ -31,7 +23,6 @@
   "root": {
     "instruction": {
       "description": "Jump to root node.",
-      "category": "nav",
       "usage": "root"
     }
   },
@@ -39,7 +30,6 @@
   "up": {
     "instruction": {
       "description": "Move up N levels (default 1).",
-      "category": "nav",
       "usage": "up [levels]",
       "input_schema": {
         "type": "object",
@@ -52,25 +42,24 @@
   },
 
   "first": {
-    "instruction": { "description": "Move to first child.", "category": "nav", "usage": "first" }
+    "instruction": { "description": "Move to first child.", "usage": "first" }
   },
 
   "last": {
-    "instruction": { "description": "Move to last child.", "category": "nav", "usage": "last" }
+    "instruction": { "description": "Move to last child.", "usage": "last" }
   },
 
   "prev": {
-    "instruction": { "description": "Move to previous sibling.", "category": "nav", "usage": "prev" }
+    "instruction": { "description": "Move to previous sibling.", "usage": "prev" }
   },
 
   "next": {
-    "instruction": { "description": "Move to next sibling.", "category": "nav", "usage": "next" }
+    "instruction": { "description": "Move to next sibling.", "usage": "next" }
   },
 
   "sibling": {
     "instruction": {
       "description": "Move by sibling offset.",
-      "category": "nav",
       "usage": "sibling <offset>",
       "input_schema": {
         "type": "object",
@@ -85,7 +74,6 @@
   "ls": {
     "instruction": {
       "description": "List children of a node.",
-      "category": "inspect",
       "usage": "ls [path] [-t] [-l] [-n]",
       "short": { "t": "tree", "l": "long", "n": "names" },
       "input_schema": {
@@ -104,7 +92,6 @@
   "get": {
     "instruction": {
       "description": "Read a node's value.",
-      "category": "inspect",
       "usage": "get [path] [-t]",
       "short": { "t": "type" },
       "input_schema": {
@@ -121,7 +108,6 @@
   "set": {
     "instruction": {
       "description": "Set a node's value.",
-      "category": "mutate",
       "usage": "set [path] [value] [--null] [--trigger/-t]",
       "short": { "t": "trigger" },
       "input_schema": {
@@ -140,7 +126,6 @@
   "mk": {
     "instruction": {
       "description": "Create a node or append children.",
-      "category": "mutate",
       "usage": "mk <path> | mk -n <name> [-o N] [-a] [--at IDX]",
       "short": { "n": "name", "o": "overlap", "a": "anon" },
       "input_schema": {
@@ -160,7 +145,6 @@
   "rm": {
     "instruction": {
       "description": "Remove a node or children.",
-      "category": "mutate",
       "usage": "rm [path] | rm -i IDX | rm -n NAME [-o N] | rm --all NAME | rm -c",
       "short": { "i": "index", "n": "name", "o": "overlap", "c": "clear" },
       "input_schema": {
@@ -181,7 +165,6 @@
   "mv": {
     "instruction": {
       "description": "Move a node to another parent.",
-      "category": "mutate",
       "usage": "mv <src> [dest] [--at INDEX]",
       "input_schema": {
         "type": "object",
@@ -198,7 +181,6 @@
   "reorder": {
     "instruction": {
       "description": "Reorder direct children of a node in-place (emits DATA_REORDERED).",
-      "category": "mutate",
       "usage": "reorder [-p PATH] -f FROM -t TO | reorder [-p PATH] <key|idx>...",
       "short": { "p": "path", "f": "from", "t": "to" },
       "input_schema": {
@@ -217,7 +199,6 @@
   "cp": {
     "instruction": {
       "description": "Copy a subtree into another node.",
-      "category": "mutate",
       "usage": "cp <src> [dest] [-r] [-u] [-I] [-R]",
       "short": { "r": "remove", "u": "update", "I": "no-insert", "R": "no-replace" },
       "input_schema": {
@@ -238,7 +219,6 @@
   "schema": {
     "instruction": {
       "description": "Import/export Data or Asset tree in various formats (json, xml, bin, md, dump).",
-      "category": "inspect",
       "usage": "schema <format> [path] [-d depth] [-f file] [-i data]",
       "short": { "d": "depth", "f": "file", "i": "input" },
       "input_schema": {
@@ -334,7 +314,6 @@
   "data": {
     "instruction": {
       "description": "Switch back to mutable Data mode (optionally jumping to a path).",
-      "category": "session",
       "usage": "data [path]",
       "input_schema": {
         "type": "object",
@@ -349,7 +328,6 @@
   "take": {
     "instruction": {
       "description": "Detach a child node into orphan pool.",
-      "category": "session",
       "usage": "take <index|path>",
       "input_schema": {
         "type": "object",
@@ -364,7 +342,6 @@
   "orphans": {
     "instruction": {
       "description": "List orphan pool.",
-      "category": "session",
       "usage": "orphans"
     }
   },
@@ -372,7 +349,6 @@
   "adopt": {
     "instruction": {
       "description": "Adopt an orphan back into current node.",
-      "category": "session",
       "usage": "adopt <index>",
       "input_schema": {
         "type": "object",
@@ -387,20 +363,18 @@
   "history": {
     "instruction": {
       "description": "Show command history.",
-      "category": "session",
       "usage": "history"
     }
   },
 
   "help": {
     "instruction": {
-      "description": "List command groups or show help for a group or command.",
-      "category": "session",
-      "usage": "help [group | command] [--json]",
+      "description": "List commands or show help for a command or group.",
+      "usage": "help [command...] [--json]",
       "input_schema": {
         "type": "object",
         "properties": {
-          "command": { "type": "array", "items": { "type": "string" }, "description": "group or command path, with spaces between levels" },
+          "command": { "type": "array", "items": { "type": "string" }, "description": "command or group path, with spaces between levels" },
           "json":    { "type": "boolean", "description": "return structured help, or the full command list without a topic" }
         },
         "required": []
@@ -411,7 +385,6 @@
   "quit": {
     "instruction": {
       "description": "Exit the terminal session.",
-      "category": "session",
       "usage": "quit"
     }
   },
@@ -419,7 +392,6 @@
   "exit": {
     "instruction": {
       "description": "Alias for quit.",
-      "category": "session",
       "usage": "exit"
     }
   },
