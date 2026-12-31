@@ -4,8 +4,9 @@
   "version": 2,
 
   "plugins": [
-    { "path": "$<TARGET_FILE_NAME:Vein::veqt>" },
-    { "path": "$<TARGET_FILE_NAME:veqtbrowser>" }
+    { "name": "veqt" },
+    { "name": "veqtqml" },
+    { "name": "veqtbrowser" }
   ],
 
   "modules": {
@@ -47,10 +48,22 @@
             "ShareOpenGLContexts": true
           }
         },
-        "launch": {
+        "qml": {
+          "config": {}
+        },
+        "browser": {
           "config": {
-            "type": "qml",
-            "main_qml": "qrc:/qml/Main.qml"
+            "toolbar": {
+              "visible": false
+            },
+            "window": {
+              "title": "Vein Browser",
+              "width": 1280,
+              "height": 800,
+              "visibility": "windowed",
+              "frameless": false,
+              "always_on_top": false
+            }
           }
         }
       }

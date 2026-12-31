@@ -108,16 +108,16 @@ The core builds without either adapter. Enable the ones you need when configurin
 
 | Source | CMake option | In-tree target | Requirements |
 | --- | --- | --- | --- |
-| [Qt](adapters/qt) | `-DVE_BUILD_QT=ON` | `Vein::veqt` | Qt Core and Widgets. The QML bridge and WebView example use additional Qt modules. |
+| [Qt](adapters/qt) | `-DVE_BUILD_QT=ON` | `Vein::veqt`, `Vein::veqtqml` | Qt Core (`ve.qt`, optional Gui). `ve.qt.qml` adds Qt Qml; `ve.qt.browser` adds Qt Quick and WebView. |
 | [ROS 2](adapters/ros/ARCHITECTURE.md) | `-DVE_BUILD_ROS=ON` | `Vein::veros` | yaml-cpp and either rclcpp with ament or Fast DDS 2.3+ with Fast CDR. |
 
 For an installed SDK, use `find_package(Vein CONFIG REQUIRED COMPONENTS veqt)`
-and link `Vein::veqt`. Set `CMAKE_PREFIX_PATH` to include the Vein installation
-and the matching Qt SDK. The target provides Qt Core and, when built, Qml.
-The `veros` component provides yaml-cpp. Applications using only `Vein::ve`
+(or `veqtqml` for QML) and link `Vein::veqt` / `Vein::veqtqml`. Set `CMAKE_PREFIX_PATH`
+to include the Vein installation and the matching Qt SDK. `veqt` provides Qt Core;
+`veqtqml` adds Qt Qml. The `veros` component provides yaml-cpp. Applications using only `Vein::ve`
 can load the package without either adapter SDK.
 
-The [Qt browser](adapters/qt/program/browser) loads the same standalone script as a regular web page. The [ROS service examples](adapters/ros/SERVICE_CALL_USAGE.md) show JavaScript, Python and plain HTTP calls.
+The [`ve.qt.browser` module](adapters/qt/browser) pairs `ve.qt` and `ve.qt.qml` with Qt WebView as a decoupled shell plugin. The [ROS service examples](adapters/ros/SERVICE_CALL_USAGE.md) show JavaScript, Python and plain HTTP calls.
 
 ## Tests
 

@@ -1,0 +1,234 @@
+{
+  "instruction": {
+    "description": "Qt WebView browser shell commands."
+  },
+
+  "open": {
+    "instruction": {
+      "description": "Navigate the browser WebView to a URL.",
+      "usage": "qt.browser.open <url> | qt.browser.open --url <url>",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "Target URL to load in the browser."
+          }
+        },
+        "required": ["url"]
+      }
+    }
+  },
+
+  "load_html": {
+    "instruction": {
+      "description": "Load raw HTML content directly into the browser WebView.",
+      "usage": "qt.browser.load_html <html> [base_url] | qt.browser.load_html --html <html> [--base_url <url>]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "html": {
+            "type": "string",
+            "description": "HTML markup to render in the WebView."
+          },
+          "base_url": {
+            "type": "string",
+            "description": "Optional base URL used to resolve relative links and resources."
+          }
+        },
+        "required": ["html"]
+      }
+    }
+  },
+
+  "home": {
+    "instruction": {
+      "description": "Navigate back to the browser's configured or auto-discovered home URL.",
+      "usage": "qt.browser.home",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+
+  "reload": {
+    "instruction": {
+      "description": "Reload the current page in the browser WebView.",
+      "usage": "qt.browser.reload",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+
+  "stop": {
+    "instruction": {
+      "description": "Stop the current page load in the browser WebView.",
+      "usage": "qt.browser.stop",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+
+  "back": {
+    "instruction": {
+      "description": "Navigate backward in browser history.",
+      "usage": "qt.browser.back",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+
+  "forward": {
+    "instruction": {
+      "description": "Navigate forward in browser history.",
+      "usage": "qt.browser.forward",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "required": []
+      }
+    }
+  },
+
+  "eval": {
+    "instruction": {
+      "description": "Evaluate JavaScript in the active WebView page; the callback result is published to runtime/eval_result.",
+      "usage": "qt.browser.eval <script> | qt.browser.eval --script <script>",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "script": {
+            "type": "string",
+            "description": "JavaScript source code to execute in the page context."
+          }
+        },
+        "required": ["script"]
+      }
+    }
+  },
+
+  "toolbar": {
+    "instruction": {
+      "description": "Show, hide, or toggle the browser navigation toolbar.",
+      "usage": "qt.browser.toolbar [--visible[=true|false]]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "visible": {
+            "type": "boolean",
+            "description": "Explicit toolbar visibility; omit to toggle the current state."
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "visible": {
+            "type": "boolean",
+            "description": "Resulting toolbar visibility state."
+          }
+        }
+      }
+    }
+  },
+
+  "window": {
+    "instruction": {
+      "description": "Query or update browser window geometry, state, and chrome flags.",
+      "usage": "qt.browser.window [--title <text>] [--width <px>] [--height <px>] [--min_width <px>] [--min_height <px>] [--visibility windowed|maximized|minimized|fullscreen|hidden] [--frameless[=true|false]] [--always_on_top[=true|false]]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Window title bar text."
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Window width in logical pixels (must be > 0)."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Window height in logical pixels (must be > 0)."
+          },
+          "min_width": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minimum window width in logical pixels (must be > 0)."
+          },
+          "min_height": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Minimum window height in logical pixels (must be > 0)."
+          },
+          "visibility": {
+            "type": "string",
+            "enum": ["windowed", "maximized", "minimized", "fullscreen", "hidden"],
+            "description": "Window presentation state."
+          },
+          "frameless": {
+            "type": "boolean",
+            "description": "Hide native OS window frame and title bar."
+          },
+          "always_on_top": {
+            "type": "boolean",
+            "description": "Keep window above other top-level windows."
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "title": {
+            "type": "string",
+            "description": "Current configured window title."
+          },
+          "width": {
+            "type": "integer",
+            "description": "Current configured window width."
+          },
+          "height": {
+            "type": "integer",
+            "description": "Current configured window height."
+          },
+          "min_width": {
+            "type": "integer",
+            "description": "Current configured minimum window width."
+          },
+          "min_height": {
+            "type": "integer",
+            "description": "Current configured minimum window height."
+          },
+          "visibility": {
+            "type": "string",
+            "enum": ["windowed", "maximized", "minimized", "fullscreen", "hidden"],
+            "description": "Current configured window visibility state."
+          },
+          "frameless": {
+            "type": "boolean",
+            "description": "Current configured frameless flag."
+          },
+          "always_on_top": {
+            "type": "boolean",
+            "description": "Current configured always-on-top flag."
+          }
+        }
+      }
+    }
+  }
+}
