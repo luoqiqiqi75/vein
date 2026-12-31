@@ -1,0 +1,42 @@
+{
+  "app": "veros",
+  "log": { "level": "info" },
+  "version": 2,
+
+  "plugins": [
+    { "name": "veros" },
+    { "name": "veros2rclcpp" }
+  ],
+
+  "modules": {
+    "ve": {
+      "service": {
+        "customize": true,
+        "node": {
+          "server": {
+            "http": {
+              "config": {
+                "transport": "http",
+                "schema": "json",
+                "port": 12000
+              }
+            },
+            "ws": {
+              "config": {
+                "transport": "ws",
+                "schema": "json",
+                "port": 12100
+              }
+            }
+          }
+        }
+      },
+      "ros": {
+        "config": {
+          "domain_id": 0,
+          "node_namespace": "/ve"
+        }
+      }
+    }
+  }
+}
