@@ -1,0 +1,88 @@
+{
+  "instruction": {
+    "description": "Qt QML engine management commands."
+  },
+
+  "load": {
+    "instruction": {
+      "description": "Load a QML URL into the QML application engine",
+      "usage": "qt.qml.load <url>",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "QML file path or qrc:/ URL"
+          }
+        },
+        "required": ["url"]
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "url": { "type": "string" },
+          "root_count": { "type": "integer" }
+        }
+      }
+    }
+  },
+
+  "unload": {
+    "instruction": {
+      "description": "Unload QML root objects for a URL, or all loaded roots when url is omitted",
+      "usage": "qt.qml.unload [url]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "optional loaded QML URL; omits to unload all"
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "unloaded": { "type": "integer" },
+          "root_count": { "type": "integer" }
+        }
+      }
+    }
+  },
+
+  "reload": {
+    "instruction": {
+      "description": "Clear component cache and reload a QML URL, or all loaded URLs when url is omitted",
+      "usage": "qt.qml.reload [url]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "url": {
+            "type": "string",
+            "description": "optional loaded QML URL; omits to reload all"
+          }
+        },
+        "required": []
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "reloaded": { "type": "integer" },
+          "root_count": { "type": "integer" }
+        }
+      }
+    }
+  },
+
+  "clear_cache": {
+    "instruction": {
+      "description": "Clear the QML engine component cache",
+      "usage": "qt.qml.clear_cache",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  }
+}
