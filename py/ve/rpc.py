@@ -1,8 +1,9 @@
 """Unified VE NodeClient speaking Envelope v2.2 + Node HTTP routes (/d, /a, /cmd, /data, /asset, /command).
 
-Supports Data, Asset, and Command under a single client concept:
-  - Config lives at ``ve/service/node/client/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,timeout_ms}``
-  - Runtime state lives at ``ve/service/node/client/<linkKey>/runtime/{connected,last_error,bytes_sent,bytes_received,messages_received,events_received}``
+Delegates all Envelope v2.2 protocol operations to ``AsyncVeClient`` (``veservice``) and adds:
+  - Config at ``ve/service/node/client/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,reconnect_max_ms,max_reconnect_attempts,timeout_ms}``
+  - Runtime state at ``ve/service/node/client/<linkKey>/runtime/{connected,state,reconnect_attempts,last_error,bytes_sent,bytes_received,messages_received,events_received,commands}``
+  - Local ``Data`` tree mirroring, reconnect + subscription restore, and HTTP Asset routes.
 """
 
 from __future__ import annotations
@@ -15,7 +16,6 @@ from urllib.parse import quote, urlparse
 import urllib.request
 
 from veservice import AsyncVeClient
-from veservice.client import _data as unwrap_reply
 from .asset import Asset, AssetMountTable, asset as global_asset
 from .command import Result
 from .data import (
@@ -26,7 +26,6 @@ from .data import (
     COPY_STRICT,
     COPY_UPDATE,
     Data,
-    batch,
     data as global_data,
     _pair_children,
     split_path,
@@ -49,7 +48,7 @@ def _derive_http_url(ws_url: str) -> str:
 
 
 def _sync_global_root(target: Data, incoming: Data, flags: int) -> None:
-    """Mirror remote children while preserving the local ve/ subtree."""
+    """Mirror remote children onto the local process root while preserving local ve/."""
     if flags & COPY_REMOVE:
         to_remove = [
             child
@@ -96,7 +95,6 @@ class NodeClient:
         self._assets = assets
         link_key = self._mount_path or "root"
         self._link_path = f"ve/service/node/client/{link_key}"
-        self._origin = f"link:{link_key}:{id(self)}"
         self._http_transport = http_transport
         self.service: Optional[AsyncVeClient] = None
         self._active_url = ""
@@ -106,10 +104,7 @@ class NodeClient:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._reconnect_attempts = 0
         self._url_unsub: Optional[Callable[[], None]] = None
-        self._subscriptions: Dict[str, tuple[int, bool]] = {}
-        self._initial_targets: Optional[List[Union[str, Dict[str, Any]]]] = (
-            list(subscribe_paths) if subscribe_paths is not None else None
-        )
+        self._subscriptions: Dict[str, Dict[str, Any]] = {}
         self._connected = False
         self._status = "disconnected"
         self._closed = False
@@ -120,12 +115,6 @@ class NodeClient:
         if http_url is None and resolved_url == cfg.get("url"):
             http_url = cfg.get("http_url")
         eff_sub_root = bool(cfg.get("subscribe_root", False) if subscribe_root is None else subscribe_root)
-        pre_sub_paths = cfg.find("subscribe_paths").to_native() if cfg.find("subscribe_paths") is not None else None
-        sub_path_strings: Optional[List[str]] = None
-        if subscribe_paths is not None:
-            sub_path_strings = [t if isinstance(t, str) else str(t.get("path", "")) for t in subscribe_paths]
-        elif isinstance(pre_sub_paths, list):
-            sub_path_strings = [str(p) for p in pre_sub_paths]
         eff_reconnect = bool(cfg.get("reconnect", True) if reconnect is None else reconnect)
         eff_reconnect_ms = int(cfg.get("reconnect_ms", 1000) if reconnect_ms is None else reconnect_ms) or 1000
         eff_reconnect_max_ms = int(
@@ -135,27 +124,28 @@ class NodeClient:
             cfg.get("max_reconnect_attempts", 0) if max_reconnect_attempts is None else max_reconnect_attempts
         )
         eff_timeout = int(cfg.get("timeout_ms", 15000) if timeout_ms is None else timeout_ms) or 15000
-        with batch():
-            cfg.update("url", resolved_url)
-            cfg.update("http_url", http_url or "")
-            cfg.update("mount_path", self._mount_path)
-            cfg.update("subscribe_root", eff_sub_root)
-            if sub_path_strings is not None:
-                cfg.at("subscribe_paths").from_native(sub_path_strings, COPY_STRICT)
-            cfg.update("reconnect", eff_reconnect)
-            cfg.update("reconnect_ms", eff_reconnect_ms)
-            cfg.update("reconnect_max_ms", eff_reconnect_max_ms)
-            cfg.update("max_reconnect_attempts", eff_max_attempts)
-            cfg.update("timeout_ms", eff_timeout)
-            rt = self._runtime_node()
-            rt.update("connected", False)
-            rt.update("state", "disconnected")
-            rt.update("reconnect_attempts", 0)
-            rt.update("last_error", "")
-            rt.update("bytes_sent", 0)
-            rt.update("bytes_received", 0)
-            rt.update("messages_received", 0)
-            rt.update("events_received", 0)
+
+        cfg.update("url", resolved_url)
+        cfg.update("http_url", http_url or "")
+        cfg.update("mount_path", self._mount_path)
+        cfg.update("subscribe_root", eff_sub_root)
+        if subscribe_paths is not None:
+            cfg.at("subscribe_paths").from_native(list(subscribe_paths), COPY_STRICT)
+        cfg.update("reconnect", eff_reconnect)
+        cfg.update("reconnect_ms", eff_reconnect_ms)
+        cfg.update("reconnect_max_ms", eff_reconnect_max_ms)
+        cfg.update("max_reconnect_attempts", eff_max_attempts)
+        cfg.update("timeout_ms", eff_timeout)
+
+        rt = self._runtime_node()
+        rt.update("connected", False)
+        rt.update("state", "disconnected")
+        rt.update("reconnect_attempts", 0)
+        rt.update("last_error", "")
+        rt.update("bytes_sent", 0)
+        rt.update("bytes_received", 0)
+        rt.update("messages_received", 0)
+        rt.update("events_received", 0)
 
     def data(self) -> Data:
         return self._root_getter().at(self._link_path)
@@ -183,12 +173,11 @@ class NodeClient:
         self._status = next_state
         self._connected = next_conn
         if status_changed or conn_changed:
-            with batch():
-                rt = self._runtime_node()
-                if conn_changed:
-                    rt.update("connected", next_conn)
-                if status_changed:
-                    rt.update("state", next_state)
+            rt = self._runtime_node()
+            if conn_changed:
+                rt.update("connected", next_conn)
+            if status_changed:
+                rt.update("state", next_state)
 
     def _config_node(self) -> Data:
         return self.data().at("config")
@@ -198,6 +187,9 @@ class NodeClient:
 
     def _timeout_seconds(self) -> float:
         return (float(self._config_node().get("timeout_ms", 15000)) or 15000.0) / 1000.0
+
+    def _eff_timeout(self, timeout: Optional[float]) -> float:
+        return self._timeout_seconds() if timeout is None else timeout
 
     def _reconnect_enabled(self) -> bool:
         return bool(self._config_node().get("reconnect", True))
@@ -212,13 +204,19 @@ class NodeClient:
         return int(self._config_node().get("max_reconnect_attempts", 0) or 0)
 
     def _resolve_initial_targets(self) -> Optional[List[Union[str, Dict[str, Any]]]]:
-        if self._initial_targets:
-            return list(self._initial_targets)
         node = self._config_node().find("subscribe_paths")
         if node is None:
             return None
         val = node.to_native()
-        return [str(x) for x in val] if isinstance(val, list) and val else None
+        if not isinstance(val, list) or not val:
+            return None
+        out: List[Union[str, Dict[str, Any]]] = []
+        for item in val:
+            if isinstance(item, str):
+                out.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("path"), str):
+                out.append(item)
+        return out or None
 
     def _http_base(self) -> str:
         live = self.http_url
@@ -234,14 +232,14 @@ class NodeClient:
         self, remote_path: str, payload: Any, depth: int = -1, flags: int = COPY_STRICT
     ) -> None:
         norm_p = "/".join(split_path(remote_path))
-        with batch(origin=self._origin):
-            target = self._mount_node() if not norm_p else self._mount_node().at(norm_p)
-            if depth == 0:
-                target.update(payload)
-            elif norm_p:
-                target.from_native(payload, flags | COPY_UPDATE)
-            else:
-                _sync_global_root(target, Data(target.name()).from_native(payload), flags)
+        mount = self._mount_node()
+        target = mount if not norm_p else mount.at(norm_p)
+        if depth == 0:
+            target.update(payload)
+        elif target is self._root_getter():
+            _sync_global_root(target, Data(target.name()).from_native(payload), flags)
+        else:
+            target.from_native(payload, flags | COPY_UPDATE)
 
     def _watch_config_url(self) -> None:
         if self._url_unsub is not None:
@@ -337,6 +335,8 @@ class NodeClient:
                 timeout=self._timeout_seconds(),
                 http_transport=self._http_transport,
             )
+            for sub in self._subscriptions.values():
+                sub["stop"] = None
 
             def _on_traffic(sent: int, received: int) -> None:
                 if gen != self._generation:
@@ -347,17 +347,6 @@ class NodeClient:
                 if received:
                     rt.set("bytes_received", int(rt.get("bytes_received", 0) or 0) + received)
                     rt.set("messages_received", int(rt.get("messages_received", 0) or 0) + 1)
-
-            def _on_event(path: str, payload: Any) -> None:
-                if gen != self._generation:
-                    return
-                rt = self._runtime_node()
-                rt.set("events_received", int(rt.get("events_received", 0) or 0) + 1)
-                key = service.subscription_key(path)
-                depth, once = self._subscriptions.get(key, (-1, False))
-                if once:
-                    self._subscriptions.pop(key, None)
-                self._apply_incoming_data(path, payload, depth)
 
             def _on_disconnect(error: Exception) -> None:
                 if gen != self._generation:
@@ -373,7 +362,6 @@ class NodeClient:
                     self._set_status("disconnected")
 
             service.on_traffic = _on_traffic
-            service.on_event = _on_event
             try:
                 await service.connect()
                 if gen != self._generation or self._closed:
@@ -409,9 +397,9 @@ class NodeClient:
 
     async def _restore_subscriptions(self) -> None:
         if self._subscriptions:
-            for p, (depth, once) in list(self._subscriptions.items()):
-                if not once:
-                    await self.subscribe(p, depth=depth, immediate=True)
+            for p, sub in list(self._subscriptions.items()):
+                if not sub["once"]:
+                    await self.subscribe(p, depth=sub["depth"], immediate=True)
         else:
             targets = self._resolve_initial_targets()
             if targets:
@@ -463,8 +451,11 @@ class NodeClient:
             self.service = None
         self._clear_remote_commands()
         self._set_status("disconnected")
+        slot = self.data().find("_client")
+        if slot is not None and slot.get() is self:
+            self.data().erase("_client")
 
-    # --- Asset operations over NodeHttpServer (/a, /asset) ---
+    # --- Asset operations over NodeHttpServer (/a, /asset, /d) ---
 
     def _http_request_sync(
         self,
@@ -477,7 +468,7 @@ class NodeClient:
         req = urllib.request.Request(f"{self._http_base()}{path}", data=body, method=method)
         if content_type:
             req.add_header("Content-Type", content_type)
-        eff_timeout = self._timeout_seconds() if timeout is None else timeout
+        eff_timeout = self._eff_timeout(timeout)
         with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             return resp.read()
 
@@ -532,20 +523,28 @@ class NodeClient:
         raw = await asyncio.to_thread(self._http_request_sync, "GET", url_path, None, "", timeout)
         return json.loads(raw.decode("utf-8"))
 
-    # --- Data & Command operations over Envelope v2.2 ---
+    # --- Data & Command operations over Envelope v2.2 (delegating to AsyncVeClient) ---
+
+    async def _track(self, fn: Callable[[AsyncVeClient], Any]) -> Any:
+        service = self.service
+        if not service or not service.connected:
+            raise ConnectionError("Not connected")
+        try:
+            return await fn(service)
+        except Exception as exc:
+            self._runtime_node().update("last_error", str(exc))
+            raise
 
     async def get(self, remote_path: str = "", default: Any = _UNSET, *, timeout: Optional[float] = None) -> Any:
-        norm = "/".join(split_path(remote_path))
-        resp = await self._request({"op": "get", "params": {"path": norm}}, timeout=timeout)
-        if resp.get("code") == -3 and default is not _UNSET:
-            return default
-        val = (unwrap_reply(resp) or {}).get("value")
-        return default if val is None and default is not _UNSET else val
+        eff_timeout = self._eff_timeout(timeout)
+        if default is _UNSET:
+            return await self._track(lambda s: s.get(remote_path, timeout=eff_timeout))
+        return await self._track(lambda s: s.get(remote_path, default, timeout=eff_timeout))
 
     async def set(self, remote_path: str, value: Any, *, timeout: Optional[float] = None) -> None:
         norm = "/".join(split_path(remote_path))
-        reply = await self._request({"op": "set", "params": {"path": norm, "value": value}}, timeout=timeout)
-        unwrap_reply(reply)
+        eff_timeout = self._eff_timeout(timeout)
+        await self._track(lambda s: s.set(norm, value, timeout=eff_timeout))
         self._apply_incoming_data(norm, value, depth=-1 if isinstance(value, dict) else 0, flags=COPY_DEFAULT)
 
     async def pull(
@@ -557,16 +556,11 @@ class NodeClient:
         timeout: Optional[float] = None,
     ) -> Any:
         norm = "/".join(split_path(remote_path))
-        params: Dict[str, Any] = {"path": norm, "depth": depth}
-        if format:
-            params["format"] = format
-        resp = await self._request({"op": "pull", "params": params}, timeout=timeout)
-        data = unwrap_reply(resp) or {}
-        if format:
-            return data
-        if "tree" in data:
-            self._apply_incoming_data(norm, data["tree"], depth=depth)
-        return data.get("tree")
+        eff_timeout = self._eff_timeout(timeout)
+        out = await self._track(lambda s: s.pull(norm, depth, format=format, timeout=eff_timeout))
+        if not format:
+            self._apply_incoming_data(norm, out, depth=depth)
+        return out
 
     async def push(
         self,
@@ -581,31 +575,26 @@ class NodeClient:
         timeout: Optional[float] = None,
     ) -> None:
         norm = "/".join(split_path(remote_path))
-        params: Dict[str, Any] = {
-            "path": norm,
-            "tree": tree.to_native() if isinstance(tree, Data) else tree,
+        native_tree = tree.to_native() if isinstance(tree, Data) else tree
+        eff_timeout = self._eff_timeout(timeout)
+        push_opts: Dict[str, Any] = {
             "insert": insert,
             "replace": replace,
             "remove": remove,
             "update": update,
         }
         if flags is not None:
-            params["flags"] = flags
-        reply = await self._request({"op": "push", "params": params}, timeout=timeout)
-        unwrap_reply(reply)
-        # Match the server's merge policy without replaying identical events.
+            push_opts["flags"] = flags
+        await self._track(lambda s: s.push(norm, native_tree, timeout=eff_timeout, **push_opts))
         mask = flags if flags is not None else (
             (COPY_INSERT if insert else 0) | (COPY_REPLACE if replace else 0)
             | (COPY_REMOVE if remove else 0)
         )
-        self._apply_incoming_data(norm, params["tree"], flags=mask)
+        self._apply_incoming_data(norm, native_tree, flags=mask)
 
-    async def meta(self, remote_path: str = "") -> Optional[Dict[str, Any]]:
-        norm = "/".join(split_path(remote_path))
-        resp = await self._request({"op": "meta", "params": {"path": norm}})
-        if resp.get("code") == -3:
-            return None
-        data = unwrap_reply(resp)
+    async def meta(self, remote_path: str = "", *, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        eff_timeout = self._eff_timeout(timeout)
+        data = await self._track(lambda s: s.meta(remote_path, timeout=eff_timeout))
         return data if isinstance(data, dict) else None
 
     async def children(
@@ -616,30 +605,27 @@ class NodeClient:
         limit: int = -1,
         value: bool = False,
         meta: bool = False,
+        timeout: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
-        norm = "/".join(split_path(remote_path))
-        resp = await self._request(
-            {
-                "op": "children",
-                "params": {
-                    "path": norm,
-                    "offset": offset,
-                    "limit": limit,
-                    "value": value,
-                    "meta": meta,
-                },
-            }
+        eff_timeout = self._eff_timeout(timeout)
+        return await self._track(
+            lambda s: s.children(
+                remote_path,
+                timeout=eff_timeout,
+                offset=offset,
+                limit=limit,
+                value=value,
+                meta=meta,
+            )
         )
-        items = (unwrap_reply(resp) or {}).get("children")
-        return items if isinstance(items, list) else []
 
-    async def erase(self, remote_path: str) -> bool:
+    async def erase(self, remote_path: str, *, timeout: Optional[float] = None) -> bool:
         norm = "/".join(split_path(remote_path))
-        resp = await self._request({"op": "erase", "params": {"path": norm}})
-        if norm and resp.get("code") == 0:
-            with batch(origin=self._origin):
-                self._mount_node().erase(norm)
-        return resp.get("code", -1) == 0
+        eff_timeout = self._eff_timeout(timeout)
+        ok = bool(await self._track(lambda s: s.erase(norm, timeout=eff_timeout)))
+        if norm and ok:
+            self._mount_node().erase(norm)
+        return ok
 
     async def reorder(
         self,
@@ -648,31 +634,27 @@ class NodeClient:
         order: Optional[Sequence[Union[int, str]]] = None,
         from_index: Optional[int] = None,
         to_index: Optional[int] = None,
+        timeout: Optional[float] = None,
     ) -> bool:
         norm = "/".join(split_path(remote_path))
-        params: Dict[str, Any] = {"path": norm}
-        if order is not None:
-            params["order"] = list(order)
-        elif from_index is not None and to_index is not None:
-            params.update({"from": from_index, "to": to_index})
-        else:
-            raise ValueError("specify either order=[...] or both from_index and to_index")
-        resp = await self._request({"op": "reorder", "params": params})
-        if resp.get("code") != 0 or not (resp.get("data") or {}).get("changed", True):
+        eff_timeout = self._eff_timeout(timeout)
+        data = await self._track(
+            lambda s: s.reorder(norm, order=order, from_index=from_index, to_index=to_index, timeout=eff_timeout)
+        )
+        if not (data or {}).get("changed", True):
             return False
-        with batch(origin=self._origin):
-            target = self._mount_node().find(norm) if norm else self._mount_node()
-            if target is not None:
-                if "order" in params:
-                    target.reorder(params["order"])
-                else:
-                    target.reorder(params["from"], params["to"])
+        target = self._mount_node().find(norm) if norm else self._mount_node()
+        if target is not None:
+            if order is not None:
+                target.reorder(list(order))
+            else:
+                assert from_index is not None and to_index is not None
+                target.reorder(from_index, to_index)
         return True
 
-    async def trigger(self, remote_path: str = "") -> bool:
-        norm = "/".join(split_path(remote_path))
-        resp = await self._request({"op": "trigger", "params": {"path": norm}})
-        return resp.get("code", -1) == 0
+    async def trigger(self, remote_path: str = "", *, timeout: Optional[float] = None) -> bool:
+        eff_timeout = self._eff_timeout(timeout)
+        return bool(await self._track(lambda s: s.trigger(remote_path, timeout=eff_timeout)))
 
     async def subscribe(
         self,
@@ -681,52 +663,83 @@ class NodeClient:
         immediate: bool = True,
         *,
         once: bool = False,
+        timeout: Optional[float] = None,
     ) -> Any:
         norm = "/".join(split_path(remote_path))
         if self.service and self.service.http_only:
             raise ValueError("Subscriptions require a streaming transport")
+
+        gen = self._generation
         previous = self._subscriptions.get(norm)
-        current = (depth, once)
-        self._subscriptions[norm] = current
-        try:
-            params = {"path": norm, "depth": depth, "immediate": immediate, "once": once}
-            resp = await self._request({"op": "subscribe", "params": params})
-            snapshot = unwrap_reply(resp)
-            if immediate and "data" in resp:
-                self._apply_incoming_data(resp.get("path", norm), snapshot, depth=depth)
-            return snapshot
-        except BaseException:
-            if self._subscriptions.get(norm) is current:
-                if previous is None:
-                    self._subscriptions.pop(norm, None)
-                else:
-                    self._subscriptions[norm] = previous
-            raise
+        eff_timeout = self._eff_timeout(timeout)
+        snapshot: Any = None
+        initial_pending = immediate
+        canonical = norm
 
-    async def unsubscribe(self, remote_path: str = "") -> None:
+        def _handler(event_path: str, payload: Any) -> None:
+            nonlocal snapshot, initial_pending, canonical
+            if gen != self._generation:
+                return
+            canonical = event_path
+            if initial_pending:
+                initial_pending = False
+                snapshot = payload
+                self._apply_incoming_data(event_path, payload, depth)
+                return
+            rt = self._runtime_node()
+            rt.set("events_received", int(rt.get("events_received", 0) or 0) + 1)
+            if once:
+                self._subscriptions.pop(norm, None)
+            self._apply_incoming_data(event_path, payload, depth)
+
+        if previous and previous.get("stop") is not None and (
+            previous["depth"] != depth or previous["once"] != once
+        ):
+            try:
+                await previous["stop"]()
+            except Exception:
+                pass
+
+        stop = await self._track(
+            lambda s: s.subscribe(
+                norm, _handler, depth=depth, once=once, immediate=immediate, timeout=eff_timeout
+            )
+        )
+        initial_pending = False
+        if previous and previous.get("stop") is not None and (
+            previous["depth"] == depth and previous["once"] == once
+        ):
+            await previous["stop"]()
+        self._subscriptions[norm] = {
+            "depth": depth,
+            "once": once,
+            "canonical": canonical,
+            "stop": stop,
+        }
+        return snapshot
+
+    async def unsubscribe(self, remote_path: str = "", *, timeout: Optional[float] = None) -> None:
         norm = "/".join(split_path(remote_path))
-        key = self.service.subscription_key(norm) if self.service else norm
-        self._subscriptions.pop(key, None)
+        for k, sub in list(self._subscriptions.items()):
+            if k == norm or sub.get("canonical") == norm:
+                self._subscriptions.pop(k, None)
         if self.connected:
-            await self._request({"op": "unsubscribe", "params": {"path": norm}})
+            eff_timeout = self._eff_timeout(timeout)
+            await self._track(lambda s: s.unsubscribe(norm, timeout=eff_timeout))
 
-    async def commands(self) -> List[Dict[str, Any]]:
-        resp = await self._request({"op": "commands"})
-        if resp.get("code") != 0:
-            raise RuntimeError(resp.get("message") or "Command discovery failed")
-        cmds = (resp.get("data") or {}).get("commands")
-        cmd_list = cmds if isinstance(cmds, list) else []
+    async def commands(self, *, timeout: Optional[float] = None) -> List[Dict[str, Any]]:
+        eff_timeout = self._eff_timeout(timeout)
+        cmd_list = await self._track(lambda s: s.commands(timeout=eff_timeout))
         node = self._runtime_node().at("commands").reserve(0, 0)
-        with batch(origin=self._origin):
-            node.clear()
-            for item in cmd_list:
-                if isinstance(item, dict) and item.get("name"):
-                    node.append(str(item["name"])).set(str(item.get("help", "")))
+        node.clear()
+        for item in cmd_list:
+            if isinstance(item, dict) and item.get("name"):
+                node.append(str(item["name"])).set(str(item.get("help", "")))
         return cmd_list
 
-    async def describe(self, name: str) -> Optional[Dict[str, Any]]:
-        resp = await self._request({"op": "describe", "params": {"name": name}})
-        return resp.get("data") if resp.get("code", -1) == 0 else None
+    async def describe(self, name: str, *, timeout: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        eff_timeout = self._eff_timeout(timeout)
+        return await self._track(lambda s: s.describe(name, timeout=eff_timeout))
 
     async def call(
         self,
@@ -741,11 +754,14 @@ class NodeClient:
         payload: Dict[str, Any] = {"cmd": key, "params": {} if params is None else params}
         if async_exec:
             payload["async"] = True
-        resp = await self._request(
-            payload,
-            wait_async_result=(async_exec and wait_result),
-            on_accepted=on_accepted,
-            timeout=timeout,
+        eff_timeout = self._eff_timeout(timeout)
+        resp = await self._track(
+            lambda s: s.send(
+                payload,
+                wait_async_result=(async_exec and wait_result),
+                on_accepted=on_accepted,
+                timeout=eff_timeout,
+            )
         )
         if resp.get("accepted") and (not wait_result or (self.service and self.service.http_only)):
             return Result.accept()
@@ -764,33 +780,16 @@ class NodeClient:
         on_accepted: Optional[Callable[[], None]] = None,
         timeout: Optional[float] = None,
     ) -> List[Any]:
-        payload: Dict[str, Any] = {"batch": requests}
-        if async_exec:
-            payload["async"] = True
-        resp = await self._request(
-            payload,
-            wait_async_result=(async_exec and wait_result),
-            on_accepted=on_accepted,
-            timeout=timeout,
+        eff_timeout = self._eff_timeout(timeout)
+        return await self._track(
+            lambda s: s.batch(
+                requests,
+                async_exec=async_exec,
+                wait_async_result=(async_exec and wait_result),
+                on_accepted=on_accepted,
+                timeout=eff_timeout,
+            )
         )
-        out = unwrap_reply(resp)
-        return out if isinstance(out, list) else []
-
-    async def _request(
-        self,
-        payload: Dict[str, Any],
-        *,
-        timeout: Optional[float] = None,
-        **options: Any,
-    ) -> Dict[str, Any]:
-        if not self.service or not self.service.connected:
-            raise ConnectionError("Not connected")
-        eff_timeout = self._timeout_seconds() if timeout is None else timeout
-        try:
-            return await self.service.send(payload, timeout=eff_timeout, **options)
-        except Exception as exc:
-            self._runtime_node().update("last_error", str(exc))
-            raise
 
     async def _reconnect_loop(self, gen: int) -> None:
         while not self._closed and gen == self._generation and self._reconnect_enabled():
@@ -818,7 +817,9 @@ class NodeClient:
                 continue
 
 
-_links: Dict[str, NodeClient] = {}
+def _client_slot(mount_path: str, root_getter: Callable[[], Data] = global_data.root) -> Optional[Data]:
+    link_key = "/".join(split_path(mount_path)) or "root"
+    return root_getter().find(f"ve/service/node/client/{link_key}/_client")
 
 
 async def connect(
@@ -832,6 +833,8 @@ async def connect(
     reconnect_max_ms: Optional[int] = None,
     max_reconnect_attempts: Optional[int] = None,
     timeout_ms: Optional[int] = None,
+    root_getter: Callable[[], Data] = global_data.root,
+    assets: AssetMountTable = global_asset,
     http_transport: Optional[Any] = None,
 ) -> NodeClient:
     return await mount(
@@ -845,6 +848,8 @@ async def connect(
         reconnect_max_ms=reconnect_max_ms,
         max_reconnect_attempts=max_reconnect_attempts,
         timeout_ms=timeout_ms,
+        root_getter=root_getter,
+        assets=assets,
         http_transport=http_transport,
     )
 
@@ -861,10 +866,12 @@ async def mount(
     reconnect_max_ms: Optional[int] = None,
     max_reconnect_attempts: Optional[int] = None,
     timeout_ms: Optional[int] = None,
+    root_getter: Callable[[], Data] = global_data.root,
+    assets: AssetMountTable = global_asset,
     http_transport: Optional[Any] = None,
 ) -> NodeClient:
     norm = "/".join(split_path(mount_path))
-    await unmount(norm)
+    await unmount(norm, root_getter=root_getter)
     link = NodeClient(
         url,
         norm,
@@ -876,21 +883,24 @@ async def mount(
         reconnect_max_ms=reconnect_max_ms,
         max_reconnect_attempts=max_reconnect_attempts,
         timeout_ms=timeout_ms,
+        root_getter=root_getter,
+        assets=assets,
         http_transport=http_transport,
     )
-    _links[norm] = link
+    link.data().at("_client").set(link)
     try:
         return await link.connect(subscribe_root=subscribe_root)
     except BaseException:
-        if _links.get(norm) is link:
-            await unmount(norm)
+        slot = link.data().find("_client")
+        if slot is not None and slot.get() is link:
+            await unmount(norm, root_getter=root_getter)
         raise
 
 
-async def unmount(mount_path: str = "") -> None:
-    norm = "/".join(split_path(mount_path))
-    link = _links.pop(norm, None)
-    if link is not None:
+async def unmount(mount_path: str = "", *, root_getter: Callable[[], Data] = global_data.root) -> None:
+    slot = _client_slot(mount_path, root_getter)
+    link = slot.get() if slot is not None else None
+    if isinstance(link, NodeClient):
         await link.close()
 
 
@@ -899,13 +909,15 @@ async def run(
     params: Any = None,
     *,
     mount: str = "",
+    root_getter: Callable[[], Data] = global_data.root,
     async_exec: bool = False,
     wait_result: bool = True,
     on_accepted: Optional[Callable[[], None]] = None,
     timeout: Optional[float] = None,
 ) -> Result:
-    link = _links.get("/".join(split_path(mount)))
-    if link is None:
+    slot = _client_slot(mount, root_getter)
+    link = slot.get() if slot is not None else None
+    if not isinstance(link, NodeClient):
         raise ConnectionError("Not connected")
     return await link.call(
         key,

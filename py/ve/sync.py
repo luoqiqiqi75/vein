@@ -411,6 +411,10 @@ class SyncHub:
         self._tasks: set[asyncio.Task[Any]] = set()
         self._ensure_ops()
 
+    @property
+    def root_getter(self) -> Callable[[], Data]:
+        return self._root_getter
+
     def _ensure_ops(self) -> None:
         root = self._root_getter()
         if self._ops_root is root:

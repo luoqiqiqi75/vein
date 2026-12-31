@@ -407,15 +407,18 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   assert.equal(c2.data().find("runtime/commands"), null);
   assert.equal(stateNode.get(), "disconnected");
 
-  // ve.rpc.mount + ve.rpc.run({ mount }) routes to the named client and rejects after unmount
+  // ve.rpc.mount + ve.rpc.run({ mount, rootGetter }) routes per-tree via _client and rejects after unmount
   failNext = false;
   await ve.rpc.mount("arm", "ws://r2", { rootGetter: () => root, reconnect: false, socketFactory: makeFactory("shared.cmd", "from-arm") });
   try {
-    assert.equal((await ve.rpc.run("shared.cmd", {}, { mount: "arm" })).data.echo, "from-arm");
+    assert.equal((await ve.rpc.run("shared.cmd", {}, { mount: "arm", rootGetter: () => root })).data.echo, "from-arm");
+    assert.ok(root.find("ve/service/node/client/arm/_client"));
+    assert.equal("_client" in (root.find("ve/service/node/client/arm")?.toNative() ?? {}), false);
   } finally {
-    ve.rpc.unmount("arm");
+    ve.rpc.unmount("arm", { rootGetter: () => root });
   }
-  await assert.rejects(ve.rpc.run("shared.cmd", {}, { mount: "arm" }), /Not connected/);
+  assert.equal(root.find("ve/service/node/client/arm/_client"), null);
+  await assert.rejects(ve.rpc.run("shared.cmd", {}, { mount: "arm", rootGetter: () => root }), /Not connected/);
 });
 
 test("SyncHub registers built-in ops in ve/factory/service/op and dispatches live without hub interference", async () => {
@@ -535,4 +538,67 @@ test("IPv6 loopback origins match bracketed authorities", async t => {
   assert.equal(resp.status, 200);
   const allowed = await fetch(server.httpUrl + "/health", {headers: {origin: "http://[::1]:5173"}});
   assert.equal(allowed.status, 200);
+});
+
+test("VeClient API parity, live subscribe_paths, named-mount ve/ mirroring, per-tree _client, and no batch/origin", async t => {
+  const {server, root} = await fixture(t);
+  root.at("items").fromNative([{v: 1}]);
+
+  // 1. No batch() or DataEvent.origin dead code
+  assert.equal("batch" in ve, false);
+  let seenEvent = null;
+  const probe = new ve.Data("p");
+  probe.onChanged((ev) => { seenEvent = ev; });
+  probe.set(1);
+  assert.equal("origin" in seenEvent, false);
+
+  // 2. VeClient direct parity & no send() subscribe backdoors
+  const raw = await veservice.connect(server.wsUrl);
+  t.after(() => raw.close());
+  assert.equal("subscriptionKey" in raw, false);
+  assert.equal("onEvent" in raw, false);
+  await assert.rejects(raw.get("missing"), {code: -3});
+  assert.equal(await raw.get("missing", false), false);
+  assert.equal(await raw.meta("missing"), null);
+  assert.equal(await raw.describe("missing"), null);
+  assert.equal(await raw.erase("missing"), false);
+  assert.equal(await raw.trigger("missing"), false);
+  const xmlPull = await raw.pull("system", {format: "xml"});
+  assert.equal(xmlPull.format, "xml");
+  assert.match(xmlPull.text, /running/);
+
+  // 3. config/subscribe_paths on the Data tree is single source of truth (no #initialTargets shadow)
+  const local = new ve.Data("");
+  const link = new ve.rpc.NodeClient(server.wsUrl, "remote", {
+    rootGetter: () => local,
+    reconnect: false,
+    subscribePaths: [{path: "system/tick", depth: 0}],
+  });
+  t.after(() => link.close());
+  assert.deepEqual(link.data().find("config/subscribe_paths")?.toNative(), [{path: "system/tick", depth: 0}]);
+  // Edit config/subscribe_paths on the tree before connect() — live tree wins
+  link.data().at("config/subscribe_paths").fromNative([{path: "system/status", depth: 0}], ve.COPY_STRICT);
+  await link.connect();
+  assert.equal(local.get("remote/system/status"), "running");
+  assert.equal(local.find("remote/system/tick"), null);
+
+  // 4. Named mount pull("") preserves remote ve/ subtree (only root mount protects local ve/)
+  await link.pull("");
+  assert.equal(local.get("remote/ve/service/node/server/http/config/transport"), "http");
+  assert.equal(local.get("ve/service/node/client/remote/runtime/connected"), true);
+
+  // 5. Two isolated Data roots can mount the same name ("arm") simultaneously via tree _client slot
+  const second = await fixture(t);
+  second.registry.reg("whoami", () => "second");
+  const rootA = new ve.Data("");
+  const rootB = new ve.Data("");
+  await ve.rpc.mount("arm", server.wsUrl, {rootGetter: () => rootA, reconnect: false});
+  await ve.rpc.mount("arm", second.server.wsUrl, {rootGetter: () => rootB, reconnect: false});
+  try {
+    assert.equal((await ve.rpc.run("advance", {n: 2}, {mount: "arm", rootGetter: () => rootA})).data.tick, 2);
+    assert.equal((await ve.rpc.run("whoami", {}, {mount: "arm", rootGetter: () => rootB})).data, "second");
+  } finally {
+    ve.rpc.unmount("arm", {rootGetter: () => rootA});
+    ve.rpc.unmount("arm", {rootGetter: () => rootB});
+  }
 });

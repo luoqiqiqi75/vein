@@ -11,7 +11,7 @@ PY_ROOT = Path(__file__).resolve().parents[1]
 if str(PY_ROOT) not in sys.path:
     sys.path.insert(0, str(PY_ROOT))
 
-from ve import Asset, COPY_STRICT, Data, asset, batch, cmd, create_app, d, data, schema  # noqa: E402
+from ve import Asset, COPY_STRICT, Data, asset, cmd, create_app, d, data, schema  # noqa: E402
 from ve.sync import SyncHub  # noqa: E402
 
 
@@ -739,28 +739,14 @@ def test_failed_mount_detaches_config_watcher(monkeypatch):
     asyncio.run(run())
 
 
-def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> None:
+def test_cross_thread_subscribe_and_local_only_isolation() -> None:
     import asyncio
     import threading
-    from ve import CommandRegistry, Data, Result, batch
-    from ve.data import _current_origin
+    from ve import CommandRegistry, Data
     from ve.sync import SyncHub
 
     async def _run() -> None:
-        # 1. Concurrent tasks do not clobber each other's batch() origin ContextVar
-        seen = {}
-
-        async def worker(tag: str) -> None:
-            with batch(origin=tag):
-                assert _current_origin() == tag
-                await asyncio.sleep(0.01)
-                seen[tag] = _current_origin()
-            assert _current_origin() is None
-
-        await asyncio.gather(worker("origin-A"), worker("origin-B"))
-        assert seen == {"origin-A": "origin-A", "origin-B": "origin-B"}
-
-        # 2. Cross-thread Data mutation pushes over SyncHub via call_soon_threadsafe
+        # 1. Cross-thread Data mutation pushes over SyncHub via call_soon_threadsafe
         root = Data("")
         root.at("sensor/val").set(0)
         registry = CommandRegistry(root_getter=lambda: root)
@@ -779,9 +765,7 @@ def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> N
         assert sub["code"] == 0
 
         def mutate_from_bg() -> None:
-            with batch(origin="bg"):
-                assert _current_origin() == "bg"
-                root.at("sensor/val").set(42)
+            root.at("sensor/val").set(42)
 
         t = threading.Thread(target=mutate_from_bg)
         t.start()
@@ -791,7 +775,7 @@ def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> N
         assert ev == {"event": "data.changed", "path": "sensor/val", "data": 42}
         hub.on_disconnect("p1")
 
-        # 3. SyncHub exposes/executes commands from its local CommandRegistry only
+        # 2. SyncHub exposes/executes commands from its local CommandRegistry only
         registry.reg("local.ping", lambda: {"ok": True}, desc="Local ping")
         cmds_rep = await hub.handle_message(None, {"op": "commands"})
         assert [c["name"] for c in cmds_rep["data"]["commands"]] == ["local.ping"]
@@ -1155,5 +1139,174 @@ def test_mounted_node_client_isolation_and_synchub_service_op_factory(monkeypatc
         sub = await hub1.handle_message("p-null", {"op": "subscribe", "params": {"path": "sensor/v", "depth": 0, "immediate": True}})
         assert sub == {"code": 0, "data": None}
         hub1.on_disconnect("p-null")
+
+    asyncio.run(run())
+
+
+def test_fastapi_custom_hub_listening_lifecycle_and_no_fake_config_root(monkeypatch):
+    import asyncio
+    import uvicorn
+    from fastapi.testclient import TestClient
+    from ve import CommandRegistry, serve
+
+    data.reset()
+    custom_root = Data("")
+    custom_root.at("robot/mode").set("isolated")
+    custom_reg = CommandRegistry(lambda: custom_root)
+    custom_reg.reg("ping", lambda: "pong")
+    custom_hub = SyncHub(root_getter=lambda: custom_root, registry=custom_reg)
+
+    # 1. create_app(custom_hub) derives root_getter from hub, has no fake config/root, and is not listening yet
+    app = create_app(custom_hub)
+    for name in ("http", "ws"):
+        assert custom_root.get(f"ve/service/node/server/{name}/runtime/listening") is False
+        assert custom_root.find(f"ve/service/node/server/{name}/config/root") is None
+    assert data.root().find("ve/service/node/server") is None
+
+    with TestClient(app, base_url="http://127.0.0.1:12345") as client:
+        for name in ("http", "ws"):
+            assert custom_root.get(f"ve/service/node/server/{name}/runtime/listening") is True
+        assert client.get("/d/robot/mode").json() == "isolated"
+        assert client.put("/data/robot/speed", json=2.5).status_code == 200
+        assert custom_root.get("robot/speed") == 2.5
+        assert data.root().find("robot") is None
+    for name in ("http", "ws"):
+        assert custom_root.get(f"ve/service/node/server/{name}/runtime/listening") is False
+
+    # 2. serve(hub=custom_hub) uses hub's root and never sets listening=True if bind_socket fails
+    seen_listening = []
+    custom_root.at("ve/service/node/server/http/runtime/listening").on_changed(
+        lambda ev: seen_listening.append(ev.value)
+    )
+
+    def fail_bind(self):
+        raise OSError("address already in use")
+
+    monkeypatch.setattr(uvicorn.Config, "bind_socket", fail_bind)
+    with pytest.raises(OSError, match="address already in use"):
+        asyncio.run(serve(host="127.0.0.1", port=0, hub=custom_hub))
+    assert True not in seen_listening
+    assert custom_root.get("ve/service/node/server/http/runtime/listening") is False
+    assert custom_root.find("ve/service/node/server/http/runtime/port") is None
+    assert data.root().find("ve/service/node/server") is None
+
+
+def test_python_rpc_live_subscribe_paths_named_mount_ve_per_tree_client_and_no_batch(monkeypatch):
+    import asyncio
+    import json
+    import ve
+    from ve import CommandRegistry, NodeClient
+    from veservice import AsyncVeClient
+
+    # 1. batch() and DataEvent.origin removed
+    assert not hasattr(ve, "batch")
+    seen_ev = []
+    n = Data("n")
+    n.on_changed(seen_ev.append)
+    n.set(1)
+    assert not hasattr(seen_ev[0], "origin")
+
+    async def run():
+        server_root = Data("")
+        server_root.at("system/status").set("running")
+        server_root.at("system/tick").set(7)
+        server_root.at("ve/service/node/server/http/config/transport").set("http")
+        reg_a = CommandRegistry(lambda: server_root)
+        reg_a.reg("who", lambda: "A")
+        hub_a = SyncHub(root_getter=lambda: server_root, registry=reg_a)
+
+        server_b = Data("")
+        reg_b = CommandRegistry(lambda: server_b)
+        reg_b.reg("who", lambda: "B")
+        hub_b = SyncHub(root_getter=lambda: server_b, registry=reg_b)
+
+        class MockSocket:
+            def __init__(self, hub: SyncHub, pid: str) -> None:
+                self.hub = hub
+                self.peer_id = pid
+                self.queue: asyncio.Queue = asyncio.Queue()
+
+            async def send_json(self, msg):
+                await self.queue.put(json.dumps(msg))
+
+            async def send(self, text: str) -> None:
+                await self.send_json(await self.hub.handle_message(self.peer_id, json.loads(text)))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                item = await self.queue.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+            async def close(self) -> None:
+                self.hub.on_disconnect(self.peer_id)
+                await self.queue.put(None)
+
+        counter = 0
+
+        async def open_socket(self, url: str):
+            nonlocal counter
+            counter += 1
+            hub = hub_b if "srv-b" in url else hub_a
+            ws = MockSocket(hub, f"p{counter}")
+            await hub.on_connect(ws)
+            return ws
+
+        monkeypatch.setattr(AsyncVeClient, "_open_socket", open_socket)
+
+        # 2. AsyncVeClient has no subscription_key / on_event backdoors and supports unified ops
+        async with AsyncVeClient("ws://srv-a/ws") as raw:
+            assert not hasattr(raw, "subscription_key")
+            assert not hasattr(raw, "on_event")
+            with pytest.raises(RuntimeError) as exc:
+                await raw.get("missing")
+            assert exc.value.code == -3
+            assert await raw.get("missing", False) is False
+            assert await raw.meta("missing") is None
+            assert await raw.describe("missing") is None
+            assert await raw.erase("missing") is False
+            assert await raw.trigger("missing") is False
+            xml_pull = await raw.pull("system", format="xml")
+            assert xml_pull["format"] == "xml" and "running" in xml_pull["text"]
+
+        # 3. config/subscribe_paths live tree edits take effect (no _initial_targets shadow)
+        local = Data("")
+        client = NodeClient(
+            "ws://srv-a/ws",
+            "remote",
+            root_getter=lambda: local,
+            reconnect=False,
+            subscribe_paths=[{"path": "system/tick", "depth": 0}],
+        )
+        assert client.data().find("config/subscribe_paths").to_native() == [{"path": "system/tick", "depth": 0}]
+        client.data().at("config/subscribe_paths").from_native([{"path": "system/status", "depth": 0}], COPY_STRICT)
+        await client.connect()
+        try:
+            assert local.get("remote/system/status") == "running"
+            assert local.find("remote/system/tick") is None
+            # 4. Named mount pull("") preserves remote ve/ subtree
+            await client.pull("")
+            assert local.get("remote/ve/service/node/server/http/config/transport") == "http"
+            assert local.get("ve/service/node/client/remote/runtime/connected") is True
+        finally:
+            await client.close()
+
+        # 5. Per-tree _client isolation (no global _links)
+        root_a = Data("")
+        root_b = Data("")
+        await ve.rpc.mount("arm", "ws://srv-a/ws", root_getter=lambda: root_a, reconnect=False)
+        await ve.rpc.mount("arm", "ws://srv-b/ws", root_getter=lambda: root_b, reconnect=False)
+        try:
+            assert "_client" not in root_a.find("ve/service/node/client/arm").to_native()
+            assert (await ve.rpc.run("who", mount="arm", root_getter=lambda: root_a)).data == "A"
+            assert (await ve.rpc.run("who", mount="arm", root_getter=lambda: root_b)).data == "B"
+        finally:
+            await ve.rpc.unmount("arm", root_getter=lambda: root_a)
+            await ve.rpc.unmount("arm", root_getter=lambda: root_b)
+        assert root_a.find("ve/service/node/client/arm/_client") is None
+        assert root_b.find("ve/service/node/client/arm/_client") is None
 
     asyncio.run(run())

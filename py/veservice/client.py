@@ -54,7 +54,6 @@ class AsyncVeClient:
         self.http_only = scheme in ("http", "https")
         self.connected = False
         self.on_disconnect = None
-        self.on_event = None
         self.on_traffic = None
         self._http_transport = http_transport
         self._http_scheme = scheme
@@ -130,10 +129,6 @@ class AsyncVeClient:
             except Exception:
                 pass
 
-    def subscription_key(self, path):
-        """Resolve a canonical event path to the key supplied by the subscriber."""
-        return self._aliases.get(path, path)
-
     async def _receive(self, stream):
         error = ConnectionError("Disconnected")
         try:
@@ -149,9 +144,7 @@ class AsyncVeClient:
                     self.on_traffic(0, size)
                 if msg.get("event") == "data.changed":
                     path = _path(msg.get("path") or "")
-                    if self.on_event:
-                        self.on_event(path, msg.get("data"))
-                    key = self.subscription_key(path)
+                    key = self._aliases.get(path, path)
                     item = self._callbacks.get(key)
                     if item:
                         if item[1]:
@@ -163,7 +156,7 @@ class AsyncVeClient:
                 request = self._pending.get(msg.get("id"))
                 if not request or "code" not in msg:
                     continue
-                future, wait, accepted, subscription = request
+                future, wait, accepted, on_reply = request
                 if future.done():
                     continue
                 if msg.get("accepted"):
@@ -171,20 +164,8 @@ class AsyncVeClient:
                         accepted()
                     if wait:
                         continue
-                # The next event may be buffered and ready before send() resumes.
-                if subscription is not None and msg["code"] == 0:
-                    op_name, sub_key = subscription
-                    if op_name == "subscribe":
-                        self._aliases = {
-                            p: k for p, k in self._aliases.items() if k != sub_key and p != sub_key
-                        }
-                        if isinstance(msg.get("path"), str):
-                            self._aliases[msg["path"]] = sub_key
-                    elif op_name == "unsubscribe":
-                        resolved = self.subscription_key(sub_key)
-                        self._aliases = {
-                            p: k for p, k in self._aliases.items() if k != resolved and p != sub_key
-                        }
+                if on_reply is not None:
+                    on_reply(msg)
                 future.set_result(msg)
         except (EOFError, StopAsyncIteration):
             pass
@@ -232,6 +213,14 @@ class AsyncVeClient:
 
     async def send(self, message, *, wait_async_result=False, on_accepted=None, timeout=None):
         """Send one envelope. Return the reply with code, message and data intact."""
+        return await self._send(
+            message,
+            wait_async_result=wait_async_result,
+            on_accepted=on_accepted,
+            timeout=timeout,
+        )
+
+    async def _send(self, message, *, wait_async_result=False, on_accepted=None, timeout=None, on_reply=None):
         eff_timeout = self.timeout if timeout is None else timeout
         await self.connect(timeout=eff_timeout)
         request_id = self._next_id
@@ -255,19 +244,15 @@ class AsyncVeClient:
             reply = json.loads(raw)
             if reply.get("accepted") and on_accepted:
                 on_accepted()
+            if on_reply is not None:
+                on_reply(reply)
             return reply
 
         stream = self._stream
         if stream is None or self._closed:
             raise ConnectionError("Closed")
         future = asyncio.get_running_loop().create_future()
-        subscription = None
-        op_name = message.get("op")
-        if op_name in ("subscribe", "unsubscribe") and isinstance(message.get("params"), dict):
-            raw_path = message["params"].get("path", "")
-            if isinstance(raw_path, str):
-                subscription = (op_name, _path(raw_path))
-        self._pending[request_id] = (future, wait_async_result, on_accepted, subscription)
+        self._pending[request_id] = (future, wait_async_result, on_accepted, on_reply)
         try:
             if isinstance(stream, TcpChannel):
                 size = await stream.send_envelope(payload)
@@ -284,19 +269,23 @@ class AsyncVeClient:
     async def op(self, op, *, timeout=None, **params):
         return _data(await self.send({"op": op, "params": params}, timeout=timeout))
 
-    async def get(self, path="/", default=None, *, timeout=None):
+    async def get(self, path="/", default=_UNSET, *, timeout=None):
         reply = await self.send({"op": "get", "params": {"path": _path(path)}}, timeout=timeout)
-        if reply.get("code") == -3:
+        if reply.get("code") == -3 and default is not _UNSET:
             return default
         value = (_data(reply) or {}).get("value")
-        return default if value is None else value
+        return default if value is None and default is not _UNSET else value
 
     async def set(self, path, value, *, timeout=None):
         await self.op("set", path=_path(path), value=value, timeout=timeout)
         return True
 
-    async def pull(self, path="/", depth=-1, *, timeout=None):
-        return (await self.op("pull", path=_path(path), depth=depth, timeout=timeout) or {}).get("tree")
+    async def pull(self, path="/", depth=-1, *, format=None, timeout=None):
+        params = {"path": _path(path), "depth": depth}
+        if format:
+            params["format"] = format
+        data = await self.op("pull", timeout=timeout, **params) or {}
+        return data if format else data.get("tree")
 
     tree = pull
 
@@ -312,7 +301,10 @@ class AsyncVeClient:
         )
 
     async def meta(self, path="/", *, timeout=None):
-        return await self.op("meta", path=_path(path), timeout=timeout)
+        reply = await self.send({"op": "meta", "params": {"path": _path(path)}}, timeout=timeout)
+        if reply.get("code") == -3:
+            return None
+        return _data(reply)
 
     async def children(self, path="/", *, timeout=None, **options):
         return (await self.op("children", path=_path(path), timeout=timeout, **options) or {}).get("children") or []
@@ -320,12 +312,19 @@ class AsyncVeClient:
     async def list(self, path="/", *, timeout=None):
         return await self.children(path, timeout=timeout)
 
-    async def trigger(self, path, *, timeout=None):
-        await self.op("trigger", path=_path(path), timeout=timeout)
+    async def trigger(self, path="/", *, timeout=None):
+        reply = await self.send({"op": "trigger", "params": {"path": _path(path)}}, timeout=timeout)
+        if reply.get("code") == -3:
+            return False
+        _data(reply)
         return True
 
     async def erase(self, path, *, timeout=None):
-        return (await self.send({"op": "erase", "params": {"path": _path(path)}}, timeout=timeout)).get("code") == 0
+        reply = await self.send({"op": "erase", "params": {"path": _path(path)}}, timeout=timeout)
+        if reply.get("code") == -3:
+            return False
+        _data(reply)
+        return True
 
     rm = erase
 
@@ -336,9 +335,27 @@ class AsyncVeClient:
             raise ValueError("Expected order or from_index and to_index")
         return await self.op("reorder", path=_path(path), timeout=timeout, **{"from": from_index, "to": to_index})
 
-    async def command(self, name, args=None, *, timeout=None):
-        params = {} if args is None else args
-        return _data(await self.send({"cmd": name, "params": params}, timeout=timeout))
+    async def command(
+        self,
+        name,
+        args=None,
+        *,
+        async_exec=False,
+        wait_async_result=False,
+        on_accepted=None,
+        timeout=None,
+    ):
+        payload = {"cmd": name, "params": {} if args is None else args}
+        if async_exec:
+            payload["async"] = True
+        return _data(
+            await self.send(
+                payload,
+                wait_async_result=wait_async_result,
+                on_accepted=on_accepted,
+                timeout=timeout,
+            )
+        )
 
     async def commands(self, *, timeout=None):
         return (await self.op("commands", timeout=timeout) or {}).get("commands") or []
@@ -346,10 +363,34 @@ class AsyncVeClient:
     cmds = commands
 
     async def describe(self, name, *, timeout=None):
-        return await self.op("describe", name=name, timeout=timeout)
+        reply = await self.send({"op": "describe", "params": {"name": name}}, timeout=timeout)
+        if reply.get("code") == -3:
+            return None
+        return _data(reply)
 
-    async def batch(self, items, *, timeout=None):
-        return _data(await self.send({"batch": items}, timeout=timeout)) or []
+    async def batch(
+        self,
+        items,
+        *,
+        async_exec=False,
+        wait_async_result=False,
+        on_accepted=None,
+        timeout=None,
+    ):
+        payload = {"batch": items}
+        if async_exec:
+            payload["async"] = True
+        return (
+            _data(
+                await self.send(
+                    payload,
+                    wait_async_result=wait_async_result,
+                    on_accepted=on_accepted,
+                    timeout=timeout,
+                )
+            )
+            or []
+        )
 
     async def ping(self, *, timeout=None):
         try:
@@ -358,7 +399,7 @@ class AsyncVeClient:
         except (OSError, asyncio.TimeoutError, RuntimeError):
             return False
 
-    async def subscribe(self, path, callback, depth=-1, once=False, immediate=False):
+    async def subscribe(self, path, callback, depth=-1, once=False, immediate=False, *, timeout=None):
         if self.http_only:
             raise ValueError("Subscriptions require a streaming transport")
         key = _path(path)
@@ -368,18 +409,33 @@ class AsyncVeClient:
         callbacks = current[2] if current else set()
         callbacks.add(callback)
         self._callbacks[key] = (depth, once, callbacks)
+
+        def _bind_alias(rep):
+            if rep.get("code") != 0:
+                return
+            self._aliases = {p: k for p, k in self._aliases.items() if k != key and p != key}
+            if isinstance(rep.get("path"), str):
+                self._aliases[_path(rep["path"])] = key
+
         try:
             if not current:
                 params = {"path": key, "depth": depth, "once": once, "immediate": immediate}
-                reply = await self.send({"op": "subscribe", "params": params})
+                reply = await self._send(
+                    {"op": "subscribe", "params": params},
+                    timeout=timeout,
+                    on_reply=_bind_alias,
+                )
                 initial = _data(reply)
                 if immediate:
-                    callback(reply.get("path", key), initial)
+                    callback(_path(reply.get("path") or key), initial)
             elif immediate:
-                callback(key, await self.pull(key, depth))
+                pulled = await self.pull(key, depth, timeout=timeout)
+                canonical = next((p for p, k in self._aliases.items() if k == key), key)
+                callback(canonical, pulled)
         except BaseException:
             callbacks.discard(callback)
-            if not callbacks:
+            entry = self._callbacks.get(key)
+            if not callbacks and entry and entry[2] is callbacks:
                 self._callbacks.pop(key, None)
             raise
 
@@ -391,12 +447,24 @@ class AsyncVeClient:
 
         return unsubscribe
 
-    async def unsubscribe(self, path):
-        key = self.subscription_key(_path(path))
+    async def unsubscribe(self, path, *, timeout=None):
+        req_key = _path(path)
+        key = self._aliases.get(req_key, req_key)
         self._callbacks.pop(key, None)
-        self._aliases = {p: k for p, k in self._aliases.items() if k != key}
+        self._aliases = {p: k for p, k in self._aliases.items() if k != key and p != req_key}
         if self.connected:
-            await self.op("unsubscribe", path=key)
+            def _clear_alias(rep):
+                if rep.get("code") != 0:
+                    return
+                self._aliases = {p: k for p, k in self._aliases.items() if k != key and p != req_key}
+
+            reply = await self._send(
+                {"op": "unsubscribe", "params": {"path": req_key}},
+                timeout=timeout,
+                on_reply=_clear_alias,
+            )
+            if reply.get("code") != -3:
+                _data(reply)
 
     async def __aenter__(self):
         return await self.connect()
@@ -426,14 +494,14 @@ class VeClient:
     def send(self, message, **options):
         return self._run(self._client.send, message, **options)
 
-    def get(self, path="/", default=None, *, timeout=None):
+    def get(self, path="/", default=_UNSET, *, timeout=None):
         return self._run(self._client.get, path, default, timeout=timeout)
 
     def set(self, path, value, *, timeout=None):
         return self._run(self._client.set, path, value, timeout=timeout)
 
-    def pull(self, path="/", depth=-1, *, timeout=None):
-        return self._run(self._client.pull, path, depth, timeout=timeout)
+    def pull(self, path="/", depth=-1, *, format=None, timeout=None):
+        return self._run(self._client.pull, path, depth, format=format, timeout=timeout)
 
     tree = pull
 
@@ -463,8 +531,8 @@ class VeClient:
     def reorder(self, path, **kwargs):
         return self._run(self._client.reorder, path, **kwargs)
 
-    def command(self, name, args=None, *, timeout=None):
-        return self._run(self._client.command, name, args, timeout=timeout)
+    def command(self, name, args=None, **kwargs):
+        return self._run(self._client.command, name, args, **kwargs)
 
     def commands(self, *, timeout=None):
         return self._run(self._client.commands, timeout=timeout)
@@ -477,18 +545,18 @@ class VeClient:
     def op(self, op, *, timeout=None, **params):
         return self._run(self._client.op, op, timeout=timeout, **params)
 
-    def batch(self, items, *, timeout=None):
-        return self._run(self._client.batch, items, timeout=timeout)
+    def batch(self, items, **kwargs):
+        return self._run(self._client.batch, items, **kwargs)
 
     def ping(self, *, timeout=None):
         return not self._loop.is_closed() and self._run(self._client.ping, timeout=timeout)
 
-    def subscribe(self, path, callback, depth=-1, once=False, immediate=False):
-        unsub = self._run(self._client.subscribe, path, callback, depth, once, immediate)
+    def subscribe(self, path, callback, depth=-1, once=False, immediate=False, *, timeout=None):
+        unsub = self._run(self._client.subscribe, path, callback, depth, once, immediate, timeout=timeout)
         return lambda: self._run(unsub)
 
-    def unsubscribe(self, path):
-        self._run(self._client.unsubscribe, path)
+    def unsubscribe(self, path, *, timeout=None):
+        self._run(self._client.unsubscribe, path, timeout=timeout)
 
     def close(self):
         if self._loop.is_closed():

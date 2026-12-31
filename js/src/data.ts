@@ -53,7 +53,6 @@ export interface DataEvent {
   readonly key: string;
   readonly index: number;
   readonly overlap: number;
-  readonly origin?: string;
 }
 
 export type Listener = (ev: DataEvent) => void;
@@ -118,20 +117,6 @@ function valuesEqual(a: unknown, b: unknown): boolean {
     }
   }
   return true;
-}
-
-// --- Origin scoping for DataEvent.origin ---
-
-let currentOriginValue: string | undefined = undefined;
-
-export function batch<T>(fn: () => T, origin?: string): T {
-  const prevOrigin = currentOriginValue;
-  if (origin !== undefined) currentOriginValue = origin;
-  try {
-    return fn();
-  } finally {
-    currentOriginValue = prevOrigin;
-  }
 }
 
 // --- Data class ---
@@ -1236,7 +1221,6 @@ export class Data {
           key: "",
           index: -1,
           overlap: 0,
-          origin: currentOriginValue,
         };
       }
       this.#dispatch(DATA_ACTIVATED, ev);
@@ -1271,7 +1255,6 @@ export class Data {
       key: extra.key ?? "",
       index: extra.index ?? -1,
       overlap: extra.overlap ?? 0,
-      origin: currentOriginValue,
     };
     this.#dispatch(signal, ev);
     if (this.#watching) {

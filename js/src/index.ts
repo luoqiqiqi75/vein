@@ -17,7 +17,6 @@ export {
   Data,
   KEY_SEP,
   PATH_SEP,
-  batch,
   d,
   data,
   parseKey,
@@ -77,7 +76,7 @@ export {
 
 import { Asset, a, asset } from "./asset.js";
 import { cmd, command, registerBuiltins, Result, version, type CommandParams } from "./command.js";
-import { Data, type SearchOptions, batch, d, data } from "./data.js";
+import { Data, type SearchOptions, d, data } from "./data.js";
 import { schema } from "./schema.js";
 import * as rpc from "./rpc.js";
 export { rpc };
@@ -107,7 +106,6 @@ const ve = {
   version,
   schema,
   Result,
-  batch,
   search,
   connect,
   mount,

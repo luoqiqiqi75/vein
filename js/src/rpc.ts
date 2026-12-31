@@ -1,10 +1,10 @@
 /**
  * Unified VE NodeClient for Browser & Node.js (Data + Asset + Command).
  *
- * Speaks standard C++ Envelope v2.2 + NodeHttpServer routes (`/d`, `/a`, `/cmd`, `/data`, `/asset`, `/command`),
- * interoperating directly with both C++ `NodeWsServer` / `NodeHttpServer` and Python `SyncHub`:
- *   - Client parameters live at `ve/service/node/client/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,timeout_ms}`.
- *   - Live telemetry & state live at `ve/service/node/client/<linkKey>/runtime/{connected,last_error,bytes_sent,bytes_received,messages_received,events_received}`.
+ * Delegates all Envelope v2.2 protocol operations to `VeClient` (`veservice`) and adds:
+ *   - Tree-bound config at `ve/service/node/client/<linkKey>/config/{url,http_url,mount_path,subscribe_root,subscribe_paths,reconnect,reconnect_ms,reconnect_max_ms,max_reconnect_attempts,timeout_ms}`.
+ *   - Live telemetry & state at `ve/service/node/client/<linkKey>/runtime/{connected,state,reconnect_attempts,last_error,bytes_sent,bytes_received,messages_received,events_received,commands}`.
+ *   - Automatic local `Data` tree mirroring, reconnect + subscription restore, and HTTP Asset routes (`/a`, `/asset`, `/d`).
  */
 
 import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
@@ -18,14 +18,28 @@ import {
   COPY_UPDATE,
   Data,
   type Unsub,
-  batch,
   data as globalData,
   pairChildren,
   splitPath,
 } from "./data.js";
 
-import { VeClient, type SocketAdapter, type SubscribeOptions } from "./veservice.js";
-export type { SocketAdapter, SubscribeOptions } from "./veservice.js";
+import {
+  VeClient,
+  type ChildrenOptions,
+  type PullOptions,
+  type PushOptions,
+  type RequestOptions,
+  type SocketAdapter,
+  type SubscribeOptions,
+} from "./veservice.js";
+export type {
+  ChildrenOptions,
+  PullOptions,
+  PushOptions,
+  RequestOptions,
+  SocketAdapter,
+  SubscribeOptions,
+} from "./veservice.js";
 
 function abortError(signal?: AbortSignal): Error {
   const reason = signal?.reason;
@@ -87,7 +101,7 @@ function deriveHttpUrl(wsUrl: string): string {
   }
 }
 
-/** Sync incoming root snapshot without clobbering the local process's own `ve/` system subtree. */
+/** Sync incoming root snapshot onto the local process root without clobbering local `ve/`. */
 function syncGlobalRoot(target: Data, incoming: Data, flags: number): void {
   if (flags & COPY_REMOVE) {
     for (const [child, match] of pairChildren(target, incoming)) {
@@ -107,11 +121,6 @@ function syncGlobalRoot(target: Data, incoming: Data, flags: number): void {
 
 export type SubscribeTarget = string | { path: string; depth?: number; immediate?: boolean; once?: boolean };
 
-export interface RequestOptions {
-  timeoutMs?: number;
-  signal?: AbortSignal;
-}
-
 export interface HttpRequestOptions extends RequestOptions {
   headers?: Record<string, string>;
 }
@@ -120,21 +129,6 @@ export interface AsyncCallOptions extends RequestOptions {
   async?: boolean;
   waitResult?: boolean;
   onAccepted?: () => void;
-}
-
-export interface PushOptions extends RequestOptions {
-  flags?: number;
-  insert?: boolean;
-  replace?: boolean;
-  remove?: boolean;
-  update?: boolean;
-}
-
-export interface ChildrenOptions extends RequestOptions {
-  offset?: number;
-  limit?: number;
-  value?: boolean;
-  meta?: boolean;
 }
 
 export type ReorderSpec =
@@ -157,6 +151,14 @@ export interface ConnectOptions {
 
 export interface RpcRunOptions extends AsyncCallOptions {
   mount?: string;
+  rootGetter?: () => Data;
+}
+
+interface SubRecord {
+  depth: number;
+  once: boolean;
+  canonical?: string;
+  stop?: () => Promise<void>;
 }
 
 export class NodeClient {
@@ -165,7 +167,6 @@ export class NodeClient {
   #rootGetter: () => Data;
   #assets: AssetMountTable;
   #linkPath: string;
-  #origin: string;
   #service?: VeClient;
   #activeUrl = "";
   #connected = false;
@@ -174,8 +175,7 @@ export class NodeClient {
   #generation = 0;
   #connectingPromise: Promise<this> | null = null;
   #reconnectAttempts = 0;
-  #subscriptions = new Map<string, { depth: number; once: boolean }>();
-  #initialTargets: SubscribeTarget[] | undefined;
+  #subscriptions = new Map<string, SubRecord>();
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   #urlUnsub: Unsub | null = null;
 
@@ -185,9 +185,7 @@ export class NodeClient {
     this.#assets = options.assets ?? globalAsset;
     const linkKey = this.#mountPath || "root";
     this.#linkPath = `ve/service/node/client/${linkKey}`;
-    this.#origin = `link:${linkKey}:${Math.random().toString(36).slice(2, 8)}`;
     this.#socketFactory = options.socketFactory;
-    this.#initialTargets = options.subscribePaths;
 
     const cfg = this.#configNode();
     const resolvedUrl = url || cfg.get<string>("url") || "";
@@ -195,42 +193,34 @@ export class NodeClient {
     const httpOverride = options.httpUrl ??
       (resolvedUrl === cfg.get("url") ? cfg.get<string>("http_url") : undefined) ?? "";
     const subscribeRoot = options.subscribeRoot ?? Boolean(cfg.get("subscribe_root") ?? false);
-    const preSubPaths = cfg.find("subscribe_paths")?.toNative();
-    const subscribePathStrings = options.subscribePaths
-      ? options.subscribePaths.map((t) => (typeof t === "string" ? t : t.path))
-      : Array.isArray(preSubPaths)
-        ? preSubPaths.map(String)
-        : undefined;
     const reconnect = options.reconnect ?? Boolean(cfg.get("reconnect") ?? true);
     const reconnectMs = options.reconnectMs ?? (Number(cfg.get("reconnect_ms")) || 1000);
     const reconnectMaxMs = options.reconnectMaxMs ?? (Number(cfg.get("reconnect_max_ms")) || 30000);
     const maxReconnectAttempts = options.maxReconnectAttempts ?? (Number(cfg.get("max_reconnect_attempts")) || 0);
     const timeoutMs = options.timeoutMs ?? (Number(cfg.get("timeout_ms")) || 15000);
 
-    batch(() => {
-      cfg.update("url", resolvedUrl);
-      cfg.update("http_url", httpOverride);
-      cfg.update("mount_path", this.#mountPath);
-      cfg.update("subscribe_root", subscribeRoot);
-      if (subscribePathStrings) {
-        cfg.at("subscribe_paths").fromNative(subscribePathStrings, COPY_STRICT);
-      }
-      cfg.update("reconnect", reconnect);
-      cfg.update("reconnect_ms", reconnectMs);
-      cfg.update("reconnect_max_ms", reconnectMaxMs);
-      cfg.update("max_reconnect_attempts", maxReconnectAttempts);
-      cfg.update("timeout_ms", timeoutMs);
+    cfg.update("url", resolvedUrl);
+    cfg.update("http_url", httpOverride);
+    cfg.update("mount_path", this.#mountPath);
+    cfg.update("subscribe_root", subscribeRoot);
+    if (options.subscribePaths !== undefined) {
+      cfg.at("subscribe_paths").fromNative(options.subscribePaths, COPY_STRICT);
+    }
+    cfg.update("reconnect", reconnect);
+    cfg.update("reconnect_ms", reconnectMs);
+    cfg.update("reconnect_max_ms", reconnectMaxMs);
+    cfg.update("max_reconnect_attempts", maxReconnectAttempts);
+    cfg.update("timeout_ms", timeoutMs);
 
-      const rt = this.#runtimeNode();
-      rt.update("connected", false);
-      rt.update("state", "disconnected");
-      rt.update("reconnect_attempts", 0);
-      rt.update("last_error", "");
-      rt.update("bytes_sent", 0);
-      rt.update("bytes_received", 0);
-      rt.update("messages_received", 0);
-      rt.update("events_received", 0);
-    });
+    const rt = this.#runtimeNode();
+    rt.update("connected", false);
+    rt.update("state", "disconnected");
+    rt.update("reconnect_attempts", 0);
+    rt.update("last_error", "");
+    rt.update("bytes_sent", 0);
+    rt.update("bytes_received", 0);
+    rt.update("messages_received", 0);
+    rt.update("events_received", 0);
   }
 
   data(): Data {
@@ -269,6 +259,13 @@ export class NodeClient {
     return Number(this.#configNode().get("timeout_ms")) || 15000;
   }
 
+  #reqOpts(options: RequestOptions = {}): RequestOptions {
+    return {
+      timeoutMs: options.timeoutMs ?? this.#timeoutMs(),
+      signal: options.signal,
+    };
+  }
+
   #reconnectEnabled(): boolean {
     return Boolean(this.#configNode().get("reconnect") ?? true);
   }
@@ -290,11 +287,18 @@ export class NodeClient {
   }
 
   #resolveInitialTargets(): SubscribeTarget[] | undefined {
-    if (this.#initialTargets && this.#initialTargets.length > 0) return this.#initialTargets;
     const node = this.#configNode().find("subscribe_paths");
     if (!node) return undefined;
     const val = node.toNative();
-    return Array.isArray(val) && val.length > 0 ? val.map(String) : undefined;
+    if (!Array.isArray(val) || val.length === 0) return undefined;
+    const out: SubscribeTarget[] = [];
+    for (const item of val) {
+      if (typeof item === "string") out.push(item);
+      else if (item && typeof item === "object" && !Array.isArray(item) && typeof (item as { path?: unknown }).path === "string") {
+        out.push(item as Exclude<SubscribeTarget, string>);
+      }
+    }
+    return out.length > 0 ? out : undefined;
   }
 
   #mountNode(): Data {
@@ -304,12 +308,14 @@ export class NodeClient {
 
   #applyIncomingData(remotePath: string, payload: unknown, depth = -1, flags = COPY_STRICT): void {
     const p = normPath(remotePath);
-    batch(() => {
-      const target = p ? this.#mountNode().at(p) : this.#mountNode();
-      if (depth === 0) target.update(payload);
-      else if (p) target.fromNative(payload, flags | COPY_UPDATE);
-      else syncGlobalRoot(target, new Data(target.name()).fromNative(payload), flags);
-    }, this.#origin);
+    const mount = this.#mountNode();
+    const target = p ? mount.at(p) : mount;
+    if (depth === 0) target.update(payload);
+    else if (target === this.#rootGetter()) {
+      syncGlobalRoot(target, new Data(target.name()).fromNative(payload), flags);
+    } else {
+      target.fromNative(payload, flags | COPY_UPDATE);
+    }
   }
 
   get service(): VeClient | undefined {
@@ -323,11 +329,9 @@ export class NodeClient {
     this.#status = next;
     this.#connected = nextConnected;
     if (statusChanged || connChanged) {
-      batch(() => {
-        const rt = this.#runtimeNode();
-        if (connChanged) rt.update("connected", nextConnected);
-        if (statusChanged) rt.update("state", next);
-      });
+      const rt = this.#runtimeNode();
+      if (connChanged) rt.update("connected", nextConnected);
+      if (statusChanged) rt.update("state", next);
     }
   }
 
@@ -408,6 +412,9 @@ export class NodeClient {
         socketFactory: this.#socketFactory, timeoutMs: this.#timeoutMs(),
       });
       this.#service = service;
+      for (const sub of this.#subscriptions.values()) {
+        sub.stop = undefined;
+      }
       service.onTraffic = (sent, received) => {
         if (gen !== this.#generation) return;
         const rt = this.#runtimeNode();
@@ -416,15 +423,6 @@ export class NodeClient {
           rt.set("bytes_received", Number(rt.get("bytes_received") ?? 0) + received);
           rt.set("messages_received", Number(rt.get("messages_received") ?? 0) + 1);
         }
-      };
-      service.onEvent = (path, data) => {
-        if (gen !== this.#generation) return;
-        const rt = this.#runtimeNode();
-        rt.set("events_received", Number(rt.get("events_received") ?? 0) + 1);
-        const key = service.subscriptionKey(path);
-        const sub = this.#subscriptions.get(key);
-        if (sub?.once) this.#subscriptions.delete(key);
-        this.#applyIncomingData(path, data, sub?.depth ?? -1);
       };
       try {
         await service.connect({ timeoutMs: this.#timeoutMs() });
@@ -501,9 +499,11 @@ export class NodeClient {
     this.#service = undefined;
     this.#clearRemoteCommands();
     this.#setStatus("disconnected");
+    const slot = this.data().find("_client");
+    if (slot?.get() === this) this.data().erase("_client");
   }
 
-  // --- Unified Asset operations over NodeHttpServer (/a, /asset) ---
+  // --- Unified Asset operations over NodeHttpServer (/a, /asset, /d) ---
 
   async #fetch<T>(
     url: string,
@@ -590,14 +590,21 @@ export class NodeClient {
     });
   }
 
-  // --- Standard VE Envelope v2.2 Data & Command Operations ---
+  // --- Standard VE Envelope v2.2 Data & Command Operations (delegating to VeClient) ---
+
+  async #track<T>(fn: (service: VeClient) => Promise<T>): Promise<T> {
+    const service = this.#service;
+    if (!service?.connected) throw new Error("Not connected");
+    try {
+      return await fn(service);
+    } catch (error) {
+      this.#runtimeNode().update("last_error", String(error));
+      throw error;
+    }
+  }
 
   async get<T = unknown>(remotePath: string = "", defaultValue?: T, options: RequestOptions = {}): Promise<T> {
-    const p = normPath(remotePath);
-    const resp = await this.#request({ op: "get", params: { path: p } }, options);
-    if (resp.code === -3 && defaultValue !== undefined) return defaultValue;
-    const val = VeClient.unwrap(resp)?.value;
-    return (val === null || val === undefined ? (defaultValue === undefined ? null : defaultValue) : val) as T;
+    return this.#track((s) => s.get<T>(remotePath, defaultValue, this.#reqOpts(options)));
   }
 
   async set(remotePath: string, value: unknown, options: RequestOptions = {}): Promise<void> {
@@ -607,109 +614,84 @@ export class NodeClient {
       typeof value === "object" &&
       !Array.isArray(value) &&
       !(value instanceof Uint8Array);
-    const reply = await this.#request({ op: "set", params: { path: p, value } }, options);
-    VeClient.unwrap(reply);
+    await this.#track((s) => s.set(p, value, this.#reqOpts(options)));
     this.#applyIncomingData(p, value, isPlainObj ? -1 : 0, COPY_DEFAULT);
   }
 
-  async pull(
-    remotePath: string = "",
-    options: { depth?: number; format?: string } & RequestOptions = {}
-  ): Promise<unknown> {
+  async pull(remotePath: string = "", options: PullOptions = {}): Promise<unknown> {
     const p = normPath(remotePath);
     const depth = options.depth ?? -1;
-    const params: Record<string, unknown> = { path: p, depth };
-    if (options.format) params.format = options.format;
-    const resp = await this.#request({ op: "pull", params }, { timeoutMs: options.timeoutMs, signal: options.signal });
-    const data = VeClient.unwrap(resp) as Record<string, unknown> | undefined;
-    if (options.format) return data;
-    if (data && "tree" in data) {
-      this.#applyIncomingData(p, data.tree, depth);
-      return data.tree;
+    const out = await this.#track((s) =>
+      s.pull(p, { depth, format: options.format, ...this.#reqOpts(options) })
+    );
+    if (!options.format) {
+      this.#applyIncomingData(p, out, depth);
     }
-    return null;
+    return out;
   }
 
   async push(remotePath: string, tree: unknown, options: PushOptions = {}): Promise<void> {
     const p = normPath(remotePath);
-    const params: Record<string, unknown> = {
-      path: p,
-      tree: tree instanceof Data ? tree.toNative() : tree,
-      insert: options.insert ?? true,
-      replace: options.replace ?? true,
-      remove: options.remove ?? false,
-      update: options.update ?? false,
-    };
-    if (options.flags !== undefined) params.flags = options.flags;
-    const reply = await this.#request({ op: "push", params }, { timeoutMs: options.timeoutMs, signal: options.signal });
-    VeClient.unwrap(reply);
-    const flags = options.flags ?? ((params.insert ? COPY_INSERT : 0)
-      | (params.replace ? COPY_REPLACE : 0) | (params.remove ? COPY_REMOVE : 0));
-    this.#applyIncomingData(p, params.tree, -1, flags);
+    const nativeTree = tree instanceof Data ? tree.toNative() : tree;
+    const insert = options.insert ?? true;
+    const replace = options.replace ?? true;
+    const remove = options.remove ?? false;
+    const update = options.update ?? false;
+    await this.#track((s) =>
+      s.push(p, nativeTree, {
+        insert,
+        replace,
+        remove,
+        update,
+        ...(options.flags !== undefined ? { flags: options.flags } : {}),
+        ...this.#reqOpts(options),
+      })
+    );
+    const flags = options.flags ?? ((insert ? COPY_INSERT : 0) | (replace ? COPY_REPLACE : 0) | (remove ? COPY_REMOVE : 0));
+    this.#applyIncomingData(p, nativeTree, -1, flags);
   }
 
   async meta(remotePath: string = "", options: RequestOptions = {}): Promise<{ type: string; count: number } | null> {
-    const p = normPath(remotePath);
-    const resp = await this.#request({ op: "meta", params: { path: p } }, options);
-    if (resp.code === -3) return null;
-    return VeClient.unwrap(resp) ?? null;
+    return this.#track((s) => s.meta(remotePath, this.#reqOpts(options)));
   }
 
   async children(
     remotePath: string = "",
     options: ChildrenOptions = {}
   ): Promise<Array<{ key: string; value?: unknown; type?: string; count?: number }>> {
-    const p = normPath(remotePath);
-    const resp = await this.#request(
-      {
-        op: "children",
-        params: {
-          path: p,
-          offset: options.offset ?? 0,
-          limit: options.limit ?? -1,
-          value: options.value ?? false,
-          meta: options.meta ?? false,
-        },
-      },
-      { timeoutMs: options.timeoutMs, signal: options.signal }
+    return this.#track((s) =>
+      s.children(remotePath, {
+        offset: options.offset ?? 0,
+        limit: options.limit ?? -1,
+        value: options.value ?? false,
+        meta: options.meta ?? false,
+        ...this.#reqOpts(options),
+      })
     );
-    const data = VeClient.unwrap(resp) as { children?: unknown } | undefined;
-    return Array.isArray(data?.children) ? data.children : [];
   }
 
   async erase(remotePath: string, options: RequestOptions = {}): Promise<boolean> {
     const p = normPath(remotePath);
-    const resp = await this.#request({ op: "erase", params: { path: p } }, options);
-    if (p && resp.code === 0) {
-      batch(() => {
-        this.#mountNode().erase(p);
-      }, this.#origin);
-    }
-    return resp.code === 0;
+    const ok = await this.#track((s) => s.erase(p, this.#reqOpts(options)));
+    if (p && ok) this.#mountNode().erase(p);
+    return ok;
   }
 
   async reorder(remotePath: string, spec: ReorderSpec, options: RequestOptions = {}): Promise<boolean> {
     const p = normPath(remotePath);
-    const params: Record<string, unknown> =
-      "order" in spec
-        ? { path: p, order: [...spec.order] }
-        : { path: p, from: spec.from, to: spec.to };
-    const resp = await this.#request({ op: "reorder", params }, options);
-    const data = resp.data as { changed?: boolean } | undefined;
-    if (resp.code !== 0 || data?.changed === false) return false;
-    batch(() => {
-      const target = p ? this.#mountNode().find(p) : this.#mountNode();
-      if (!target) return;
+    const body = "order" in spec ? { order: [...spec.order] } : { from: spec.from, to: spec.to };
+    const data = await this.#track((s) => s.reorder(p, body, this.#reqOpts(options)));
+    if (data?.changed === false) return false;
+    const target = p ? this.#mountNode().find(p) : this.#mountNode();
+    if (target) {
       if ("order" in spec) target.reorder(spec.order);
       else target.reorder(spec.from, spec.to);
-    }, this.#origin);
+    }
     return true;
   }
 
   async trigger(remotePath: string = "", options: RequestOptions = {}): Promise<boolean> {
-    const p = normPath(remotePath);
-    const resp = await this.#request({ op: "trigger", params: { path: p } }, options);
-    return resp.code === 0;
+    return this.#track((s) => s.trigger(remotePath, this.#reqOpts(options)));
   }
 
   async subscribe(
@@ -721,54 +703,69 @@ export class NodeClient {
     const immediate = options.immediate ?? true;
     const once = options.once ?? false;
     if (this.#service?.httpOnly) throw new Error("Subscriptions require a streaming transport");
+
+    const gen = this.#generation;
     const previous = this.#subscriptions.get(p);
-    const current = { depth, once };
-    this.#subscriptions.set(p, current);
-    try {
-      const resp = await this.#request(
-        { op: "subscribe", params: { path: p, depth, immediate, once } },
-        { timeoutMs: options.timeoutMs, signal: options.signal }
-      );
-      const snapshot = VeClient.unwrap(resp);
-      if (immediate && "data" in resp) this.#applyIncomingData(String(resp.path ?? p), snapshot, depth);
-      return snapshot;
-    } catch (error) {
-      if (this.#subscriptions.get(p) === current) {
-        if (previous) this.#subscriptions.set(p, previous);
-        else this.#subscriptions.delete(p);
+    let snapshot: unknown;
+    let initialPending = immediate;
+    let canonical = p;
+
+    const handler = (eventPath: string, data: unknown) => {
+      if (gen !== this.#generation) return;
+      canonical = eventPath;
+      if (initialPending) {
+        initialPending = false;
+        snapshot = data;
+        this.#applyIncomingData(eventPath, data, depth);
+        return;
       }
-      throw error;
+      const rt = this.#runtimeNode();
+      rt.set("events_received", Number(rt.get("events_received") ?? 0) + 1);
+      if (once) this.#subscriptions.delete(p);
+      this.#applyIncomingData(eventPath, data, depth);
+    };
+
+    if (previous?.stop && (previous.depth !== depth || previous.once !== once)) {
+      try {
+        await previous.stop();
+      } catch {
+        // Ignore stale server path when replacing subscription options.
+      }
     }
+    const stop = await this.#track((s) =>
+      s.subscribe(p, handler, { depth, once, immediate, ...this.#reqOpts(options) })
+    );
+    initialPending = false;
+    if (previous?.stop && previous.depth === depth && previous.once === once) {
+      await previous.stop();
+    }
+    this.#subscriptions.set(p, { depth, once, canonical, stop });
+    return snapshot;
   }
 
   async unsubscribe(remotePath: string = "", options: RequestOptions = {}): Promise<void> {
     const p = normPath(remotePath);
-    this.#subscriptions.delete(this.#service?.subscriptionKey(p) ?? p);
+    for (const [k, sub] of [...this.#subscriptions]) {
+      if (k === p || sub.canonical === p) this.#subscriptions.delete(k);
+    }
     if (this.#connected) {
-      await this.#request({ op: "unsubscribe", params: { path: p } }, options);
+      await this.#track((s) => s.unsubscribe(p, this.#reqOpts(options)));
     }
   }
 
   async commands(options: RequestOptions = {}): Promise<Array<{ name: string; help: string }>> {
-    const resp = await this.#request({ op: "commands" }, options);
-    if (resp.code !== 0) throw new Error(String(resp.message ?? "Command discovery failed"));
-    const data = resp.data as { commands?: Array<{ name: string; help?: string }> } | undefined;
-    const list = Array.isArray(data?.commands) ? data.commands : [];
+    const list = await this.#track((s) => s.commands(this.#reqOpts(options)));
     const cmds = this.#runtimeNode().at("commands").reserve(0, 0);
-    batch(() => {
-      cmds.clear();
-      for (const item of list) {
-        if (!item?.name) continue;
-        cmds.append(item.name).set(item.help ?? "");
-      }
-    }, this.#origin);
+    cmds.clear();
+    for (const item of list) {
+      if (!item?.name) continue;
+      cmds.append(item.name).set(item.help ?? "");
+    }
     return list.map((c) => ({ name: c.name, help: c.help ?? "" }));
   }
 
   async describe(name: string, options: RequestOptions = {}): Promise<CommandMeta | null> {
-    const resp = await this.#request({ op: "describe", params: { name } }, options);
-    if (resp.code !== 0) return null;
-    return (resp.data as CommandMeta) ?? null;
+    return (await this.#track((s) => s.describe(name, this.#reqOpts(options)))) as CommandMeta | null;
   }
 
   async call<T = unknown>(
@@ -781,12 +778,13 @@ export class NodeClient {
     const payload: Record<string, unknown> = { cmd: key, params: params === undefined ? {} : params };
     if (isAsync) payload.async = true;
 
-    const resp = await this.#request(payload, {
-      waitAsyncResult: isAsync && waitResult,
-      onAccepted: options.onAccepted,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
-    });
+    const resp = await this.#track((s) =>
+      s.send(payload, {
+        waitAsyncResult: isAsync && waitResult,
+        onAccepted: options.onAccepted,
+        ...this.#reqOpts(options),
+      })
+    );
     if (resp.accepted === true && (!waitResult || this.#service?.httpOnly)) {
       return Result.accept<T>();
     }
@@ -803,38 +801,21 @@ export class NodeClient {
   ): Promise<unknown[]> {
     const isAsync = Boolean(options.async);
     const waitResult = options.waitResult ?? true;
-    const payload: Record<string, unknown> = { batch: requests };
-    if (isAsync) payload.async = true;
-    const resp = await this.#request(payload, {
-      waitAsyncResult: isAsync && waitResult,
-      onAccepted: options.onAccepted,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
-    });
-    const results = VeClient.unwrap(resp);
-    return Array.isArray(results) ? results : [];
-  }
-
-  async #request(
-    payload: Record<string, unknown>,
-    opts: { waitAsyncResult?: boolean; onAccepted?: () => void; timeoutMs?: number; signal?: AbortSignal } = {}
-  ): Promise<Record<string, unknown>> {
-    if (!this.#service?.connected) throw new Error("Not connected");
-    const { timeoutMs, signal, ...rest } = opts;
-    try {
-      return await this.#service.send(payload, {
-        ...rest,
-        timeoutMs: timeoutMs ?? this.#timeoutMs(),
-        signal,
-      });
-    } catch (error) {
-      this.#runtimeNode().update("last_error", String(error));
-      throw error;
-    }
+    return this.#track((s) =>
+      s.batch(requests, {
+        async: isAsync,
+        waitAsyncResult: isAsync && waitResult,
+        onAccepted: options.onAccepted,
+        ...this.#reqOpts(options),
+      })
+    );
   }
 }
 
-const activeClients = new Map<string, NodeClient>();
+function clientSlot(mountPath: string, rootGetter: () => Data = globalData.root): Data | null {
+  const linkKey = normPath(mountPath) || "root";
+  return rootGetter().find(`ve/service/node/client/${linkKey}/_client`);
+}
 
 export function connect(url: string, options: ConnectOptions = {}): Promise<NodeClient> {
   return mount("", url, options);
@@ -846,24 +827,23 @@ export async function mount(
   options: ConnectOptions = {}
 ): Promise<NodeClient> {
   const norm = normPath(mountPath);
-  const existing = activeClients.get(norm);
-  if (existing) existing.close();
+  const rootGetter = options.rootGetter ?? globalData.root;
+  unmount(norm, { rootGetter });
   const client = new NodeClient(url, norm, options);
-  activeClients.set(norm, client);
+  client.data().at("_client").set(client);
   try {
     return await client.connect();
   } catch (error) {
-    if (activeClients.get(norm) === client) unmount(norm);
+    if (client.data().find("_client")?.get() === client) unmount(norm, { rootGetter });
     throw error;
   }
 }
 
-export function unmount(mountPath: string = ""): void {
-  const norm = normPath(mountPath);
-  const client = activeClients.get(norm);
-  if (client) {
+export function unmount(mountPath: string = "", options: { rootGetter?: () => Data } = {}): void {
+  const slot = clientSlot(mountPath, options.rootGetter);
+  const client = slot?.get();
+  if (client instanceof NodeClient) {
     client.close();
-    activeClients.delete(norm);
   }
 }
 
@@ -872,8 +852,8 @@ export function run<T = unknown>(
   params: unknown = {},
   options: RpcRunOptions = {}
 ): Promise<Result<T>> {
-  const { mount: mountPath = "", ...callOpts } = options;
-  const client = activeClients.get(normPath(mountPath));
-  if (!client) return Promise.reject(new Error("Not connected"));
+  const { mount: mountPath = "", rootGetter, ...callOpts } = options;
+  const client = clientSlot(mountPath, rootGetter)?.get();
+  if (!(client instanceof NodeClient)) return Promise.reject(new Error("Not connected"));
   return client.call<T>(key, params, callOpts);
 }

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from ..asset import Asset, AssetMountTable, asset as global_asset
 from ..command import CommandRegistry, command as global_command, register_builtins
-from ..data import COPY_DEFAULT, COPY_STRICT, Data, batch, data as global_data, split_path
+from ..data import COPY_DEFAULT, COPY_STRICT, Data, data as global_data, split_path
 from ..schema import schema
 from ..sync import SyncHub
 
@@ -92,7 +92,7 @@ def attach_to(
     app: Any,
     hub: Optional[SyncHub] = None,
     *,
-    root_getter=global_data.root,
+    root_getter=None,
     assets: AssetMountTable = global_asset,
     registry: Optional[CommandRegistry] = None,
     ws_path: Optional[str] = None,
@@ -102,13 +102,18 @@ def attach_to(
     from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
     from fastapi.responses import JSONResponse
 
+    eff_root_getter = (
+        (hub.root_getter if hub is not None else global_data.root)
+        if root_getter is None
+        else root_getter
+    )
     if hub is None:
         if registry is None:
-            registry = global_command if root_getter is global_data.root else CommandRegistry(root_getter, assets)
+            registry = global_command if eff_root_getter is global_data.root else CommandRegistry(eff_root_getter, assets)
             register_builtins(registry)
-        hub = SyncHub(root_getter, registry)
+        hub = SyncHub(eff_root_getter, registry)
     start_mono = time.monotonic()
-    root0 = root_getter()
+    root0 = eff_root_getter()
     http_d = root0.at("ve/service/node/server/http")
     ws_d = root0.at("ve/service/node/server/ws")
     if origins is not None:
@@ -134,15 +139,14 @@ def attach_to(
 
     routes = APIRouter(dependencies=[Depends(check_origin)])
     eff_ws_path = ws_path or ws_d.get("config/path") or "/ws"
-    with batch():
-        for transport, endpoint in (("http", http_d), ("ws", ws_d)):
-            endpoint.at("config").update("transport", transport)
-            endpoint.at("config").update("schema", "json")
-        ws_d.at("config").update("path", eff_ws_path)
-        ws_d.at("config").update("root", "/")
-        ws_d.at("runtime").update("listening", True)
-        if ws_d.find("runtime/connections") is None:
-            ws_d.at("runtime").update("connections", 0)
+    for transport, endpoint in (("http", http_d), ("ws", ws_d)):
+        endpoint.at("config").update("transport", transport)
+        endpoint.at("config").update("schema", "json")
+        if endpoint.find("runtime/listening") is None:
+            endpoint.at("runtime").update("listening", False)
+    ws_d.at("config").update("path", eff_ws_path)
+    if ws_d.find("runtime/connections") is None:
+        ws_d.at("runtime").update("connections", 0)
 
     # 1. Health
     @routes.get("/health")
@@ -187,7 +191,7 @@ def attach_to(
 
     # 3. Data: /d (GET read-only) & /data (GET / PUT / POST / DELETE)
     def _read_data(path: str) -> JSONResponse:
-        root = root_getter()
+        root = eff_root_getter()
         norm = _http_norm(path)
         node = root if not norm else root.find(norm, key_sep="#")
         if node is None and norm and ":" in norm and "#" not in norm:
@@ -215,7 +219,7 @@ def attach_to(
             body = json.loads(await read_body(req))
         except (ValueError, RecursionError):
             return JSONResponse({"error": "invalid json"}, status_code=400)
-        root = root_getter()
+        root = eff_root_getter()
         norm = _http_norm(path)
         try:
             node = root if not norm else root.at(norm, key_sep="#")
@@ -230,7 +234,7 @@ def attach_to(
         norm = _http_norm(path)
         if not norm:
             return JSONResponse({"error": "cannot delete root"}, status_code=403)
-        target = root_getter().find(norm, key_sep="#")
+        target = eff_root_getter().find(norm, key_sep="#")
         if target is None or target.parent() is None or target.parent().take(target) is None:
             return JSONResponse({"error": "data not found"}, status_code=404)
         return Response(status_code=200)
@@ -355,7 +359,7 @@ def create_app(
     *,
     origins: Optional[Sequence[str]] = None,
     lifespan: Any = None,
-    root_getter=global_data.root,
+    root_getter=None,
     assets: AssetMountTable = global_asset,
     registry: Optional[CommandRegistry] = None,
 ) -> Any:
@@ -363,14 +367,15 @@ def create_app(
     from fastapi import FastAPI
     from fastapi.middleware.cors import CORSMiddleware
 
-    http_d = root_getter().at("ve/service/node/server/http")
+    eff_root_getter = (
+        (hub.root_getter if hub is not None else global_data.root)
+        if root_getter is None
+        else root_getter
+    )
+    http_d = eff_root_getter().at("ve/service/node/server/http")
     eff_origins = list(origins) if origins is not None else _origins(http_d)
-
-    with batch():
-        if origins is not None or eff_origins:
-            http_d.at("config/origins").from_native(eff_origins, COPY_STRICT)
-        http_d.at("config").update("root", http_d.get("config/root", default="/") or "/")
-        http_d.at("runtime").update("listening", True)
+    if origins is not None or eff_origins:
+        http_d.at("config/origins").from_native(eff_origins, COPY_STRICT)
 
     app = FastAPI(title="VE Python Node Service", lifespan=lifespan)
     if eff_origins:
@@ -381,7 +386,7 @@ def create_app(
             allow_methods=["*"],
             allow_headers=["*"],
         )
-    return attach_to(app, hub, root_getter=root_getter, assets=assets, registry=registry)
+    return attach_to(app, hub, root_getter=eff_root_getter, assets=assets, registry=registry)
 
 
 async def serve(
@@ -391,27 +396,37 @@ async def serve(
     log_level: str = "warning",
     *,
     origins: Optional[Sequence[str]] = None,
+    root_getter=None,
+    assets: AssetMountTable = global_asset,
+    registry: Optional[CommandRegistry] = None,
 ) -> None:
     """Start standalone VE Node server (FastAPI + Uvicorn)."""
     import uvicorn
 
-    root = global_data.root()
+    eff_root_getter = (
+        (hub.root_getter if hub is not None else global_data.root)
+        if root_getter is None
+        else root_getter
+    )
+    root = eff_root_getter()
     http_d = root.at("ve/service/node/server/http")
     ws_d = root.at("ve/service/node/server/ws")
     eff_host = str(host or http_d.get("config/host", default="127.0.0.1") or "127.0.0.1")
     eff_port = int(http_d.get("config/port", default=12000) if port is None else port)
     raw_ping = ws_d.get("config/ping_interval_ms", default=0)
     ping_ms = 0 if raw_ping is None else int(raw_ping)
-    with batch():
-        http_d.at("config").update("host", eff_host)
-        http_d.at("config").update("port", eff_port)
-        ws_d.at("config").update("port", eff_port)
-        ws_d.at("config").update("ping_interval_ms", ping_ms)
-        http_d.at("runtime").update("host", eff_host)
-        http_d.at("runtime").update("port", eff_port)
-        http_d.at("runtime").update("listening", True)
+    http_d.at("config").update("host", eff_host)
+    http_d.at("config").update("port", eff_port)
+    ws_d.at("config").update("port", eff_port)
+    ws_d.at("config").update("ping_interval_ms", ping_ms)
 
-    app = create_app(hub, origins=origins)
+    app = create_app(
+        hub,
+        origins=origins,
+        root_getter=eff_root_getter,
+        assets=assets,
+        registry=registry,
+    )
     ws_ping = (ping_ms / 1000.0) if ping_ms > 0 else None
     config = uvicorn.Config(
         app,
@@ -427,8 +442,9 @@ async def serve(
         with config.bind_socket() as sock:
             actual_port = sock.getsockname()[1]
             for node in (http_d, ws_d):
-                node.update("runtime/port", actual_port)
                 node.update("runtime/host", eff_host)
+                node.update("runtime/port", actual_port)
+                node.update("runtime/listening", True)
             await server.serve(sockets=[sock])
     finally:
         for node in (http_d, ws_d):

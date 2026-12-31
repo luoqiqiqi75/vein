@@ -28,6 +28,7 @@
 ## Root-Cause Fixes & Minimalism
 
 - **Fix at the source without breaking contracts**: Diagnose root causes globally and repair the broken contract in place while checking external standards and docs first. Do not work around flaws by adding parallel wrapper functions, extra constructor/helper parameters, per-caller local patches, or spec-violating shortcuts.
+- **Reuse and fix in place—never duplicate**: Never reinvent or copy-rewrite existing internal layers or methods to work around gaps in them. When an existing abstraction is incomplete or inconsistent, raise the gap explicitly and repair the underlying layer in place so higher layers stay thin delegators.
 - **Dogfood or don't ship**: Only retain abstractions backed by real consumers. Delete dead fields, unused fallbacks, and obsolete compatibility shims promptly.
 - **Zero concept bloat**: Reuse core primitives and standard language types instead of inventing thin wrapper classes or redundant typedefs.
 

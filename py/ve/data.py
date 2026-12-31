@@ -11,8 +11,6 @@ Optimized for CPython memory and hot-path speed:
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import IntFlag
 from typing import (
@@ -85,7 +83,6 @@ class DataEvent:
     key: str = ""
     index: int = -1
     overlap: int = 0
-    origin: Optional[str] = None
 
 
 def parse_key(key: str, key_sep: str = KEY_SEP) -> Optional[Tuple[str, int]]:
@@ -124,24 +121,6 @@ def _values_equal(a: Any, b: Any) -> bool:
     if type(a) is bool or type(b) is bool:
         return type(a) is type(b) and a == b
     return a == b
-
-
-_batch_origin: ContextVar[Optional[str]] = ContextVar("ve_batch_origin", default=None)
-
-
-@contextmanager
-def batch(origin: Optional[str] = None) -> Iterator[None]:
-    """Scope a DataEvent origin tag across a block of Data mutations."""
-    origin_tok = _batch_origin.set(origin) if origin is not None else None
-    try:
-        yield
-    finally:
-        if origin_tok is not None:
-            _batch_origin.reset(origin_tok)
-
-
-def _current_origin() -> Optional[str]:
-    return _batch_origin.get()
 
 
 NameSlot = Union[int, List[int]]
@@ -1310,7 +1289,6 @@ class Data:
                     path=src.path(),
                     op="activate",
                     value=src._value,
-                    origin=_current_origin(),
                 )
             self._dispatch(DATA_ACTIVATED, ev)
         p = self._parent
@@ -1350,7 +1328,6 @@ class Data:
             key=key,
             index=index,
             overlap=overlap,
-            origin=_current_origin(),
         )
         self._dispatch(signal, ev)
         if self._watching:

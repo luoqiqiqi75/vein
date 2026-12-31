@@ -17,7 +17,6 @@ from .data import (
     CopyFlag,
     Data,
     DataEvent,
-    batch,
     d,
     data,
 )
@@ -125,7 +124,6 @@ __all__ = [
     "DATA_REMOVED",
     "DATA_REORDERED",
     "DATA_ACTIVATED",
-    "batch",
     "serve",
     "create_app",
     "attach_to",

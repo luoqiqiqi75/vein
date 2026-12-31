@@ -40,8 +40,12 @@ OTHER DEALINGS IN THE SOFTWARE.
    *
    * @typedef {{socketFactory?: (url: string) => SocketAdapter, timeoutMs?: number, signal?: AbortSignal}} ServiceOptions
    * @typedef {{timeoutMs?: number, signal?: AbortSignal}} RequestOptions
+   * @typedef {{depth?: number, format?: string, timeoutMs?: number, signal?: AbortSignal}} PullOptions
+   * @typedef {{flags?: number, insert?: boolean, replace?: boolean, remove?: boolean, update?: boolean, timeoutMs?: number, signal?: AbortSignal}} PushOptions
+   * @typedef {{offset?: number, limit?: number, value?: boolean, meta?: boolean, timeoutMs?: number, signal?: AbortSignal}} ChildrenOptions
    * @typedef {{depth?: number, immediate?: boolean, once?: boolean, timeoutMs?: number, signal?: AbortSignal}} SubscribeOptions
    * @typedef {{waitAsyncResult?: boolean, onAccepted?: () => void, timeoutMs?: number, signal?: AbortSignal}} SendOptions
+   * @typedef {{async?: boolean, waitAsyncResult?: boolean, onAccepted?: () => void, timeoutMs?: number, signal?: AbortSignal}} AsyncSendOptions
    * @typedef {Record<string, unknown>} Envelope
    * @typedef {(path: string, data: unknown) => void} Listener
    */
@@ -167,8 +171,6 @@ OTHER DEALINGS IN THE SOFTWARE.
   /** A connection to /ve or WebSocket. No state tree or command discovery. */
   class VeClient {
     static unwrap = unwrap;
-    /** @type {Listener | undefined} */
-    onEvent;
     /** @type {((sent: number, received: number) => void) | undefined} */
     onTraffic;
     /** @type {((error: Error) => void) | undefined} */
@@ -188,11 +190,6 @@ OTHER DEALINGS IN THE SOFTWARE.
     #callbacks = new Map();
     /** @type {Map<string, string>} Canonical event path -> requested subscription key. */
     #aliases = new Map();
-
-    /** @param {string} path */
-    subscriptionKey(path) {
-      return this.#aliases.get(path) ?? path;
-    }
     /** @type {Map<number, {
      *   waitAsyncResult?: boolean,
      *   onAccepted?: () => void,
@@ -301,8 +298,7 @@ OTHER DEALINGS IN THE SOFTWARE.
           this.onTraffic?.(0, new TextEncoder().encode(text).length);
           if (msg.event === "data.changed") {
             const path = pathOf(String(msg.path ?? ""));
-            const key = this.subscriptionKey(path);
-            this.onEvent?.(path, msg.data);
+            const key = this.#aliases.get(path) ?? path;
             const entry = this.#callbacks.get(key);
             if (entry?.once) {
               this.#callbacks.delete(key);
@@ -357,7 +353,17 @@ OTHER DEALINGS IN THE SOFTWARE.
     }
 
     /** @param {Envelope} message @param {SendOptions} [options] @returns {Promise<Envelope>} */
-    async send(message, options = {}) {
+    send(message, options = {}) {
+      return this.#send(message, options);
+    }
+
+    /**
+     * @param {Envelope} message
+     * @param {SendOptions} [options]
+     * @param {((reply: Envelope) => void)} [onReply]
+     * @returns {Promise<Envelope>}
+     */
+    async #send(message, options = {}, onReply = undefined) {
       if (options.signal?.aborted) throw abortError(options.signal);
       const timeoutMs = options.timeoutMs ?? this.timeoutMs;
       if (!this.connected) await this.connect({ timeoutMs, signal: options.signal });
@@ -379,6 +385,7 @@ OTHER DEALINGS IN THE SOFTWARE.
           this.onTraffic?.(size, new TextEncoder().encode(raw).length);
           const reply = JSON.parse(raw);
           if (reply.accepted) options.onAccepted?.();
+          onReply?.(reply);
           return reply;
         } catch (error) {
           if (req.timedOut()) throw new Error("Request timeout");
@@ -415,24 +422,7 @@ OTHER DEALINGS IN THE SOFTWARE.
           settled = true;
           cleanup();
           this.#pending.delete(id);
-          // Wire up or clean up aliases before the socket can deliver the next event.
-          if (reply.code === 0 && message.params && typeof message.params === "object") {
-            const rawKey = /** @type {Envelope} */ (message.params).path;
-            if (typeof rawKey === "string") {
-              const reqKey = pathOf(rawKey);
-              if (message.op === "subscribe") {
-                for (const [canonical, requested] of this.#aliases) {
-                  if (requested === reqKey || canonical === reqKey) this.#aliases.delete(canonical);
-                }
-                if (typeof reply.path === "string") this.#aliases.set(reply.path, reqKey);
-              } else if (message.op === "unsubscribe") {
-                const resolved = this.subscriptionKey(reqKey);
-                for (const [canonical, requested] of this.#aliases) {
-                  if (requested === resolved || canonical === reqKey) this.#aliases.delete(canonical);
-                }
-              }
-            }
-          }
+          onReply?.(reply);
           resolve(reply);
         };
         if (options.signal && onAbort) {
@@ -462,71 +452,107 @@ OTHER DEALINGS IN THE SOFTWARE.
       return unwrap(await this.send({op, params}, options));
     }
 
-    /** @param {string} [path] @param {unknown} [defaultValue] @returns {Promise<unknown>} */
-    async get(path = "", defaultValue = null) {
-      const reply = await this.send({op: "get", params: {path: pathOf(path)}});
-      if (reply.code === -3) return defaultValue;
-      return unwrap(reply)?.value ?? defaultValue;
+    /**
+     * @template [T=unknown]
+     * @param {string} [path]
+     * @param {T} [defaultValue]
+     * @param {RequestOptions} [options]
+     * @returns {Promise<T>}
+     */
+    async get(path = "", defaultValue = undefined, options = {}) {
+      const reply = await this.send({op: "get", params: {path: pathOf(path)}}, options);
+      if (reply.code === -3 && defaultValue !== undefined) return defaultValue;
+      const val = unwrap(reply)?.value;
+      return /** @type {T} */ ((val === null || val === undefined)
+        ? (defaultValue !== undefined ? defaultValue : null)
+        : val);
     }
 
-    /** @param {string} path @param {unknown} value */
-    async set(path, value) {
-      await this.op("set", {path: pathOf(path), value});
+    /** @param {string} path @param {unknown} value @param {RequestOptions} [options] */
+    async set(path, value, options = {}) {
+      await this.op("set", {path: pathOf(path), value}, options);
     }
 
-    /** @param {string} [path] @param {number} [depth] @returns {Promise<unknown>} */
-    async pull(path = "", depth = -1) {
-      return (await this.op("pull", {path: pathOf(path), depth}))?.tree;
+    /** @param {string} [path] @param {number | PullOptions} [options] @returns {Promise<any>} */
+    async pull(path = "", options = {}) {
+      const opts = typeof options === "number" ? { depth: options } : options;
+      const { depth = -1, format, timeoutMs, signal } = opts;
+      /** @type {Envelope} */
+      const params = { path: pathOf(path), depth };
+      if (format) params.format = format;
+      const data = await this.op("pull", params, { timeoutMs, signal });
+      return format ? data : (data?.tree ?? null);
     }
 
-    /** @param {string} path @param {unknown} tree @param {Envelope} [options] */
+    /** @param {string} path @param {unknown} tree @param {PushOptions} [options] */
     async push(path, tree, options = {}) {
-      await this.op("push", {...options, path: pathOf(path), tree});
+      const { timeoutMs, signal, ...pushOpts } = options;
+      await this.op("push", { ...pushOpts, path: pathOf(path), tree }, { timeoutMs, signal });
     }
 
-    /** @param {string} [path] @param {Envelope} [options] @returns {Promise<Envelope[]>} */
+    /** @param {string} [path] @param {ChildrenOptions} [options] @returns {Promise<Array<{key: string, value?: unknown, type?: string, count?: number}>>} */
     async children(path = "", options = {}) {
-      return (await this.op("children", {...options, path: pathOf(path)}))?.children ?? [];
+      const { timeoutMs, signal, ...childOpts } = options;
+      return (await this.op("children", { ...childOpts, path: pathOf(path) }, { timeoutMs, signal }))?.children ?? [];
     }
 
-    /** @param {string} [path] @returns {Promise<Envelope>} */
-    async meta(path = "") {
-      return this.op("meta", {path: pathOf(path)});
+    /** @param {string} [path] @param {RequestOptions} [options] @returns {Promise<{type: string, count: number} | null>} */
+    async meta(path = "", options = {}) {
+      const reply = await this.send({ op: "meta", params: { path: pathOf(path) } }, options);
+      if (reply.code === -3) return null;
+      return unwrap(reply) ?? null;
     }
 
-    /** @param {string} path */
-    async erase(path) {
-      await this.op("erase", {path: pathOf(path)});
+    /** @param {string} path @param {RequestOptions} [options] @returns {Promise<boolean>} */
+    async erase(path, options = {}) {
+      const reply = await this.send({ op: "erase", params: { path: pathOf(path) } }, options);
+      if (reply.code === -3) return false;
+      unwrap(reply);
+      return true;
     }
 
-    /** @param {string} path @param {Envelope} spec @returns {Promise<Envelope>} */
-    async reorder(path, spec) {
-      return this.op("reorder", {...spec, path: pathOf(path)});
+    /** @param {string} path @param {Envelope} spec @param {RequestOptions} [options] @returns {Promise<Envelope>} */
+    async reorder(path, spec, options = {}) {
+      return this.op("reorder", { ...spec, path: pathOf(path) }, options);
     }
 
-    /** @param {string} path */
-    async trigger(path) {
-      await this.op("trigger", {path: pathOf(path)});
+    /** @param {string} [path] @param {RequestOptions} [options] @returns {Promise<boolean>} */
+    async trigger(path = "", options = {}) {
+      const reply = await this.send({ op: "trigger", params: { path: pathOf(path) } }, options);
+      if (reply.code === -3) return false;
+      unwrap(reply);
+      return true;
     }
 
-    /** @returns {Promise<Envelope[]>} */
-    async commands() {
-      return (await this.op("commands"))?.commands ?? [];
+    /** @param {RequestOptions} [options] @returns {Promise<Array<{name: string, help?: string}>>} */
+    async commands(options = {}) {
+      const list = (await this.op("commands", {}, options))?.commands;
+      return Array.isArray(list) ? list : [];
     }
 
-    /** @param {string} name @returns {Promise<Envelope>} */
-    async describe(name) {
-      return this.op("describe", {name});
+    /** @param {string} name @param {RequestOptions} [options] @returns {Promise<Envelope | null>} */
+    async describe(name, options = {}) {
+      const reply = await this.send({ op: "describe", params: { name } }, options);
+      if (reply.code === -3) return null;
+      return unwrap(reply) ?? null;
     }
 
-    /** @param {string} name @param {unknown} [params] @param {SendOptions} [options] @returns {Promise<unknown>} */
+    /** @param {string} name @param {unknown} [params] @param {AsyncSendOptions} [options] @returns {Promise<unknown>} */
     async command(name, params = {}, options = {}) {
-      return unwrap(await this.send({cmd: name, params: params === undefined ? {} : params}, options));
+      const { async: isAsync, ...sendOpts } = options;
+      /** @type {Envelope} */
+      const msg = { cmd: name, params: params === undefined ? {} : params };
+      if (isAsync) msg.async = true;
+      return unwrap(await this.send(msg, sendOpts));
     }
 
-    /** @param {Envelope[]} items @param {SendOptions} [options] @returns {Promise<unknown[]>} */
+    /** @param {Envelope[]} items @param {AsyncSendOptions} [options] @returns {Promise<unknown[]>} */
     async batch(items, options = {}) {
-      return unwrap(await this.send({batch: items}, options)) ?? [];
+      const { async: isAsync, ...sendOpts } = options;
+      /** @type {Envelope} */
+      const msg = { batch: items };
+      if (isAsync) msg.async = true;
+      return unwrap(await this.send(msg, sendOpts)) ?? [];
     }
 
     /** @param {string} path @param {Listener} callback @param {SubscribeOptions} [options] @returns {Promise<() => Promise<void>>} */
@@ -544,16 +570,30 @@ OTHER DEALINGS IN THE SOFTWARE.
       this.#callbacks.set(key, entry);
       try {
         if (!existing) {
-          const reply = await this.send({op: "subscribe", params: {path: key, depth, once, immediate}}, reqOpts);
+          const reply = await this.#send(
+            {op: "subscribe", params: {path: key, depth, once, immediate}},
+            reqOpts,
+            (rep) => {
+              if (rep.code !== 0) return;
+              for (const [canonical, requested] of this.#aliases) {
+                if (requested === key || canonical === key) this.#aliases.delete(canonical);
+              }
+              if (typeof rep.path === "string") this.#aliases.set(pathOf(rep.path), key);
+            },
+          );
           const initial = unwrap(reply);
           if (immediate) callback(String(reply.path ?? key), initial);
         } else if (immediate) {
-          const pulled = await this.op("pull", {path: key, depth}, reqOpts);
-          callback(key, pulled?.tree);
+          const pulled = await this.pull(key, {depth, ...reqOpts});
+          let canonical = key;
+          for (const [c, r] of this.#aliases) {
+            if (r === key) { canonical = c; break; }
+          }
+          callback(canonical, pulled);
         }
       } catch (error) {
         entry.handlers.delete(callback);
-        if (!entry.handlers.size) this.#callbacks.delete(key);
+        if (!entry.handlers.size && this.#callbacks.get(key) === entry) this.#callbacks.delete(key);
         throw error;
       }
       return async () => {
@@ -562,14 +602,27 @@ OTHER DEALINGS IN THE SOFTWARE.
       };
     }
 
-    /** @param {string} path */
-    async unsubscribe(path) {
-      const key = this.subscriptionKey(pathOf(path));
+    /** @param {string} path @param {RequestOptions} [options] */
+    async unsubscribe(path, options = {}) {
+      const reqKey = pathOf(path);
+      const key = this.#aliases.get(reqKey) ?? reqKey;
       this.#callbacks.delete(key);
       for (const [canonical, requested] of this.#aliases) {
-        if (requested === key) this.#aliases.delete(canonical);
+        if (requested === key || canonical === reqKey) this.#aliases.delete(canonical);
       }
-      if (this.connected) await this.op("unsubscribe", {path: key});
+      if (this.connected) {
+        const reply = await this.#send(
+          {op: "unsubscribe", params: {path: reqKey}},
+          options,
+          (rep) => {
+            if (rep.code !== 0) return;
+            for (const [canonical, requested] of this.#aliases) {
+              if (requested === key || canonical === reqKey) this.#aliases.delete(canonical);
+            }
+          },
+        );
+        if (reply.code !== -3) unwrap(reply);
+      }
     }
   }
 

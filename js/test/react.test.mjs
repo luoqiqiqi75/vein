@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import React from "react";
 import { act, create } from "react-test-renderer";
-import { Asset, asset, batch, cmd, d, data } from "../dist/index.js";
+import { Asset, asset, cmd, d, data } from "../dist/index.js";
 import { useAsset, useChildren, useCommands, useData, useWatch } from "../dist/react.js";
 
 test("React reads do not create nodes, coalesce via microtasks, and follow removal/recreation", async () => {
@@ -37,7 +37,7 @@ test("React reads do not create nodes, coalesce via microtasks, and follow remov
   await act(async () => renderer.update(view("device/item")));
   await act(async () => { root.erase("device"); });
   assert.equal(renders.at(-1).value, "missing");
-  await act(async () => batch(() => d("device/item").set(false)));
+  await act(async () => { d("device/item").set(false); });
   assert.equal(renders.at(-1).value, false);
   await act(async () => renderer.unmount());
 });

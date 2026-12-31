@@ -47,7 +47,6 @@ Reading missing paths (`find`, `get`, `const at`) never mutates the tree; writin
 - **Bubbling & silencing**:
   - Enable `watch(true)` / `watchAll(true)` to propagate descendant changes upward as `DATA_ACTIVATED`.
   - Enable `silent(true)` / `silentAll(true)` to suppress signal emission during bulk edits.
-  - In Python/JS, `batch(origin)` tags all `DataEvent` emissions within the block with an `origin` string (useful for echo suppression in sync clients).
 - **Copy / Merge semantics (`copy`)**: Syncs one subtree into another using bitflags:
   - `COPY_INSERT` — create missing keys
   - `COPY_REMOVE` — delete keys absent from source
@@ -128,7 +127,7 @@ my::Abc restored = dst->getAs<my::Abc>();                           // {3, 4}
 | Read-only shard | `ve::Asset` + `Asset::Pack` (`asset.h`), `ve::a()` | `Asset` (`asset.py`), `ve.a()` | `Asset` (`asset.ts`), `ve.a()` |
 | Shared tree ops | `ve::Node<DerivedT>` CRTP mixin (`base.h`) | shared helpers (`tree_util.py`) | shared helpers (`tree_util.ts`) |
 | Formats | `schema::JsonS/XmlS/MdS/BinS/VarS` (`schema.h`) | `schema.py`, `text_formats.py`, `bin_format.py` | `schema.ts`, `text-formats.ts`, `bin-format.ts` |
-| Signals & scheduling | `ve::Object` thread-safe signals, per-connection `Loop*`, timers (`object.h`, `loop.h`) | callbacks + `batch()` | callbacks + `batch()` |
+| Signals & scheduling | `ve::Object` thread-safe signals, per-connection `Loop*`, timers (`object.h`, `loop.h`) | callbacks | callbacks |
 | Value codec | `ve::Var` + `ve::Convert<T>` / `convert::parse` (`var.h`, `convert.h`) | native Python values | native JS values |
 
 See individual C++ headers (`data.h`, `asset.h`, `object.h`, `var.h`, `convert.h`, `schema.h`, `impl/*.h`) for C++-specific memory, concurrency, and ADL extension details.
