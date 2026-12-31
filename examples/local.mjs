@@ -6,9 +6,8 @@ tick.set(0);
 const stop = tick.onChanged(event => console.log("tick", event.oldValue, "->", event.value));
 
 ve.cmd.reg("job.compute", ({x}) => ({result: x * 2}));
-const result = await ve.cmd.run("job.compute", {x: 21});
-if (!result.isSuccess()) throw new Error(result.message);
-tick.set(result.data.result);
+const {result} = await ve.cmd.run("job.compute", {x: 21});
+tick.set(result);
 stop();
 
 const catalog = ve.Asset.fromNative({models: {arm6: {dof: 6}}});

@@ -63,7 +63,7 @@ CLI token parsing happens strictly at the interactive terminal boundary (`comman
 
 ## Result & Error Codes
 
-All three languages share the same `Result` code convention:
+All three languages share the same wire status code convention:
 
 | Code Range | Meaning | Standard Constants |
 | --- | --- | --- |
@@ -71,8 +71,8 @@ All three languages share the same `Result` code convention:
 | `< 0` | Error | `FAILED (-1)`, `ERR_INVALID (-2)`, `ERR_NOT_FOUND (-3)`, `ERR_UNSUPPORTED (-4)` |
 | `> 0` | Accepted (async) | `Result::ACCEPTED (1)` |
 
-- **Python & JavaScript**: `Result(code, message, data)` carries the return value directly in `data`. Exceptions thrown inside local command handlers are caught by `CommandRegistry` and converted to `Result.fail(msg)` so failures never break the protocol boundary.
-- **C++**: `Result(code, message)` is a lightweight value type; structured output is written to the caller-supplied `Data* out` node (zero copy when chaining commands in a `Pipeline`).
+- **Python & JavaScript**: commands and RPC calls return native values directly and signal failures with native exceptions. Use `ve.VeError(message, code, data)` (subclassing `Error` in JS and `RuntimeError` in Python) to carry a negative protocol `code` and optional structured `data`. `SyncHub` translates exceptions at the protocol boundary into `{ code, message, data? }` envelopes, and `NodeClient` raises `ve.VeError` on negative replies.
+- **C++**: `ve::Result(code, message)` is an exception-free lightweight value type; structured output is written to the caller-supplied `Data* out` node (zero copy when chaining commands in a `Pipeline`).
   - `operator+` / `operator+=` is available as an explicit helper to combine multiple results into one (`-1 + -2` packs as `-((1 << 16) + 2)` with comma-joined messages, saturating safely on overflow; combining with `0` preserves the single non-zero code).
 
 ---
@@ -96,7 +96,7 @@ All three languages share the same `Result` code convention:
 - Constructing a registry leaves its root untouched. `clear()` erases the entire `ve/factory/cmd` subtree, including built-ins. To use `search` locally, call `ve.registerBuiltins(registry)` in JavaScript or `ve.register_builtins(registry)` in Python. Omitting the argument selects `ve.cmd`. An existing local `search` takes priority.
 - Node and FastAPI register built-ins when they set up the default service. A custom root gets its own registry. If you pass a registry or a Python `SyncHub`, the service uses its existing commands unchanged.
 - Python infers `input_schema` automatically from type annotations and default values.
-- `cmd.batch(items)` runs a sequence of commands and returns `List[Result]` / `Result[]`.
+- `cmd.batch(items)` runs a sequence of commands and returns `List[Any]` / `unknown[]`.
 
 ---
 
@@ -117,9 +117,9 @@ The [terminal service](entry.md#enabling-a-terminal) uses its own session protoc
 
 Remote clients choose between two layers:
 - **`veservice`** (lightweight protocol client in JS/Python): stateless request/reply, throws native language errors on `code < 0`. Use `send` to inspect the complete envelope.
-- **`ve.rpc` / `NodeClient`** syncs subscribed `Data` subtrees, mounts remote `Asset` shards, records discovered remote command summaries as plain data under `ve/service/node/client/<key>/runtime/commands`, and invokes remote commands via `link.call(name, params)` or `ve.rpc.run(name, params)` returning a `Result`. Transport errors and timeouts can still raise exceptions.
+- **`ve.rpc` / `NodeClient`** syncs subscribed `Data` subtrees, mounts remote `Asset` shards, records discovered remote command summaries as plain data under `ve/service/node/client/<key>/runtime/commands`, and invokes remote commands via `link.call(name, params)` or `ve.rpc.run(name, params)`, returning the command's data directly and raising `ve.VeError` (`.code`, `.data`) on negative protocol replies (or transport/timeout errors).
 
-`ve/factory/cmd` holds local commands only; `NodeClient` never registers remote callables into `ve/factory/` or into a mounted business subtree. Disconnecting clears `ve/service/node/client/<key>/runtime/commands`. A root pull or subscription keeps the receiving root’s `ve/` subtree, including on a named mount.
+`ve/factory/cmd` holds local commands only; `NodeClient` never registers remote callables into `ve/factory/` or into a mounted business subtree. Disconnecting clears `ve/service/node/client/<key>/runtime/commands`. A root pull or subscription keeps the local process root’s `ve/` subtree; a named mount mirrors the remote tree including its `ve/`.
 
 ### Request behavior
 

@@ -13,9 +13,7 @@ async def main():
         return {"result": x * 2}
 
     result = await ve.cmd.run("job.compute", x=21)
-    if not result.is_success():
-        raise RuntimeError(result.message)
-    tick.set(result.data["result"])
+    tick.set(result["result"])
     stop()
 
     catalog = ve.Asset.from_native({"models": {"arm6": {"dof": 6}}})

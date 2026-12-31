@@ -8,7 +8,7 @@ ve.asset.mount("catalog", ve.Asset.fromNative({models: {arm6: {dof: 6}}}));
 ve.cmd.reg("job.compute", params => {
   const x = Array.isArray(params) ? params[0] : params.x;
   if (!Number.isInteger(x) || x < 0 || x > 100)
-    return ve.Result.fail("x must be between 0 and 100", -2, {field: "x"});
+    throw new ve.VeError("x must be between 0 and 100", -2, {field: "x"});
   return {result: x * 2};
 }, {
   description: "Double an integer from 0 to 100.",

@@ -18,7 +18,7 @@ def register_example():
     )
     def compute(x: int = -1):
         if type(x) is not int or not 0 <= x <= 100:
-            return ve.Result.fail("x must be between 0 and 100", -2, {"field": "x"})
+            raise ve.VeError("x must be between 0 and 100", -2, {"field": "x"})
         return {"result": x * 2}
 
     @ve.cmd.reg("system.advance")

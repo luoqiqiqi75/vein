@@ -10,18 +10,19 @@ try {
   const computed = await link.call("job.compute", [21], {
     async: true, timeoutMs: 5000, onAccepted: () => console.log("accepted"),
   });
-  if (!computed.isSuccess()) throw new Error(computed.message);
-  console.log("computed", computed.data.result);
-  const invalid = await link.call("job.compute", {x: -1});
-  if (invalid.isError()) console.log("invalid input", invalid.code, invalid.data.field);
+  console.log("computed", computed.result);
+  try {
+    await link.call("job.compute", {x: -1});
+  } catch (err) {
+    if (err instanceof ve.VeError) console.log("invalid input", err.code, err.data?.field);
+  }
 
   await link.pull("system");
   console.log("status", ve.d("system/status").get());
   await link.subscribe("system/tick", {depth: 0});
   const tick = ve.d("system/tick");
   const changed = tick.once();
-  const result = await ve.rpc.run("system.advance");
-  if (!result.isSuccess()) throw new Error(result.message);
+  await ve.rpc.run("system.advance");
   const event = await changed;
   console.log("tick", event.oldValue, "->", event.value);
 

@@ -18,8 +18,7 @@ try {
   // Both servers expose the same command name. Each mount calls its own connection directly.
   for (const [i, link] of links.entries()) {
     const changed = ve.d(names[i] + "/system/tick").once();
-    const result = await link.call("system.advance");
-    if (!result.isSuccess()) throw new Error(result.message);
+    await link.call("system.advance");
     await changed;
   }
   if (process.argv.includes("--watch")) {
