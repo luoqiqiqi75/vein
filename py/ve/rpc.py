@@ -17,7 +17,7 @@ import urllib.request
 
 from veservice import AsyncVeClient
 from .asset import Asset, AssetMountTable, asset as global_asset
-from .command import Result
+from .command import VeError
 from .data import (
     COPY_DEFAULT,
     COPY_INSERT,
@@ -533,6 +533,9 @@ class NodeClient:
             return await fn(service)
         except Exception as exc:
             self._runtime_node().update("last_error", str(exc))
+            code = getattr(exc, "code", None)
+            if not isinstance(exc, VeError) and isinstance(code, int) and not isinstance(code, bool) and code < 0:
+                raise VeError(str(exc), code, getattr(exc, "data", None)) from exc
             raise
 
     async def get(self, remote_path: str = "", default: Any = _UNSET, *, timeout: Optional[float] = None) -> Any:
@@ -750,25 +753,17 @@ class NodeClient:
         wait_result: bool = True,
         on_accepted: Optional[Callable[[], None]] = None,
         timeout: Optional[float] = None,
-    ) -> Result:
-        payload: Dict[str, Any] = {"cmd": key, "params": {} if params is None else params}
-        if async_exec:
-            payload["async"] = True
+    ) -> Any:
         eff_timeout = self._eff_timeout(timeout)
-        resp = await self._track(
-            lambda s: s.send(
-                payload,
+        return await self._track(
+            lambda s: s.command(
+                key,
+                params,
+                async_exec=async_exec,
                 wait_async_result=(async_exec and wait_result),
                 on_accepted=on_accepted,
                 timeout=eff_timeout,
             )
-        )
-        if resp.get("accepted") and (not wait_result or (self.service and self.service.http_only)):
-            return Result.accept()
-        return Result(
-            code=int(resp.get("code", 0)),
-            message=str(resp.get("message", "")),
-            data=resp.get("data"),
         )
 
     async def batch(
@@ -914,7 +909,7 @@ async def run(
     wait_result: bool = True,
     on_accepted: Optional[Callable[[], None]] = None,
     timeout: Optional[float] = None,
-) -> Result:
+) -> Any:
     slot = _client_slot(mount, root_getter)
     link = slot.get() if slot is not None else None
     if not isinstance(link, NodeClient):

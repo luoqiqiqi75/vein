@@ -34,12 +34,12 @@ async def mirror(url):
     client = await ve.rpc.connect(url)
     try:
         await client.pull("system")
-        result = await ve.cmd.run("job.compute", {"x": 21})
-        return ve.d("system/status").get(), result.data
+        result = await ve.rpc.run("job.compute", {"x": 21})
+        return ve.d("system/status").get(), result
     finally:
         await ve.rpc.unmount()
 ```
 
-`ve.connect` is a shortcut for `ve.rpc.connect`. The RPC layer uses one `veservice.AsyncVeClient` and returns a `ve.NodeClient`. Use `client.call` to target a specific server or `ve.cmd.run` to dispatch through the registry. Local commands take priority. Both return `ve.Result`.
+`ve.connect` is a shortcut for `ve.rpc.connect`. The RPC layer uses one `veservice.AsyncVeClient` and returns a `ve.NodeClient`. Use `client.call` to target a specific server, `ve.rpc.run` for the connected client (or `mount=...` for a named mount), and `ve.cmd.run` for local commands. All return the command's value directly and raise `ve.VeError` (`.code`, `.data`) on protocol errors.
 
 `await ve.rpc.mount("remote", url)` maps remote data under `remote/`. A root pull preserves local `ve/` metadata. `push` accepts a Data node or plain data. Asset transfer uses HTTP. Pass `http_url=` when it has a different endpoint.

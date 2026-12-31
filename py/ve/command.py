@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from .asset import Asset, AssetMountTable, asset as global_asset
@@ -13,59 +12,14 @@ CMD_SEP = "."
 _FACTORY_PREFIX = "ve/factory"
 
 
-@dataclass
-class Result:
-    code: int = 0
-    message: str = ""
-    data: Any = None
+class VeError(RuntimeError):
+    """Structured Vein command/operation error carrying a negative protocol code and optional data."""
 
-    SUCCESS = 0
-    FAILED = -1
-    ACCEPTED = 1
-
-    def is_success(self) -> bool:
-        return self.code == self.SUCCESS
-
-    def is_error(self) -> bool:
-        return self.code < 0
-
-    def is_accepted(self) -> bool:
-        return self.code > 0
-
-    def __bool__(self) -> bool:
-        return self.is_success()
-
-    @classmethod
-    def ok(cls, data: Any = None, message: str = "") -> "Result":
-        return cls(cls.SUCCESS, message, data)
-
-    @classmethod
-    def fail(
-        cls,
-        message: str = "",
-        code: int = FAILED,
-        data: Any = None,
-    ) -> "Result":
-        c = code if isinstance(code, int) and not isinstance(code, bool) and code < 0 else cls.FAILED
-        return cls(c, message, data)
-
-    @classmethod
-    def accept(
-        cls,
-        message: str = "",
-        code: int = ACCEPTED,
-        data: Any = None,
-    ) -> "Result":
-        c = code if isinstance(code, int) and not isinstance(code, bool) and code > 0 else cls.ACCEPTED
-        return cls(c, message, data)
-
-    def to_dict(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {"code": self.code}
-        if self.message:
-            out["message"] = self.message
-        if self.data is not None:
-            out["data"] = self.data
-        return out
+    def __init__(self, message: str = "", code: int = -1, data: Any = None) -> None:
+        normalized = code if isinstance(code, int) and not isinstance(code, bool) and code < 0 else -1
+        super().__init__(message or f"Operation failed ({normalized})")
+        self.code: int = normalized
+        self.data: Any = data
 
 
 def _py_type_to_json_type(annotation: Any) -> Dict[str, Any]:
@@ -205,8 +159,8 @@ def _command_keys(root: Data, prefix: str = "") -> Iterator[str]:
 CommandParams = Union[Dict[str, Any], List[Any]]
 
 
-def _wrap_raw(fn: Callable[..., Any]) -> Callable[..., Awaitable[Result]]:
-    async def _raw_handler(*args: Any, **kwargs: Any) -> Result:
+def _wrap_raw(fn: Callable[..., Any]) -> Callable[..., Awaitable[Any]]:
+    async def _raw_handler(*args: Any, **kwargs: Any) -> Any:
         ctx = Data("_ctx")
         in_d = Data("_in")
         in_d.from_native(list(args) if args else kwargs)
@@ -214,11 +168,7 @@ def _wrap_raw(fn: Callable[..., Any]) -> Callable[..., Awaitable[Result]]:
         ret = fn(ctx, in_d, out_d)
         if inspect.isawaitable(ret):
             ret = await ret
-        if isinstance(ret, Result):
-            if ret.data is None and (out_d.get() is not None or out_d.count() > 0):
-                ret.data = out_d.to_native()
-            return ret
-        return Result.ok(out_d.to_native() if ret is None else ret)
+        return out_d.to_native() if ret is None else ret
 
     _raw_handler.__doc__ = fn.__doc__
     return _raw_handler
@@ -411,38 +361,33 @@ class CommandRegistry:
     def clear(self) -> None:
         self.root().erase(self._root_path)
 
-    async def run(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
+    async def run(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Any:
         if isinstance(params, list) and kwargs:
-            return Result.fail("cannot mix positional and named params", -2)
+            raise VeError("cannot mix positional and named params", -2)
         merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
         node = self._resolve(key)
         if node is None:
-            return Result.fail(f"command not found: {key}", -3)
+            raise VeError(f"command not found: {key}", -3)
         fn = node.get()
-        try:
-            if isinstance(merged, list):
-                ret = fn(*merged)
-            elif not merged:
-                ret = fn()
-            else:
-                signature = inspect.signature(fn).parameters
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.values()):
-                    merged = {k: v for k, v in merged.items() if k in signature}
-                ret = fn(**merged)
-            if inspect.isawaitable(ret):
-                ret = await ret
-            if isinstance(ret, Result):
-                return ret
-            return Result.ok(ret)
-        except Exception as exc:
-            return Result.fail(str(exc))
+        if isinstance(merged, list):
+            ret = fn(*merged)
+        elif not merged:
+            ret = fn()
+        else:
+            signature = inspect.signature(fn).parameters
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.values()):
+                merged = {k: v for k, v in merged.items() if k in signature}
+            ret = fn(**merged)
+        if inspect.isawaitable(ret):
+            ret = await ret
+        return ret
 
     async def batch(
         self,
         items: List[Union[Dict[str, Any], Tuple[str, Optional[CommandParams]]]],
-    ) -> List[Result]:
-        results: List[Result] = []
+    ) -> List[Any]:
+        results: List[Any] = []
         for item in items:
             if isinstance(item, tuple):
                 k = item[0]
@@ -481,15 +426,15 @@ def register_builtins(registry: CommandRegistry = command) -> None:
     """Register service commands without replacing existing local handlers."""
     if not registry.has("search"):
         @registry.reg("search", description="Search the data tree")
-        def search(*args: Any, **params: Any) -> Result:
+        def search(*args: Any, **params: Any) -> Dict[str, Any]:
             if args:
-                return Result.fail("search requires named params", -2)
+                raise VeError("search requires named params", -2)
             pattern = str(params.get("pattern", ""))
             root_path = str(params.get("root", ""))
             base_root = registry.root()
             start_node = base_root if not root_path else base_root.find(root_path)
             if start_node is None:
-                return Result.fail(f"not found: {root_path}", -3)
+                raise VeError(f"not found: {root_path}", -3)
             try:
                 matches = start_node.search(
                     pattern,
@@ -498,6 +443,6 @@ def register_builtins(registry: CommandRegistry = command) -> None:
                     case_sensitive=bool(params.get("case_sensitive", params.get("caseSensitive", False))),
                     top=int(params.get("top", 100)),
                 )
-                return Result.ok({"matches": matches, "count": len(matches)})
+                return {"matches": matches, "count": len(matches)}
             except ValueError as exc:
-                return Result.fail(str(exc), -2)
+                raise VeError(str(exc), -2) from exc

@@ -11,7 +11,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
-from .command import CommandRegistry, Result
+from .command import CommandRegistry, VeError
 from .data import (
     COPY_INSERT,
     COPY_REMOVE,
@@ -59,22 +59,42 @@ def _var_type_name(v: Any) -> str:
     return "Custom"
 
 
-def _path_param(params: Dict[str, Any]) -> Tuple[str, Optional[Result]]:
+def _value_to_reply(val: Any) -> Dict[str, Any]:
+    return {"code": 0, "data": val} if val is not None else {"code": 0}
+
+
+def _error_to_reply(exc: Exception) -> Dict[str, Any]:
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and not isinstance(code, bool) and code < 0:
+        reply: Dict[str, Any] = {"code": code}
+        msg = str(exc)
+        if msg:
+            reply["message"] = msg
+        err_data = getattr(exc, "data", None)
+        if err_data is not None:
+            reply["data"] = err_data
+        return reply
+    if isinstance(exc, (TypeError, ValueError, IndexError, OverflowError)):
+        return {"code": -2, "message": str(exc)}
+    return {"code": -1, "message": str(exc)}
+
+
+def _path_param(params: Dict[str, Any]) -> str:
     raw = params.get("path", "")
     if raw is None:
         raw = ""
     if not isinstance(raw, str):
-        return "", Result.fail("path must be a string", -2)
-    return _norm_path(raw), None
+        raise VeError("path must be a string", -2)
+    return _norm_path(raw)
 
 
-def _int_param(params: Dict[str, Any], name: str, default: int) -> Tuple[int, Optional[Result]]:
+def _int_param(params: Dict[str, Any], name: str, default: int) -> int:
     val = params.get(name)
     if val is None:
-        return default, None
+        return default
     if isinstance(val, bool) or not isinstance(val, int):
-        return default, Result.fail(f"{name} must be an integer", -2)
-    return val, None
+        raise VeError(f"{name} must be an integer", -2)
+    return val
 
 
 class _PeerSession:
@@ -105,104 +125,78 @@ def _register_service_ops(ops: CommandRegistry) -> None:
         ctx = _active_op_ctx.get()
         return ctx.hub._root_getter() if ctx is not None else ops.root()
 
-    def _find_node(params: Dict[str, Any]) -> Tuple[Optional[Data], str, Optional[Data], Optional[Result]]:
-        path, err = _path_param(params)
-        if err is not None:
-            return None, "", None, err
+    def _find_node(params: Dict[str, Any]) -> Tuple[Data, str, Data]:
+        path = _path_param(params)
         root = _root()
         node = root if not path else root.find(path)
         if node is None:
-            return root, path, None, Result.fail(f"not found: {path}", -3)
-        return root, path, node, None
+            raise VeError(f"not found: {path}", -3)
+        return root, path, node
 
-    def _reg_op(name: str, desc: str, fn: Callable[..., Result]) -> None:
+    def _reg_op(name: str, desc: str, fn: Callable[..., Any]) -> None:
         if not ops.has(name):
             ops.reg(name, fn, description=desc)
 
-    def _op_get(**params: Any) -> Result:
-        _, _, node, err = _find_node(params)
-        if err is not None:
-            return err
-        assert node is not None
-        return Result.ok({"value": native_value(node.get())})
+    def _op_get(**params: Any) -> Dict[str, Any]:
+        _, _, node = _find_node(params)
+        return {"value": native_value(node.get())}
 
-    def _op_set(**params: Any) -> Result:
-        path, err = _path_param(params)
-        if err is not None:
-            return err
+    def _op_set(**params: Any) -> Dict[str, Any]:
+        path = _path_param(params)
         if "value" not in params:
-            return Result.fail("value required", -2)
+            raise VeError("value required", -2)
         root = _root()
         try:
             node = root if not path else root.at(path)
         except ValueError as exc:
-            return Result.fail(str(exc), -2)
+            raise VeError(str(exc), -2) from exc
         val = params["value"]
         if isinstance(val, dict):
             node.from_native(val)
         else:
             node.set(val)
-        return Result.ok({"path": node.path(root)})
+        return {"path": node.path(root)}
 
-    def _op_pull(**params: Any) -> Result:
-        _, _, node, err = _find_node(params)
-        if err is not None:
-            return err
-        assert node is not None
-        depth, err = _int_param(params, "depth", -1)
-        if err is not None:
-            return err
+    def _op_pull(**params: Any) -> Dict[str, Any]:
+        _, _, node = _find_node(params)
+        depth = _int_param(params, "depth", -1)
         fmt = str(params.get("format", "") or "")
         if fmt:
             if fmt.lower() == "bin":
-                return Result.fail("bin is not a text format", -4)
+                raise VeError("bin is not a text format", -4)
             if not schema.has(fmt):
-                return Result.fail(f"unknown format: {fmt}", -2)
+                raise VeError(f"unknown format: {fmt}", -2)
             text = schema.from_data(fmt, node, depth=depth)
-            return Result.ok({"format": fmt, "text": text})
-        return Result.ok({"tree": node.to_native(depth, auto_ignore=True)})
+            return {"format": fmt, "text": text}
+        return {"tree": node.to_native(depth, auto_ignore=True)}
 
-    def _op_push(**params: Any) -> Result:
-        path, err = _path_param(params)
-        if err is not None:
-            return err
+    def _op_push(**params: Any) -> Dict[str, Any]:
+        path = _path_param(params)
         if "tree" not in params:
-            return Result.fail("tree required", -2)
+            raise VeError("tree required", -2)
         default_flags = (
             (int(COPY_INSERT) if bool(params.get("insert", True)) else 0)
             | (int(COPY_REPLACE) if bool(params.get("replace", True)) else 0)
             | (int(COPY_REMOVE) if bool(params.get("remove", False)) else 0)
             | (int(COPY_UPDATE) if bool(params.get("update", False)) else 0)
         )
-        flags, err = _int_param(params, "flags", default_flags)
-        if err is not None:
-            return err
+        flags = _int_param(params, "flags", default_flags)
         root = _root()
         try:
             node = root if not path else root.at(path)
         except ValueError as exc:
-            return Result.fail(str(exc), -2)
+            raise VeError(str(exc), -2) from exc
         node.from_native(params["tree"], flags)
-        return Result.ok({"path": node.path(root)})
+        return {"path": node.path(root)}
 
-    def _op_meta(**params: Any) -> Result:
-        _, _, node, err = _find_node(params)
-        if err is not None:
-            return err
-        assert node is not None
-        return Result.ok({"type": _var_type_name(node.get()), "count": node.count()})
+    def _op_meta(**params: Any) -> Dict[str, Any]:
+        _, _, node = _find_node(params)
+        return {"type": _var_type_name(node.get()), "count": node.count()}
 
-    def _op_children(**params: Any) -> Result:
-        _, _, node, err = _find_node(params)
-        if err is not None:
-            return err
-        assert node is not None
-        offset, err = _int_param(params, "offset", 0)
-        if err is not None:
-            return err
-        limit, err = _int_param(params, "limit", -1)
-        if err is not None:
-            return err
+    def _op_children(**params: Any) -> Dict[str, Any]:
+        _, _, node = _find_node(params)
+        offset = _int_param(params, "offset", 0)
+        limit = _int_param(params, "limit", -1)
         inc_val = bool(params.get("value", False))
         inc_meta = bool(params.get("meta", False))
         entries = node.child_entries(offset, limit)
@@ -215,29 +209,23 @@ def _register_service_ops(ops: CommandRegistry) -> None:
                 item["type"] = _var_type_name(ch.get())
                 item["count"] = ch.count()
             items.append(item)
-        return Result.ok({"children": items})
+        return {"children": items}
 
-    def _op_erase(**params: Any) -> Result:
-        root, path, _, err = _find_node(params)
-        if err is not None:
-            return err
-        assert root is not None
+    def _op_erase(**params: Any) -> Dict[str, Any]:
+        root, path, _ = _find_node(params)
         if not path:
-            return Result.fail("cannot erase root", -2)
+            raise VeError("cannot erase root", -2)
         if not root.erase(path):
-            return Result.fail(f"not found: {path}", -3)
-        return Result.ok({"path": path})
+            raise VeError(f"not found: {path}", -3)
+        return {"path": path}
 
-    def _op_reorder(**params: Any) -> Result:
-        root, _, target, err = _find_node(params)
-        if err is not None:
-            return err
-        assert root is not None and target is not None
+    def _op_reorder(**params: Any) -> Dict[str, Any]:
+        root, _, target = _find_node(params)
         has_from = "from" in params and params["from"] is not None
         has_to = "to" in params and params["to"] is not None
         if has_from or has_to:
             if not (has_from and has_to):
-                return Result.fail("both from and to required", -2)
+                raise VeError("both from and to required", -2)
             raw_from = params["from"]
             raw_to = params["to"]
             if (
@@ -246,44 +234,35 @@ def _register_service_ops(ops: CommandRegistry) -> None:
                 or not isinstance(raw_to, int)
                 or isinstance(raw_to, bool)
             ):
-                return Result.fail("from and to must be integers", -2)
+                raise VeError("from and to must be integers", -2)
             sz = target.count()
             frm = raw_from + sz if raw_from < 0 else raw_from
             dst = raw_to + sz if raw_to < 0 else raw_to
             if sz == 0 or frm < 0 or frm >= sz or dst < 0 or dst >= sz:
-                return Result.fail("index out of range", -2)
+                raise VeError("index out of range", -2)
             changed = target.reorder(frm, dst)
         elif "order" in params:
             raw_order = params["order"]
             if not isinstance(raw_order, list) or len(raw_order) == 0:
-                return Result.fail("order must be a non-empty array", -2)
+                raise VeError("order must be a non-empty array", -2)
             for entry in raw_order:
                 if isinstance(entry, bool) or not isinstance(entry, (int, str)):
-                    return Result.fail("order items must be keys or indices", -2)
+                    raise VeError("order items must be keys or indices", -2)
             changed = target.reorder(raw_order)
         else:
-            return Result.fail("from/to or order required", -2)
-        return Result.ok({"path": target.path(root), "changed": changed})
+            raise VeError("from/to or order required", -2)
+        return {"path": target.path(root), "changed": changed}
 
-    def _op_trigger(**params: Any) -> Result:
-        _, _, node, err = _find_node(params)
-        if err is not None:
-            return err
-        assert node is not None
+    def _op_trigger(**params: Any) -> None:
+        _, _, node = _find_node(params)
         node.trigger(DATA_CHANGED)
-        return Result.ok()
 
-    def _op_subscribe(**params: Any) -> Result:
+    def _op_subscribe(**params: Any) -> Any:
         ctx = _active_op_ctx.get()
         if ctx is None or ctx.session is None:
-            return Result.fail("subscribe not supported", -4)
-        root, path, target, err = _find_node(params)
-        if err is not None:
-            return err
-        assert root is not None and target is not None
-        depth, err = _int_param(params, "depth", -1)
-        if err is not None:
-            return err
+            raise VeError("subscribe not supported", -4)
+        root, path, target = _find_node(params)
+        depth = _int_param(params, "depth", -1)
         hub = ctx.hub
         session = ctx.session
         target_path = target.path(root)
@@ -324,14 +303,11 @@ def _register_service_ops(ops: CommandRegistry) -> None:
             ctx.reply_path = target_path
         if params.get("immediate"):
             ctx.has_data = True
-            snap = native_value(target.get()) if depth == 0 else target.to_native(depth, auto_ignore=True)
-            return Result.ok(snap)
-        return Result.ok()
+            return native_value(target.get()) if depth == 0 else target.to_native(depth, auto_ignore=True)
+        return None
 
-    def _op_unsubscribe(**params: Any) -> Result:
-        path, err = _path_param(params)
-        if err is not None:
-            return err
+    def _op_unsubscribe(**params: Any) -> None:
+        path = _path_param(params)
         ctx = _active_op_ctx.get()
         session = ctx.session if ctx is not None else None
         if session is not None:
@@ -341,14 +317,13 @@ def _register_service_ops(ops: CommandRegistry) -> None:
         root = _root()
         target = root if not path else root.find(path)
         if target is None:
-            return Result.fail(f"not found: {path}", -3)
+            raise VeError(f"not found: {path}", -3)
         if session is not None:
             unsub = session.unsubs.pop(target.path(root), None)
             if unsub is not None:
                 unsub()
-        return Result.ok()
 
-    def _op_commands(**_params: Any) -> Result:
+    def _op_commands(**_params: Any) -> Dict[str, Any]:
         ctx = _active_op_ctx.get()
         cmd_reg = ctx.hub._cmd if ctx is not None else None
         cmds = (
@@ -359,16 +334,16 @@ def _register_service_ops(ops: CommandRegistry) -> None:
             if cmd_reg is not None
             else []
         )
-        return Result.ok({"commands": cmds})
+        return {"commands": cmds}
 
-    def _op_describe(**params: Any) -> Result:
+    def _op_describe(**params: Any) -> Dict[str, Any]:
         raw_name = params.get("name", "")
         if raw_name is None:
             raw_name = ""
         if not isinstance(raw_name, str):
-            return Result.fail("name must be a string", -2)
+            raise VeError("name must be a string", -2)
         if not raw_name:
-            return Result.fail("name required", -2)
+            raise VeError("name required", -2)
         ctx = _active_op_ctx.get()
         op_reg = ctx.hub.ops if ctx is not None else ops
         cmd_reg = ctx.hub._cmd if ctx is not None else None
@@ -376,8 +351,8 @@ def _register_service_ops(ops: CommandRegistry) -> None:
         if meta is None and cmd_reg is not None:
             meta = cmd_reg.describe(raw_name)
         if meta is None:
-            return Result.fail(f"not found: {raw_name}", -3)
-        return Result.ok(meta)
+            raise VeError(f"not found: {raw_name}", -3)
+        return meta
 
     _reg_op("get", "Read a single node's value", _op_get)
     _reg_op("set", "Create/write a node's value", _op_set)
@@ -466,10 +441,12 @@ class SyncHub:
         ctx = _OpContext(hub=self, session=session)
         token = _active_op_ctx.set(ctx)
         try:
-            result = await self.ops.run(op, params)
+            val = await self.ops.run(op, params)
+        except Exception as exc:
+            return _error_to_reply(exc)
         finally:
             _active_op_ctx.reset(token)
-        reply = result.to_dict()
+        reply = _value_to_reply(val)
         if ctx.reply_path is not None:
             reply["path"] = ctx.reply_path
         if ctx.has_data and "data" not in reply:
@@ -486,12 +463,9 @@ class SyncHub:
                 return await self._run_op(peer_id, op, params)
             if not isinstance(params, (dict, list)):
                 return {"code": -2, "message": "command params must be an object or array"}
-            result = await self._cmd.run(item["cmd"], params)
-            return result.to_dict()
-        except (TypeError, ValueError, IndexError, OverflowError) as exc:
-            return {"code": -2, "message": str(exc)}
+            return _value_to_reply(await self._cmd.run(item["cmd"], params))
         except Exception as exc:
-            return {"code": -1, "message": str(exc)}
+            return _error_to_reply(exc)
 
     async def _execute_envelope(self, peer_id: Optional[str], msg: Dict[str, Any]) -> Dict[str, Any]:
         req_id = msg.get("id")

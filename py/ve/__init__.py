@@ -1,7 +1,7 @@
 """Pure Python Vein — Data / Asset / Command layering & cross-process sync."""
 
 from .asset import Asset, AssetMountTable, a, asset
-from .command import CommandRegistry, Result, cmd, command, register_builtins, version
+from .command import CommandRegistry, VeError, cmd, command, register_builtins, version
 from .data import (
     COPY_DEFAULT,
     COPY_INSERT,
@@ -111,7 +111,7 @@ __all__ = [
     "CommandRegistry",
     "rpc",
     "NodeClient",
-    "Result",
+    "VeError",
     "CopyFlag",
     "COPY_INSERT",
     "COPY_REMOVE",

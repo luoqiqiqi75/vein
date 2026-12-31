@@ -247,7 +247,7 @@ def test_fastapi_http_and_ws_adapter() -> None:
 
 def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     import asyncio
-    from ve import DATA_ADDED, Asset, Result, a, asset, cmd, d, data, register_builtins, version
+    from ve import DATA_ADDED, Asset, VeError, a, asset, cmd, d, data, register_builtins, version
 
     data.reset()
     cmd.clear()
@@ -285,10 +285,12 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
     assert d("ve/factory/cmd/demo", False) is None
 
     # 2. Concise API surface (no mechanical at_key/at_path/find_key/reserve bloat) + root/parent(level)/cd
-    assert Result.fail("not found", -3).code == -3
-    assert Result.fail("not found", -3).message == "not found"
-    assert Result.fail("bad", -5, {"k": 1}).data == {"k": 1}
-    assert Result.accept("queued", 2).code == 2
+    not_found = VeError("not found", -3)
+    assert isinstance(not_found, RuntimeError)
+    assert not_found.code == -3
+    assert str(not_found) == "not found"
+    bad_err = VeError("bad", -5, {"k": 1})
+    assert bad_err.code == -5 and bad_err.data == {"k": 1}
     nav_shard = Asset.from_native({"a": 10, "b": {"sub": 25}, "c": 30}, "nav")
     assert nav_shard.first().name() == "a"
     assert nav_shard.last().name() == "c"
@@ -415,8 +417,8 @@ def test_ve_system_tree_alignment_encapsulation_and_awaitable_once() -> None:
             ]
         )
     )
-    assert batch_res[0].data == 11
-    assert batch_res[1].data == {"matches": ["cfg/http_port", "cfg/ws_port"], "count": 2}
+    assert batch_res[0] == 11
+    assert batch_res[1] == {"matches": ["cfg/http_port", "cfg/ws_port"], "count": 2}
     cmd.unreg("math.inc")
 
     # 4. Pure longest-prefix mount table (no virtual dirs) & awaitable once()
@@ -629,15 +631,22 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         unsub()
         unsub_phase()
 
-        from ve import Result
+        from ve import VeError
         server_cmd.reg("sum", lambda x, y: x + y)
-        server_cmd.reg("busy", lambda: Result.fail("busy", -9, {"retry": 2}))
+
+        def busy():
+            raise VeError("busy", -9, {"retry": 2})
+
+        server_cmd.reg("busy", busy)
         await client.connect()
         assert client.data().find("runtime/commands/sum") is not None
         assert client_root.find("ve/factory") is None
-        assert (await client.call("sum", [2, 3])).data == 5
+        assert await client.call("sum", [2, 3]) == 5
+        with pytest.raises(VeError, match="busy") as single_failed:
+            await client.call("busy")
+        assert single_failed.value.code == -9 and single_failed.value.data == {"retry": 2}
         assert await client.batch([]) == []
-        with pytest.raises(RuntimeError, match="busy") as failed:
+        with pytest.raises(VeError, match="busy") as failed:
             await client.batch([{"cmd": "sum", "params": [2, 3]}, {"cmd": "busy"}])
         assert failed.value.code == -9 and failed.value.data == {"retry": 2}
         cfg = client.data().at("config")
@@ -1080,8 +1089,8 @@ def test_mounted_node_client_isolation_and_synchub_service_op_factory(monkeypatc
             assert root.find("ve/factory") is None
             assert c1.data().get("runtime/commands/shared.cmd") == "h"
             assert c2.data().get("runtime/commands/shared.cmd") == "h"
-            assert (await c1.call("shared.cmd")).data == {"echo": "from-r1"}
-            assert (await c2.call("shared.cmd")).data == {"echo": "from-r2"}
+            assert await c1.call("shared.cmd") == {"echo": "from-r1"}
+            assert await c2.call("shared.cmd") == {"echo": "from-r2"}
         finally:
             await c1.close()
             await c2.close()
@@ -1091,7 +1100,7 @@ def test_mounted_node_client_isolation_and_synchub_service_op_factory(monkeypatc
         # ve.rpc.mount + ve.rpc.run(mount=...) routes cleanly and rejects after unmount
         await ve.rpc.mount("arm", "ws://r2/ws", reconnect=False)
         try:
-            assert (await ve.rpc.run("shared.cmd", mount="arm")).data == {"echo": "from-r2"}
+            assert await ve.rpc.run("shared.cmd", mount="arm") == {"echo": "from-r2"}
         finally:
             await ve.rpc.unmount("arm")
         with pytest.raises(ConnectionError):
@@ -1198,8 +1207,10 @@ def test_python_rpc_live_subscribe_paths_named_mount_ve_per_tree_client_and_no_b
     from ve import CommandRegistry, NodeClient
     from veservice import AsyncVeClient
 
-    # 1. batch() and DataEvent.origin removed
+    # 1. batch(), Result, and DataEvent.origin removed; VeError exported
     assert not hasattr(ve, "batch")
+    assert not hasattr(ve, "Result")
+    assert hasattr(ve, "VeError")
     seen_ev = []
     n = Data("n")
     n.on_changed(seen_ev.append)
@@ -1301,8 +1312,8 @@ def test_python_rpc_live_subscribe_paths_named_mount_ve_per_tree_client_and_no_b
         await ve.rpc.mount("arm", "ws://srv-b/ws", root_getter=lambda: root_b, reconnect=False)
         try:
             assert "_client" not in root_a.find("ve/service/node/client/arm").to_native()
-            assert (await ve.rpc.run("who", mount="arm", root_getter=lambda: root_a)).data == "A"
-            assert (await ve.rpc.run("who", mount="arm", root_getter=lambda: root_b)).data == "B"
+            assert await ve.rpc.run("who", mount="arm", root_getter=lambda: root_a) == "A"
+            assert await ve.rpc.run("who", mount="arm", root_getter=lambda: root_b) == "B"
         finally:
             await ve.rpc.unmount("arm", root_getter=lambda: root_a)
             await ve.rpc.unmount("arm", root_getter=lambda: root_b)

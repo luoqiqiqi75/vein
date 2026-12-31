@@ -153,10 +153,13 @@ def test_conformance_case(case: dict) -> None:
         elif op == "cmd_expect_keys":
             assert cmd.keys() == step["expected"]
         elif op == "cmd_run":
-            res = asyncio.run(cmd.run(step["name"], step["params"]))
-            assert res.is_success() is step["expect_ok"]
             if step["expect_ok"]:
-                assert res.data["value"] == step["expect_value"]
+                res = asyncio.run(cmd.run(step["name"], step["params"]))
+                assert res["value"] == step["expect_value"]
+            else:
+                with pytest.raises(ve.VeError) as exc:
+                    asyncio.run(cmd.run(step["name"], step["params"]))
+                assert exc.value.code < 0
         elif op == "from_native":
             d(step["path"]).from_native(step["value"])
         elif op == "expect_to_native":
@@ -214,15 +217,17 @@ def test_command_prefix_and_local_registry():
     assert root.find("ve/factory/cmd/a").get() is None
     assert root.find("ve/factory/cmd/a/b") is child
     assert root.find("ve/factory/cmd/a/_instruction") is None
-    assert (asyncio.run(registry.run("a.b"))).data == 1
+    assert asyncio.run(registry.run("a.b")) == 1
     registry.unreg("a.b")
     assert root.find("ve/factory/cmd/a") is None
 
     ve.register_builtins(registry)
     assert registry.keys() == ["search"]
     assert "origin" not in registry.describe("search")
-    assert (asyncio.run(registry.run("search", pattern="a"))).code == 0
-    assert (asyncio.run(registry.run("missing"))).code == -3
+    assert "ve/factory/cmd/search" in asyncio.run(registry.run("search", pattern="a"))["matches"]
+    with pytest.raises(ve.VeError) as exc:
+        asyncio.run(registry.run("missing"))
+    assert exc.value.code == -3
 
 
 def test_lazy_containers_direct_asset_ops_and_strict_keys():
@@ -391,22 +396,29 @@ def test_raw_command_no_child_node_custom_factory_and_builtins():
     meta = registry.describe("raw.echo")
     assert meta["description"] == "Raw echo doc."
     assert meta["input_schema"]["properties"] == {}
-    assert asyncio.run(registry.run("raw.echo", {"x": 3})).data == {"got": {"x": 3}}
-    assert asyncio.run(registry.run("raw.echo", [4, 5])).data == {"got": [4, 5]}
+    assert asyncio.run(registry.run("raw.echo", {"x": 3})) == {"got": {"x": 3}}
+    assert asyncio.run(registry.run("raw.echo", [4, 5])) == {"got": [4, 5]}
 
     # Updating description keeps wrapped raw handler intact
     assert registry.update("raw.echo", desc="Updated raw") is True
     assert registry.describe("raw.echo")["description"] == "Updated raw"
-    assert asyncio.run(registry.run("raw.echo", ok=True)).data == {"got": {"ok": True}}
+    assert asyncio.run(registry.run("raw.echo", ok=True)) == {"got": {"ok": True}}
 
-    # Returning Result.ok() with populated out_d attaches out_d data
-    def raw_res(_ctx, in_d, out_d):
+    # Returning None returns populated out_d; raising VeError propagates code and data
+    def raw_out(_ctx, in_d, out_d):
         out_d.set("v", in_d.get("n"))
-        return ve.Result.ok()
 
-    registry.reg("raw.res", raw_res, raw=True)
-    assert root.find("ve/factory/cmd/raw/res/_raw") is None
-    assert asyncio.run(registry.run("raw.res", {"n": 9})).data == {"v": 9}
+    registry.reg("raw.out", raw_out, raw=True)
+    assert root.find("ve/factory/cmd/raw/out/_raw") is None
+    assert asyncio.run(registry.run("raw.out", {"n": 9})) == {"v": 9}
+
+    def raw_fail(_ctx, _in_d, _out_d):
+        raise ve.VeError("bad raw", -2, {"field": "n"})
+
+    registry.reg("raw.fail", raw_fail, raw=True)
+    with pytest.raises(ve.VeError, match="bad raw") as exc:
+        asyncio.run(registry.run("raw.fail"))
+    assert exc.value.code == -2 and exc.value.data == {"field": "n"}
 
     # Custom factory namespace lives under ve/factory/<name>
     op_reg = ve.CommandRegistry(lambda: root, assets, factory="service/op")
@@ -414,9 +426,9 @@ def test_raw_command_no_child_node_custom_factory_and_builtins():
     op_reg.reg("ping", lambda: "pong", desc="Ping op")
     assert callable(root.get("ve/factory/service/op/ping"))
     assert registry.has("ping") is False
-    assert asyncio.run(op_reg.run("ping")).data == "pong"
+    assert asyncio.run(op_reg.run("ping")) == "pong"
 
     # register_builtins preserves existing local search
     registry.reg("search", lambda **_: "custom-search")
     ve.register_builtins(registry)
-    assert asyncio.run(registry.run("search", pattern="x")).data == "custom-search"
+    assert asyncio.run(registry.run("search", pattern="x")) == "custom-search"

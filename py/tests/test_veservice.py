@@ -123,8 +123,7 @@ def test_service_uses_ve(binary):
                 assert not ve.cmd.has("demo.echo")
                 assert client.data().find("runtime/commands/demo.echo") is not None
                 result = await ve.rpc.run("demo.echo", {"id": 0, "wait": False})
-                assert isinstance(result, ve.Result)
-                assert result.data == {"id": 0, "wait": False}
+                assert result == {"id": 0, "wait": False}
                 await client.pull("demo")
                 counter = ve.d("demo/counter")
                 source = ve.Data("incoming")
