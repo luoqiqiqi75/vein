@@ -192,8 +192,10 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     const bytesBeforeBurst = Number(link.data().get("runtime/bytes_received") ?? 0);
     const burstStart = performance.now();
     const ticks = 20;
+    assert.equal(cmd.has("bench.burst"), false, "Remote commands must not pollute local ve/factory/cmd");
+    assert.ok(d("ve/service/node/client/root/runtime/commands/bench.burst", false));
     for (let tick = 1; tick <= ticks; tick++) {
-      const r = await cmd.run("bench.burst", { count: 50, tick });
+      const r = await ve.rpc.run("bench.burst", { count: 50, tick });
       assert.equal(r.isSuccess(), true);
     }
     await waitUntil(() => d("system/tick").get() === ticks && d("devices/dev_0010/m0").get() === ticks * 100 + 10);
@@ -207,9 +209,9 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
 
     // 3. Subtree add/remove driven by explicit server `d("tasks").trigger()` (Option A)
     await link.subscribe("tasks", { immediate: true });
-    await cmd.run("task.add", { id: "t1", title: "Pick & Place" });
+    await ve.rpc.run("task.add", { id: "t1", title: "Pick & Place" });
     await waitUntil(() => d("tasks/t1/title", false)?.get() === "Pick & Place");
-    await cmd.run("task.remove", { id: "t1" });
+    await ve.rpc.run("task.remove", { id: "t1" });
     await waitUntil(() => d("tasks/t1", false) === null);
 
     // 4. Client -> Server `op: "set"` + flat `batch` with zero echo loop
@@ -237,17 +239,18 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     assert.deepEqual(batchOut, [{ value: 3.25 }, { type: "Null", count: 500 }]);
 
     // 5. Dynamic Command CRUD + `async: true` two-stage execution
-    await cmd.run("cmd.demo_mutate", { action: "reg", name: "dynamic.ping" });
+    await ve.rpc.run("cmd.demo_mutate", { action: "reg", name: "dynamic.ping" });
     await link.commands();
-    assert.equal(cmd.has("dynamic.ping"), true);
-    assert.deepEqual((await cmd.run("dynamic.ping")).data, { v: 1 });
-
-    await cmd.run("cmd.demo_mutate", { action: "update", name: "dynamic.ping" });
-    assert.deepEqual((await cmd.run("dynamic.ping")).data, { v: 2 });
-
-    await cmd.run("cmd.demo_mutate", { action: "unreg", name: "dynamic.ping" });
-    await link.commands();
+    assert.ok(d("ve/service/node/client/root/runtime/commands/dynamic.ping", false));
     assert.equal(cmd.has("dynamic.ping"), false);
+    assert.deepEqual((await ve.rpc.run("dynamic.ping")).data, { v: 1 });
+
+    await ve.rpc.run("cmd.demo_mutate", { action: "update", name: "dynamic.ping" });
+    assert.deepEqual((await ve.rpc.run("dynamic.ping")).data, { v: 2 });
+
+    await ve.rpc.run("cmd.demo_mutate", { action: "unreg", name: "dynamic.ping" });
+    await link.commands();
+    assert.equal(d("ve/service/node/client/root/runtime/commands/dynamic.ping", false), null);
 
     let acceptedCount = 0;
     const asyncRes = await link.call(
@@ -274,16 +277,16 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     );
     await link.unmountRemoteAsset("calib");
 
-    // The HTTP adapter shares the same Data, Result and Command implementation.
+    // The HTTP adapter shares the same Data, Result and NodeClient implementation.
     const httpRoot = new ve.Data("");
-    const registry = new CommandRegistry(() => httpRoot);
     const http = new ve.rpc.NodeClient("http://127.0.0.1:" + port, "", {
-      rootGetter: () => httpRoot, registry,
+      rootGetter: () => httpRoot,
     });
     await http.connect();
     try {
-      assert.ok(registry.has("job.compute"));
-      const result = await registry.run("job.compute", {x: 21});
+      assert.ok(http.data().find("runtime/commands/job.compute"));
+      assert.equal(httpRoot.find("ve/factory"), null);
+      const result = await http.call("job.compute", {x: 21});
       assert.ok(result instanceof ve.Result);
       assert.equal(result.data.result, 42);
       await http.pull("config");
@@ -298,15 +301,15 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     } finally {
       http.close();
     }
-    assert.equal(registry.has("job.compute"), false);
-    assert.equal(cmd.has("job.compute"), true);
+    assert.equal(http.data().find("runtime/commands"), null);
+    assert.ok(d("ve/service/node/client/root/runtime/commands/job.compute", false));
 
     // 7. Verify C++-aligned `ve/service/node/client/...` and `ve/service/node/server/...` subtrees
     assert.equal(d("ve/service/node/client/root/runtime/connected")?.get(), true);
     assert.equal(d("ve/client", false), null);
+    assert.equal(d("ve/factory", false), null);
     assert.ok((d("ve/service/node/client/root/runtime/bytes_received")?.get() ?? 0) > 1000);
     assert.ok((d("ve/service/node/client/root/runtime/events_received")?.get() ?? 0) >= ticks * 2);
-    assert.ok(cmd.describe("bench.burst").origin.startsWith("link:root:"));
 
     const srvVe = await fetch(`http://127.0.0.1:${port}/d/ve/service/node/server`).then((r) => r.json());
     assert.equal(srvVe.http.runtime.listening, true);

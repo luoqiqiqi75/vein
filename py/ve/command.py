@@ -7,11 +7,10 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from .asset import Asset, AssetMountTable, asset as global_asset
-from .data import COPY_STRICT, Data, data as global_data
+from .data import COPY_STRICT, Data, data as global_data, split_path
 
 CMD_SEP = "."
-_CMD_ROOT = "ve/factory/cmd"
-_REMOTE_ROOT = f"{_CMD_ROOT}/_remote"
+_FACTORY_PREFIX = "ve/factory"
 
 
 @dataclass
@@ -192,8 +191,6 @@ def _write_instruction(
 def _command_keys(root: Data, prefix: str = "") -> Iterator[str]:
     for segment, node in root.child_entries():
         name = node.name()
-        if not prefix and name == "_remote":
-            continue
         if name in ("_instruction", "_loop"):
             continue
         if CMD_SEP in segment:
@@ -206,7 +203,25 @@ def _command_keys(root: Data, prefix: str = "") -> Iterator[str]:
 
 
 CommandParams = Union[Dict[str, Any], List[Any]]
-_RemoteRunner = Callable[[str, CommandParams], Awaitable[Result]]
+
+
+def _wrap_raw(fn: Callable[..., Any]) -> Callable[..., Awaitable[Result]]:
+    async def _raw_handler(*args: Any, **kwargs: Any) -> Result:
+        ctx = Data("_ctx")
+        in_d = Data("_in")
+        in_d.from_native(list(args) if args else kwargs)
+        out_d = Data("_out")
+        ret = fn(ctx, in_d, out_d)
+        if inspect.isawaitable(ret):
+            ret = await ret
+        if isinstance(ret, Result):
+            if ret.data is None and (out_d.get() is not None or out_d.count() > 0):
+                ret.data = out_d.to_native()
+            return ret
+        return Result.ok(out_d.to_native() if ret is None else ret)
+
+    _raw_handler.__doc__ = fn.__doc__
+    return _raw_handler
 
 
 class CommandRegistry:
@@ -216,16 +231,19 @@ class CommandRegistry:
         self,
         root_getter: Callable[[], Data] = global_data.root,
         assets: AssetMountTable = global_asset,
+        factory: str = "cmd",
     ) -> None:
         self._root_getter = root_getter
         self._assets = assets
+        norm = "/".join(split_path(factory)) or "cmd"
+        self._root_path = f"{_FACTORY_PREFIX}/{norm}"
 
     def root(self) -> Data:
         return self._root_getter()
 
     def asset_path(self, key: str = "") -> str:
         path = _key_to_path(key)
-        return f"{_CMD_ROOT}/{path}" if path else _CMD_ROOT
+        return f"{self._root_path}/{path}" if path else self._root_path
 
     def mount(self, pack_or_key: Union[Asset, str], pack: Optional[Asset] = None) -> bool:
         if isinstance(pack_or_key, Asset):
@@ -281,16 +299,12 @@ class CommandRegistry:
         raw: bool = False,
     ) -> Any:
         def _attach(func: Callable[..., Any]) -> Callable[..., Any]:
-            node = self.root().at(_CMD_ROOT).at(_key_to_path(key))
+            node = self.root().at(self._root_path).at(_key_to_path(key))
             if callable(node.get()):
                 node.erase("_instruction")
-            if raw:
-                node.set("_raw", True)
-            else:
-                node.erase("_raw")
             desc_text = description if description is not None else desc
             _write_instruction(node, desc_text or None, usage or None, input_schema, output_schema)
-            node.set(func)
+            node.set(_wrap_raw(func) if raw else func)
             return func
 
         return _attach(fn) if fn is not None else _attach
@@ -307,101 +321,62 @@ class CommandRegistry:
         output_schema: Optional[Dict[str, Any]] = None,
         raw: Optional[bool] = None,
     ) -> bool:
-        entry = self._resolve(key, local_only=True)
-        if entry is None:
+        node = self._resolve(key)
+        if node is None:
             if fn is None:
                 return False
             self.reg(key, fn, desc=desc, description=description, usage=usage,
                      input_schema=input_schema, output_schema=output_schema, raw=bool(raw))
             return True
-        node, _ = entry
-        if raw:
-            node.set("_raw", True)
-        elif raw is False:
-            node.erase("_raw")
         desc_text = description if description is not None else desc
         _write_instruction(node, desc_text, usage, input_schema, output_schema)
         if fn is not None:
-            node.set(fn)
+            node.set(_wrap_raw(fn) if raw else fn)
         return True
 
     def unreg(self, key: str) -> bool:
-        entry = self._resolve(key, local_only=True)
-        if entry is None:
+        node = self._resolve(key)
+        if node is None:
             return False
-        node, _ = entry
-        node.erase("_raw")
         node.erase("_instruction")
         node.set(None)
         self._prune(node)
         return True
 
     def _prune(self, node: Data) -> None:
-        root = self.root().find(_CMD_ROOT)
+        root = self.root().find(self._root_path)
         while node is not root and node.empty() and node.get() is None:
             parent = node.parent()
+            if parent is None:
+                break
             parent.take(node)
             node = parent
 
-    def _peer(self, origin: str) -> Data:
-        peers = self.root().at(_REMOTE_ROOT)
-        peer = peers.child(origin)
-        return peer if peer is not None else peers.append(origin)
-
-    def _reg_remote(self, meta: Dict[str, Any], origin: str, runner: _RemoteRunner) -> None:
-        node = self._peer(origin).at(_key_to_path(meta["name"]))
-        node.erase("_instruction")
-        _write_instruction(node, meta.get("description"), meta.get("usage"),
-                           meta.get("input_schema"), meta.get("output_schema"))
-        node.set(runner)
-
-    def _set_remote_fallback(self, origin: str, runner: _RemoteRunner) -> None:
-        self._peer(origin).set(runner)
-
-    def _clear_remote_origin(self, origin: str) -> None:
-        peers = self.root().find(_REMOTE_ROOT)
-        if peers is not None:
-            peers.take(origin)
-
-    def _resolve(self, key: str, local_only: bool = False) -> Optional[Tuple[Data, str]]:
-        root = self.root().find(_CMD_ROOT)
+    def _resolve(self, key: str) -> Optional[Data]:
+        root = self.root().find(self._root_path)
         path = _key_to_path(key)
         if root is None or not path:
             return None
-        peers = root.child("_remote")
-        local = root.find(path)
-        if local is not None and callable(local.get()) and (peers is None or not peers.is_ancestor_of(local)):
-            return local, "local"
-        if not local_only and peers is not None:
-            for peer in peers:
-                node = peer.find(path)
-                if node is not None and callable(node.get()):
-                    return node, peer.name()
-        return None
+        node = root.find(path)
+        return node if node is not None and callable(node.get()) else None
 
-    def _list_meta(self, local_only: bool = False) -> List[Dict[str, Any]]:
-        return [self.describe(key) for key in self.keys(local_only=local_only)]
+    def _list_meta(self) -> List[Dict[str, Any]]:
+        return [self.describe(key) for key in self.keys()]
 
-    def has(self, key: str, local_only: bool = False) -> bool:
-        return self._resolve(key, local_only) is not None
+    def has(self, key: str) -> bool:
+        return self._resolve(key) is not None
 
-    def keys(self, prefix: str = "", local_only: bool = False) -> List[str]:
-        root = self.root().find(_CMD_ROOT)
+    def keys(self, prefix: str = "") -> List[str]:
+        root = self.root().find(self._root_path)
         if root is None:
             return []
-        keys = dict.fromkeys(_command_keys(root))
-        peers = root.child("_remote")
-        if not local_only and peers is not None:
-            for peer in peers:
-                for key in _command_keys(peer):
-                    keys[key] = None
-        return [key for key in keys if key.startswith(prefix)]
+        keys = list(_command_keys(root))
+        return [key for key in keys if key.startswith(prefix)] if prefix else keys
 
-    def describe(self, key: str, local_only: bool = False) -> Optional[Dict[str, Any]]:
-        entry = self._resolve(key, local_only)
-        if entry is None:
+    def describe(self, key: str) -> Optional[Dict[str, Any]]:
+        node = self._resolve(key)
+        if node is None:
             return None
-        node, origin = entry
 
         asset = self._read_asset_instruction(key) or {}
         instruction = node.child("_instruction")
@@ -413,21 +388,17 @@ class CommandRegistry:
         fn = node.get()
         description = field("description")
         if not isinstance(description, str):
-            doc = inspect.getdoc(fn) if origin == "local" else None
+            doc = inspect.getdoc(fn)
             description = doc.splitlines()[0] if doc else ""
         input_schema = field("input_schema")
         if not isinstance(input_schema, dict):
-            if origin == "local" and not node.get("_raw"):
-                input_schema = _infer_input_schema(fn)
-            else:
-                input_schema = {"type": "object", "properties": {}}
+            input_schema = _infer_input_schema(fn)
         output_schema = field("output_schema")
         out = {
             "name": key,
             "description": description,
             "input_schema": input_schema,
             "output_schema": output_schema if isinstance(output_schema, dict) else {"type": "object"},
-            "origin": origin,
         }
         usage = field("usage")
         if isinstance(usage, str) and usage:
@@ -438,45 +409,34 @@ class CommandRegistry:
         return out
 
     def clear(self) -> None:
-        self.root().erase(_CMD_ROOT)
-
-    async def run_local(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
-        return await self._run(key, params, kwargs, local_only=True)
+        self.root().erase(self._root_path)
 
     async def run(self, key: str, params: Optional[CommandParams] = None, **kwargs: Any) -> Result:
-        return await self._run(key, params, kwargs, local_only=False)
-
-    async def _run(
-        self, key: str, params: Optional[CommandParams], kwargs: Dict[str, Any], local_only: bool
-    ) -> Result:
         if isinstance(params, list) and kwargs:
             return Result.fail("cannot mix positional and named params", -2)
         merged = params if isinstance(params, list) else {**(params or {}), **kwargs}
 
-        local = self._resolve(key, local_only=True)
-        if local is not None:
-            return await self._run_local(local[0], merged)
-        result = Result.fail(f"command not found: {key}", -3)
-        if local_only:
-            return result
-
-        peers = self.root().find(_REMOTE_ROOT)
-        if peers is None:
-            return result
-        path = _key_to_path(key)
-        runners = []
-        fallbacks = []
-        for peer in peers:
-            runner = peer.get(path)
-            if callable(runner):
-                runners.append(runner)
-            elif callable(peer.get()):
-                fallbacks.append(peer.get())
-        for runner in runners + fallbacks:
-            result = await runner(key, merged)
-            if result.code != -3:
-                break
-        return result
+        node = self._resolve(key)
+        if node is None:
+            return Result.fail(f"command not found: {key}", -3)
+        fn = node.get()
+        try:
+            if isinstance(merged, list):
+                ret = fn(*merged)
+            elif not merged:
+                ret = fn()
+            else:
+                signature = inspect.signature(fn).parameters
+                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.values()):
+                    merged = {k: v for k, v in merged.items() if k in signature}
+                ret = fn(**merged)
+            if inspect.isawaitable(ret):
+                ret = await ret
+            if isinstance(ret, Result):
+                return ret
+            return Result.ok(ret)
+        except Exception as exc:
+            return Result.fail(str(exc))
 
     async def batch(
         self,
@@ -492,40 +452,6 @@ class CommandRegistry:
                 p = item.get("params", {})
             results.append(await self.run(k, p))
         return results
-
-    async def _run_local(self, node: Data, params: CommandParams) -> Result:
-        fn = node.get()
-        try:
-            if node.get("_raw"):
-                ctx = Data("_ctx")
-                in_d = Data("_in")
-                in_d.from_native(params)
-                out_d = Data("_out")
-                ret = fn(ctx, in_d, out_d)
-                if inspect.isawaitable(ret):
-                    ret = await ret
-                if isinstance(ret, Result):
-                    if ret.data is None and (out_d.get() is not None or out_d.count() > 0):
-                        ret.data = out_d.to_native()
-                    return ret
-                return Result.ok(out_d.to_native() if ret is None else ret)
-
-            if isinstance(params, list):
-                ret = fn(*params)
-            elif not params:
-                ret = fn()
-            else:
-                signature = inspect.signature(fn).parameters
-                if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.values()):
-                    params = {k: v for k, v in params.items() if k in signature}
-                ret = fn(**params)
-            if inspect.isawaitable(ret):
-                ret = await ret
-            if isinstance(ret, Result):
-                return ret
-            return Result.ok(ret)
-        except Exception as exc:
-            return Result.fail(str(exc))
 
 
 class _VersionNamespace:
@@ -553,27 +479,25 @@ cmd = command
 
 def register_builtins(registry: CommandRegistry = command) -> None:
     """Register service commands without replacing existing local handlers."""
-    if registry.has("search", local_only=True):
-        return
-
-    @registry.reg("search", description="Search the data tree")
-    def search(*args: Any, **params: Any) -> Result:
-        if args:
-            return Result.fail("search requires named params", -2)
-        pattern = str(params.get("pattern", ""))
-        root_path = str(params.get("root", ""))
-        base_root = registry.root()
-        start_node = base_root if not root_path else base_root.find(root_path)
-        if start_node is None:
-            return Result.fail(f"not found: {root_path}", -3)
-        try:
-            matches = start_node.search(
-                pattern,
-                mode=str(params.get("mode", "contains")),
-                target=str(params.get("target", "key")),
-                case_sensitive=bool(params.get("case_sensitive", params.get("caseSensitive", False))),
-                top=int(params.get("top", 100)),
-            )
-            return Result.ok({"matches": matches, "count": len(matches)})
-        except ValueError as exc:
-            return Result.fail(str(exc), -2)
+    if not registry.has("search"):
+        @registry.reg("search", description="Search the data tree")
+        def search(*args: Any, **params: Any) -> Result:
+            if args:
+                return Result.fail("search requires named params", -2)
+            pattern = str(params.get("pattern", ""))
+            root_path = str(params.get("root", ""))
+            base_root = registry.root()
+            start_node = base_root if not root_path else base_root.find(root_path)
+            if start_node is None:
+                return Result.fail(f"not found: {root_path}", -3)
+            try:
+                matches = start_node.search(
+                    pattern,
+                    mode=str(params.get("mode", "contains")),
+                    target=str(params.get("target", "key")),
+                    case_sensitive=bool(params.get("case_sensitive", params.get("caseSensitive", False))),
+                    top=int(params.get("top", 100)),
+                )
+                return Result.ok({"matches": matches, "count": len(matches)})
+            except ValueError as exc:
+                return Result.fail(str(exc), -2)

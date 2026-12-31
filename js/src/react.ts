@@ -8,7 +8,7 @@
  */
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
-import { Asset, a, asset } from "./asset.js";
+import { Asset, a } from "./asset.js";
 import { type CommandMeta, _listCommandMeta, cmd } from "./command.js";
 import {
   DATA_ADDED,
@@ -16,6 +16,7 @@ import {
   DATA_REMOVED,
   DATA_REORDERED,
   Data,
+  type DataEvent,
   d,
   splitPath,
 } from "./data.js";
@@ -184,10 +185,94 @@ export function useChildren(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
+const watchLeases = new WeakMap<Data, { count: number; hadWatch: boolean }>();
+
+function watchSubtree(root: Data, depth: number, onEvent: (ev: DataEvent) => void): () => void {
+  const owned = new Set<Data>();
+
+  const acquireNode = (n: Data): void => {
+    if (owned.has(n)) return;
+    owned.add(n);
+    const lease = watchLeases.get(n);
+    if (lease) {
+      lease.count += 1;
+    } else {
+      watchLeases.set(n, { count: 1, hadWatch: n.isWatching() });
+      n.watch(true);
+    }
+  };
+
+  const acquireTree = (n: Data, d: number): void => {
+    acquireNode(n);
+    if (d !== 0) {
+      const next = d < 0 ? -1 : d - 1;
+      for (const ch of n) acquireTree(ch, next);
+    }
+  };
+
+  const releaseNode = (n: Data): void => {
+    if (!owned.delete(n)) return;
+    const lease = watchLeases.get(n);
+    if (!lease) return;
+    lease.count -= 1;
+    if (lease.count <= 0) {
+      watchLeases.delete(n);
+      if (!lease.hadWatch) n.watch(false);
+    }
+  };
+
+  const releaseTree = (n: Data): void => {
+    releaseNode(n);
+    for (const ch of n) releaseTree(ch);
+  };
+
+  acquireTree(root, depth);
+
+  const unsub = root.onActivated((ev) => {
+    if (depth !== 0) {
+      if (ev.signal === DATA_ADDED) {
+        let dist = 1;
+        let p: Data | null = ev.source;
+        while (p && p !== root) {
+          dist++;
+          p = p.parent();
+        }
+        if (p === root && (depth < 0 || dist <= depth)) {
+          const childDepth = depth < 0 ? -1 : depth - dist;
+          const count = ev.overlap > 0 ? ev.overlap + 1 : 1;
+          if (count > 1 && ev.index >= 0) {
+            for (let i = 0; i < count; i++) {
+              const ch = ev.source.child(ev.index + i);
+              if (ch) acquireTree(ch, childDepth);
+            }
+          } else if (ev.value instanceof Data) {
+            acquireTree(ev.value, childDepth);
+          }
+        }
+      } else if (ev.signal === DATA_REMOVED) {
+        if (ev.oldValue instanceof Data) {
+          releaseTree(ev.oldValue);
+        } else if (ev.op === "clear") {
+          for (const n of [...owned]) {
+            if (n !== root && !root.isAncestorOf(n)) releaseNode(n);
+          }
+        }
+      }
+    }
+    onEvent(ev);
+  });
+
+  return () => {
+    unsub();
+    for (const n of [...owned]) releaseNode(n);
+  };
+}
+
 /**
  * Explicitly subscribe to activation on a node (defaults to `depth = 0`, single-node `watch(true)`
  * rather than subtree-wide `watchAll`, avoiding accidental whole-tree watching).
  * Pass a positive `depth` (e.g. `depth = 1`) only when bounded subtree bubbling is intentionally required.
+ * Cleans up React-acquired watch flags on unmount without clobbering sibling hooks or caller-owned watches.
  */
 export function useWatch(target: string | Data | null, depth: number = 0): number {
   const node = useDataTarget(target);
@@ -195,37 +280,14 @@ export function useWatch(target: string | Data | null, depth: number = 0): numbe
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!node) return () => {};
-      if (depth === 0) node.watch(true);
-      else node.watchAll(true, depth);
       const { notify, cancel } = createCoalescedNotify(() => {
         revRef.current += 1;
         onStoreChange();
       });
-      const unsub = node.onActivated((ev) => {
-        if (depth !== 0 && ev.signal === DATA_ADDED) {
-          let dist = 1;
-          let p = ev.source;
-          while (p && p !== node) {
-            dist++;
-            p = p.parent()!;
-          }
-          if (depth < 0 || dist <= depth) {
-            const childDepth = depth < 0 ? -1 : depth - dist;
-            const count = ev.overlap > 0 ? ev.overlap + 1 : 1;
-            if (count > 1 && ev.index >= 0) {
-              for (let i = 0; i < count; i++) {
-                ev.source.child(ev.index + i)?.watchAll(true, childDepth);
-              }
-            } else if (ev.value instanceof Data) {
-              ev.value.watchAll(true, childDepth);
-            }
-          }
-        }
-        notify();
-      });
+      const stopWatch = watchSubtree(node, depth, notify);
       return () => {
         cancel();
-        unsub();
+        stopWatch();
       };
     },
     [node, depth]
@@ -235,71 +297,83 @@ export function useWatch(target: string | Data | null, depth: number = 0): numbe
 }
 
 /**
- * Read-only Asset lookup. Zero per-node subscription overhead;
- * updates ONLY if the mount table mounts/unmounts a shard.
+ * Read-only Asset lookup. Assets are immutable shards with no reactive event bus.
  */
 export function useAsset<T = unknown>(target: string | Asset | null, defaultValue?: T): T {
-  const subscribe = useCallback((onStoreChange: () => void) => {
-    if (typeof target !== "string") return () => {};
-    return asset.onChange(() => onStoreChange());
-  }, [target]);
-  const getSnapshot = useCallback(() => {
-    const node = typeof target === "string" ? a(target) : target;
-    const v = node ? node.get<T>() : null;
-    return (v === null || v === undefined ? defaultValue : v) as T;
-  }, [target, defaultValue]);
-
-  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  const node = typeof target === "string" ? a(target) : target;
+  const v = node ? node.get<T>() : null;
+  return (v === null || v === undefined ? defaultValue : v) as T;
 }
 
 /**
- * Subscribe to the live Command registry (local + remote CRUD).
+ * Subscribe to the live Command registry (`ve/factory/cmd` on the Data tree).
  */
 export function useCommands(prefix: string = ""): CommandMeta[] {
-  const cacheRef = useRef<{ prefix: string; version: number; list: CommandMeta[] }>({
+  const cmdNode = useDataTarget("ve/factory/cmd");
+  const cacheRef = useRef<{
+    node: Data | null;
+    prefix: string;
+    version: number;
+    list: CommandMeta[];
+  }>({
+    node: null,
     prefix: "",
     version: -1,
     list: [],
   });
   const versionRef = useRef(0);
 
-  const subscribe = useCallback((onStoreChange: () => void) => {
-    const { notify, cancel } = createCoalescedNotify(onStoreChange);
-    const unsub = cmd.onChange(() => {
-      versionRef.current += 1;
-      notify();
-    });
-    if (cacheRef.current.version >= 0) {
-      const pfx = cacheRef.current.prefix;
-      const all = _listCommandMeta(cmd);
-      const live = pfx ? all.filter((m) => m.name.startsWith(pfx)) : all;
-      const prev = cacheRef.current.list;
-      if (
-        live.length !== prev.length ||
-        live.some((m, i) => m.name !== prev[i].name || m.description !== prev[i].description || m.origin !== prev[i].origin)
-      ) {
+  const subscribe = useCallback(
+    (onStoreChange: () => void) => {
+      if (!cmdNode) return () => {};
+      const { notify, cancel } = createCoalescedNotify(onStoreChange);
+      const stopWatch = watchSubtree(cmdNode, -1, () => {
         versionRef.current += 1;
-        cacheRef.current = { prefix: pfx, version: versionRef.current, list: live };
-        onStoreChange();
+        notify();
+      });
+      if (cacheRef.current.node === cmdNode && cacheRef.current.version >= 0) {
+        const pfx = cacheRef.current.prefix;
+        const all = _listCommandMeta(cmd);
+        const live = pfx ? all.filter((m) => m.name.startsWith(pfx)) : all;
+        const prev = cacheRef.current.list;
+        if (
+          live.length !== prev.length ||
+          live.some(
+            (m, i) =>
+              m.name !== prev[i].name ||
+              m.description !== prev[i].description ||
+              m.usage !== prev[i].usage
+          )
+        ) {
+          versionRef.current += 1;
+          cacheRef.current = { node: cmdNode, prefix: pfx, version: versionRef.current, list: live };
+          onStoreChange();
+        }
       }
-    }
-    return () => {
-      cancel();
-      unsub();
-    };
-  }, []);
+      return () => {
+        cancel();
+        stopWatch();
+      };
+    },
+    [cmdNode]
+  );
 
   const getSnapshot = useCallback(() => {
-    if (cacheRef.current.prefix !== prefix || cacheRef.current.version !== versionRef.current) {
-      const all = _listCommandMeta(cmd);
+    if (
+      cacheRef.current.node !== cmdNode ||
+      cacheRef.current.prefix !== prefix ||
+      cacheRef.current.version !== versionRef.current
+    ) {
+      const all = cmdNode ? _listCommandMeta(cmd) : [];
       cacheRef.current = {
+        node: cmdNode,
         prefix,
         version: versionRef.current,
         list: prefix ? all.filter((m) => m.name.startsWith(prefix)) : all,
       };
     }
     return cacheRef.current.list;
-  }, [prefix]);
+  }, [cmdNode, prefix]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

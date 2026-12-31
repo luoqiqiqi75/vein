@@ -15,10 +15,10 @@ try {
     console.log(name, "initial tick", ve.d(name + "/system/tick").get());
   }
 
-  // Both servers expose the same command name. Each mount has its own registry.
+  // Both servers expose the same command name. Each mount calls its own connection directly.
   for (const [i, link] of links.entries()) {
     const changed = ve.d(names[i] + "/system/tick").once();
-    const result = await link.registry.run("system.advance");
+    const result = await link.call("system.advance");
     if (!result.isSuccess()) throw new Error(result.message);
     await changed;
   }

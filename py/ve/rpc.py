@@ -17,7 +17,7 @@ import urllib.request
 from veservice import AsyncVeClient
 from veservice.client import _data as unwrap_reply
 from .asset import Asset, AssetMountTable, asset as global_asset
-from .command import CommandParams, CommandRegistry, Result, command as global_command
+from .command import Result
 from .data import (
     COPY_DEFAULT,
     COPY_INSERT,
@@ -89,26 +89,15 @@ class NodeClient:
         timeout_ms: Optional[int] = None,
         root_getter: Callable[[], Data] = global_data.root,
         assets: AssetMountTable = global_asset,
-        registry: Optional[CommandRegistry] = None,
         http_transport: Optional[Any] = None,
     ) -> None:
         self._mount_path = "/".join(split_path(mount_path))
         self._root_getter = root_getter
         self._assets = assets
-        self._cmd = (
-            registry
-            if registry is not None
-            else (
-                CommandRegistry(root_getter=self._mount_node, assets=self._assets)
-                if self._mount_path or root_getter is not global_data.root
-                else global_command
-            )
-        )
-        self.registry = self._cmd
-        self._http_transport = http_transport
         link_key = self._mount_path or "root"
         self._link_path = f"ve/service/node/client/{link_key}"
         self._origin = f"link:{link_key}:{id(self)}"
+        self._http_transport = http_transport
         self.service: Optional[AsyncVeClient] = None
         self._active_url = ""
         self._generation = 0
@@ -272,6 +261,9 @@ class NodeClient:
 
         self._url_unsub = self._config_node().at("url").on_changed(_on_url_change)
 
+    def _clear_remote_commands(self) -> None:
+        self._runtime_node().erase("commands")
+
     async def _switch_url(self) -> None:
         # Several edits can arrive before this task runs. Connect to the latest URL.
         next_url = self.url
@@ -292,7 +284,7 @@ class NodeClient:
                 pass
         if self._closed or generation != self._generation or next_url != self.url:
             return
-        self._cmd._clear_remote_origin(self._origin)
+        self._clear_remote_commands()
         connecting = self._start_connect(auto_reconnect=True)
         generation = self._generation
         try:
@@ -370,7 +362,7 @@ class NodeClient:
             def _on_disconnect(error: Exception) -> None:
                 if gen != self._generation:
                     return
-                self._cmd._clear_remote_origin(self._origin)
+                self._clear_remote_commands()
                 if self._closed:
                     self._set_status("disconnected")
                     return
@@ -395,7 +387,7 @@ class NodeClient:
             except BaseException as exc:
                 await service.close()
                 if gen == self._generation:
-                    self._cmd._clear_remote_origin(self._origin)
+                    self._clear_remote_commands()
                     self._runtime_node().update("last_error", str(exc))
                     if self._status == "connecting" and not (auto_reconnect and self._reconnect_enabled()):
                         self._set_status("failed")
@@ -469,7 +461,7 @@ class NodeClient:
         if self.service is not None:
             await self.service.close()
             self.service = None
-        self._cmd._clear_remote_origin(self._origin)
+        self._clear_remote_commands()
         self._set_status("disconnected")
 
     # --- Asset operations over NodeHttpServer (/a, /asset) ---
@@ -724,16 +716,12 @@ class NodeClient:
             raise RuntimeError(resp.get("message") or "Command discovery failed")
         cmds = (resp.get("data") or {}).get("commands")
         cmd_list = cmds if isinstance(cmds, list) else []
-        self._cmd._clear_remote_origin(self._origin)
-        runner = self._call_remote_cmd
-        self._cmd._set_remote_fallback(self._origin, runner)
-        for item in cmd_list:
-            if isinstance(item, dict) and item.get("name"):
-                self._cmd._reg_remote(
-                    {"name": str(item["name"]), "description": str(item.get("help", ""))},
-                    self._origin,
-                    runner,
-                )
+        node = self._runtime_node().at("commands").reserve(0, 0)
+        with batch(origin=self._origin):
+            node.clear()
+            for item in cmd_list:
+                if isinstance(item, dict) and item.get("name"):
+                    node.append(str(item["name"])).set(str(item.get("help", "")))
         return cmd_list
 
     async def describe(self, name: str) -> Optional[Dict[str, Any]]:
@@ -787,9 +775,6 @@ class NodeClient:
         )
         out = unwrap_reply(resp)
         return out if isinstance(out, list) else []
-
-    async def _call_remote_cmd(self, key: str, params: CommandParams) -> Result:
-        return await self.call(key, params)
 
     async def _request(
         self,
@@ -847,7 +832,6 @@ async def connect(
     reconnect_max_ms: Optional[int] = None,
     max_reconnect_attempts: Optional[int] = None,
     timeout_ms: Optional[int] = None,
-    registry: Optional[CommandRegistry] = None,
     http_transport: Optional[Any] = None,
 ) -> NodeClient:
     return await mount(
@@ -861,7 +845,6 @@ async def connect(
         reconnect_max_ms=reconnect_max_ms,
         max_reconnect_attempts=max_reconnect_attempts,
         timeout_ms=timeout_ms,
-        registry=registry,
         http_transport=http_transport,
     )
 
@@ -878,7 +861,6 @@ async def mount(
     reconnect_max_ms: Optional[int] = None,
     max_reconnect_attempts: Optional[int] = None,
     timeout_ms: Optional[int] = None,
-    registry: Optional[CommandRegistry] = None,
     http_transport: Optional[Any] = None,
 ) -> NodeClient:
     norm = "/".join(split_path(mount_path))
@@ -894,7 +876,6 @@ async def mount(
         reconnect_max_ms=reconnect_max_ms,
         max_reconnect_attempts=max_reconnect_attempts,
         timeout_ms=timeout_ms,
-        registry=registry,
         http_transport=http_transport,
     )
     _links[norm] = link
@@ -911,3 +892,26 @@ async def unmount(mount_path: str = "") -> None:
     link = _links.pop(norm, None)
     if link is not None:
         await link.close()
+
+
+async def run(
+    key: str,
+    params: Any = None,
+    *,
+    mount: str = "",
+    async_exec: bool = False,
+    wait_result: bool = True,
+    on_accepted: Optional[Callable[[], None]] = None,
+    timeout: Optional[float] = None,
+) -> Result:
+    link = _links.get("/".join(split_path(mount)))
+    if link is None:
+        raise ConnectionError("Not connected")
+    return await link.call(
+        key,
+        params,
+        async_exec=async_exec,
+        wait_result=wait_result,
+        on_accepted=on_accepted,
+        timeout=timeout,
+    )

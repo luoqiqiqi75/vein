@@ -16,7 +16,7 @@ Within one factory, the most recent registration at a given path determines the 
   - Different factories can define the same command name independently. The terminal searches `service/repl` before `cmd` and selects the longest matching command in the first factory with a match. Direct `command::create(key)` calls use `cmd`. Node requests use `service/op` for the `op` field and `cmd` for the `cmd` field.
   - Use `command::reg(factory, key, fn)` for a specific factory. The default overload registers in `cmd`. Node operations and terminal commands use separate factories, `service/op` and `service/repl`.
   - `command::instruction(factory, key, out)` loads the mounted instruction, resolves local schema references within its Asset shard, and applies the Data overrides. Help, description, usage and CLI binding read the same definition.
-- **Python and JavaScript** store the local function on `ve/factory/cmd/<path>`. Registries over the same root see the same commands. Replacing or erasing a node changes the next lookup and call. `get()` returns the function in process. Serialized values use `"<callable>"`, matching C++.
+- **Python and JavaScript** store local handlers on `ve/factory/{name}/<path>` (default `ve/factory/cmd/<path>`, and `ve/factory/service/op/<op>` for `SyncHub` protocol operations). Registries over the same root and factory see the same entries. Replacing or erasing a node changes the next lookup and call. `get()` returns the function in process. Serialized values use `"<callable>"`, matching C++.
 - All three servers expose `op: "commands"`, `op: "describe"` and HTTP `GET /cmd/<name>` for discovery. A C++ reader can use `command::withInstruction` to keep the Asset shard alive during a read.
 
 ---
@@ -93,7 +93,7 @@ All three languages share the same `Result` code convention:
 ### Python & JavaScript (`py/ve/command.py`, `js/src/command.ts`)
 
 - Register ordinary sync/async functions (`@ve.cmd.reg("job.compute")` in Python, `ve.cmd.reg("job.compute", fn)` in JS), or pass `raw=True` to receive `(ctx, in_d, out_d)` `Data` nodes directly.
-- Constructing a registry leaves its root untouched. `clear()` erases the entire `ve/factory/cmd` subtree, including built-ins and remote commands. To use `search` locally, call `ve.registerBuiltins(registry)` in JavaScript or `ve.register_builtins(registry)` in Python. Omitting the argument selects `ve.cmd`. An existing local `search` takes priority.
+- Constructing a registry leaves its root untouched. `clear()` erases the entire `ve/factory/cmd` subtree, including built-ins. To use `search` locally, call `ve.registerBuiltins(registry)` in JavaScript or `ve.register_builtins(registry)` in Python. Omitting the argument selects `ve.cmd`. An existing local `search` takes priority.
 - Node and FastAPI register built-ins when they set up the default service. A custom root gets its own registry. If you pass a registry or a Python `SyncHub`, the service uses its existing commands unchanged.
 - Python infers `input_schema` automatically from type annotations and default values.
 - `cmd.batch(items)` runs a sequence of commands and returns `List[Result]` / `Result[]`.
@@ -117,9 +117,9 @@ The [terminal service](entry.md#enabling-a-terminal) uses its own session protoc
 
 Remote clients choose between two layers:
 - **`veservice`** (lightweight protocol client in JS/Python): stateless request/reply, throws native language errors on `code < 0`. Use `send` to inspect the complete envelope.
-- **`ve.rpc` / `NodeClient`** mirrors remote commands, syncs subscribed `Data` subtrees, mounts remote `Asset` shards, and returns a `Result` for command replies. Transport errors and timeouts can still raise exceptions.
+- **`ve.rpc` / `NodeClient`** syncs subscribed `Data` subtrees, mounts remote `Asset` shards, records discovered remote command summaries as plain data under `ve/service/node/client/<key>/runtime/commands`, and invokes remote commands via `link.call(name, params)` or `ve.rpc.run(name, params)` returning a `Result`. Transport errors and timeouts can still raise exceptions.
 
-Each connection owns a branch under `ve/factory/cmd/_remote/<origin>`. Disconnecting removes that branch. The `origin` field in `describe(name)` identifies the active source. JS and Python list local commands first, then append previously unseen names in peer order. Local commands take priority and servers expose only local commands. A root pull or subscription keeps the receiving root’s `ve/` subtree, including on a named mount.
+`ve/factory/cmd` holds local commands only; `NodeClient` never registers remote callables into `ve/factory/` or into a mounted business subtree. Disconnecting clears `ve/service/node/client/<key>/runtime/commands`. A root pull or subscription keeps the receiving root’s `ve/` subtree, including on a named mount.
 
 ### Request behavior
 

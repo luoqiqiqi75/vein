@@ -84,17 +84,21 @@ test("RPC set and push keep local copy flags in sync with the server", async t =
   assert.equal(link.data().get("runtime/connected"), true);
 });
 
-test("RPC directly reuses veservice and mirrors local Node commands, events and binary assets", async t => {
+test("RPC directly reuses veservice and mirrors remote command summaries, events and binary assets", async t => {
   const {server, root, assets} = await fixture(t, {wsPath: "/live"});
   const clientRoot = new ve.Data("");
   const localRegistry = new CommandRegistry(() => clientRoot);
   const mounts = new AssetMountTable();
   const link = new ve.rpc.NodeClient(server.wsUrl, "", {
-    rootGetter: () => clientRoot, registry: localRegistry, assets: mounts, reconnect: false,
+    rootGetter: () => clientRoot, assets: mounts, reconnect: false,
   });
   await link.connect();
   t.after(() => link.close());
   assert.ok(link.service instanceof veservice.VeClient);
+  assert.equal("registry" in link, false);
+  assert.equal(localRegistry.has("advance"), false);
+  assert.equal(clientRoot.find("ve/factory"), null);
+  assert.equal(link.data().get("runtime/commands/advance"), "Advance the clock");
   assert.equal(await link.subscribe("system/tick", {depth: 0}), 0);
   const tick = clientRoot.at("system/tick");
   let accepted = 0;
@@ -102,7 +106,7 @@ test("RPC directly reuses veservice and mirrors local Node commands, events and 
   assert.equal(accepted, 1);
   assert.equal(result.data.tick, 6);
   assert.equal(tick.get(), 6);
-  assert.equal((await localRegistry.run("advance", {n: 9})).data.tick, 9);
+  assert.equal((await link.call("advance", {n: 9})).data.tick, 9);
   assert.equal(tick.get(), 9);
   assert.equal(root.get("system/tick"), 9);
   assert.deepEqual(await link.remoteAssets(), ["catalog"]);
@@ -113,7 +117,7 @@ test("RPC directly reuses veservice and mirrors local Node commands, events and 
   await link.unmountRemoteAsset("new");
   assert.equal(assets.find("new"), null);
 
-  // A second server on the client side must not relay its discovered commands.
+  // A second server on the client side naturally exposes only local ve/factory/cmd commands.
   const second = await serve({rootGetter: () => clientRoot, registry: localRegistry, port: 0});
   t.after(() => second.close());
   const reverse = await veservice.connect(second.httpUrl);
@@ -194,7 +198,9 @@ async def run():
         await link.subscribe("system/tick", depth=0)
         tick = ve.d("system/tick")
         assert tick.get() == 8
-        result = await ve.cmd.run("advance", n=10)
+        assert not ve.cmd.has("advance")
+        assert link.data().get("runtime/commands/advance") == "Advance the clock"
+        result = await ve.rpc.run("advance", {"n": 10})
         assert result.data == {"tick": 10}
         assert tick.get() == 10
         await link.fetch_asset("catalog")
@@ -282,8 +288,11 @@ test("NodeClient tracks HTTP origin, encodes indexed paths and restores subscrip
   for (let i = 0; i < 100 && !link.connected; i++) await delay(10);
   assert.equal(link.connected, true);
   assert.equal(root.get("live/system/tick"), 8);
+  assert.equal(root.find("live/ve"), null);
+  assert.equal(root.find("ve/factory"), null);
+  assert.ok(link.data().find("runtime/commands/sum"));
   assert.equal(await link.fetchData("items/#1/v"), 10);
-  assert.equal((await link.registry.run("sum", [2, 3])).data, 5);
+  assert.equal((await link.call("sum", [2, 3])).data, 5);
   const sum = await fetch(b.server.httpUrl + "/command/sum", {method: "POST", body: "[3,4]"});
   assert.equal((await sum.json()).data, 7);
   assert.deepEqual(await link.batch([]), []);
@@ -317,7 +326,7 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   let sockets = [];
   let failNext = false;
 
-  const makeFactory = (cmdName) => () => {
+  const makeFactory = (cmdName, tag) => () => {
     openedCount++;
     let openCb, msgCb, closeCb;
     const sock = {
@@ -343,7 +352,7 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
         if (m.op === "commands") {
           msgCb?.(JSON.stringify({id: m.id, code: 0, data: {commands: [{name: cmdName, help: "h"}]}}));
         } else {
-          msgCb?.(JSON.stringify({id: m.id, code: 0, data: {echo: cmdName}}));
+          msgCb?.(JSON.stringify({id: m.id, code: 0, data: {echo: tag}}));
         }
       },
     };
@@ -351,17 +360,16 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
     return sock;
   };
 
-  // Multi-endpoint named mounts isolate their own CommandRegistry
+  // Multi-endpoint named mounts stay pure client wrappers without touching ve/factory or <mountPath>/ve
   const c1 = new ve.rpc.NodeClient("ws://r1", "robot1", {
     rootGetter: () => root, reconnect: true, reconnectMs: 15, reconnectMaxMs: 60, maxReconnectAttempts: 2,
-    socketFactory: makeFactory("shared.cmd"),
+    socketFactory: makeFactory("shared.cmd", "from-r1"),
   });
   const c2 = new ve.rpc.NodeClient("ws://r2", "robot2", {
     rootGetter: () => root, reconnect: false,
-    socketFactory: makeFactory("shared.cmd"),
+    socketFactory: makeFactory("shared.cmd", "from-r2"),
   });
-  assert.notEqual(c1.registry, c2.registry);
-  assert.notEqual(c1.registry, ve.cmd);
+  assert.equal("registry" in c1, false);
 
   const phases = [];
   const stateNode = c1.data().at("runtime/state");
@@ -375,8 +383,13 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   assert.equal(root.get("ve/service/node/client/robot1/runtime/state"), "connected");
 
   await c2.connect();
-  assert.equal((await c1.registry.run("shared.cmd")).data.echo, "shared.cmd");
-  assert.equal((await c2.registry.run("shared.cmd")).data.echo, "shared.cmd");
+  assert.equal(root.find("robot1"), null);
+  assert.equal(root.find("robot2"), null);
+  assert.equal(root.find("ve/factory"), null);
+  assert.equal(c1.data().get("runtime/commands/shared.cmd"), "h");
+  assert.equal(c2.data().get("runtime/commands/shared.cmd"), "h");
+  assert.equal((await c1.call("shared.cmd")).data.echo, "from-r1");
+  assert.equal((await c2.call("shared.cmd")).data.echo, "from-r2");
 
   // Drop connection and exhaust maxReconnectAttempts -> transitions reconnecting -> failed
   failNext = true;
@@ -390,14 +403,70 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
 
   c1.close();
   c2.close();
+  assert.equal(c1.data().find("runtime/commands"), null);
+  assert.equal(c2.data().find("runtime/commands"), null);
   assert.equal(stateNode.get(), "disconnected");
+
+  // ve.rpc.mount + ve.rpc.run({ mount }) routes to the named client and rejects after unmount
+  failNext = false;
+  await ve.rpc.mount("arm", "ws://r2", { rootGetter: () => root, reconnect: false, socketFactory: makeFactory("shared.cmd", "from-arm") });
+  try {
+    assert.equal((await ve.rpc.run("shared.cmd", {}, { mount: "arm" })).data.echo, "from-arm");
+  } finally {
+    ve.rpc.unmount("arm");
+  }
+  await assert.rejects(ve.rpc.run("shared.cmd", {}, { mount: "arm" }), /Not connected/);
+});
+
+test("SyncHub registers built-in ops in ve/factory/service/op and dispatches live without hub interference", async () => {
+  const { SyncHub } = await import("../dist/sync.js");
+  const root = new ve.Data("");
+  root.at("sensor/v").set(null);
+
+  const reg1 = new CommandRegistry(() => root);
+  reg1.reg("only.one", () => 1, "One");
+  const hub1 = new SyncHub(() => root, reg1);
+
+  const opNode = root.find("ve/factory/service/op");
+  assert.ok(opNode);
+  assert.deepEqual(hub1.ops.keys(), [
+    "get", "set", "pull", "push", "meta", "children", "erase", "reorder",
+    "trigger", "subscribe", "unsubscribe", "commands", "describe",
+  ]);
+
+  // Live edit on ve/factory/service/op/_instruction reflects immediately in describe
+  root.at("ve/factory/service/op/get/_instruction/description").set("Live op doc");
+  const desc = await hub1.handleMessage({ op: "describe", params: { name: "get" } });
+  assert.equal(desc.code, 0);
+  assert.equal(desc.data.description, "Live op doc");
+
+  // Custom op registered on ve/factory/service/op is live-dispatched and removable
+  hub1.ops.reg("ping", ({ n = 1 }) => ({ pong: n }), "Custom ping");
+  assert.deepEqual(await hub1.handleMessage({ op: "ping", params: { n: 7 } }), { code: 0, data: { pong: 7 } });
+  assert.equal((await hub1.handleMessage({ op: "describe", params: { name: "ping" } })).data.description, "Custom ping");
+  hub1.ops.unreg("ping");
+  assert.equal((await hub1.handleMessage({ op: "ping" })).code, -3);
+
+  // Two SyncHubs sharing one root keep separate command registries and peer sessions
+  const root2 = new ve.Data("");
+  const reg2 = new CommandRegistry(() => root2);
+  reg2.reg("only.two", () => 2, "Two");
+  const hub2 = new SyncHub(() => root, reg2);
+  assert.deepEqual((await hub1.handleMessage({ op: "commands" })).data.commands.map(c => c.name), ["only.one"]);
+  assert.deepEqual((await hub2.handleMessage({ op: "commands" })).data.commands.map(c => c.name), ["only.two"]);
+
+  // subscribe with immediate:true on a null-valued node includes explicit data:null
+  const peer = hub1.open(() => {});
+  const sub = await peer.handle({ op: "subscribe", params: { path: "sensor/v", depth: 0, immediate: true } });
+  assert.deepEqual(sub, { code: 0, data: null });
+  peer.close();
 });
 
 test("NodeClient keeps subscriptions across a missing path and matches canonical notifications", async t => {
   const {root, server} = await fixture(t);
   const local = new ve.Data("");
   const link = new ve.rpc.NodeClient(server.wsUrl, "live", {
-    rootGetter: () => local, registry: new CommandRegistry(() => local), reconnect: false,
+    rootGetter: () => local, reconnect: false,
   });
   await link.connect();
   t.after(() => link.close());

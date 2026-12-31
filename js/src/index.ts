@@ -69,6 +69,7 @@ export {
   type PushOptions,
   type ReorderSpec,
   type RequestOptions,
+  type RpcRunOptions,
   type SocketAdapter,
   type SubscribeOptions,
   type SubscribeTarget,

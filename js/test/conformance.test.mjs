@@ -4,7 +4,6 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { _regRemoteCommand, _setRemoteFallback } from "../dist/command.js";
 import ve, {
   Asset,
   AssetMountTable,
@@ -526,6 +525,9 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   assert.equal("unregRemote" in cmd, false);
   assert.equal("clearRemoteOrigin" in cmd, false);
   assert.equal("list" in cmd, false);
+  assert.equal("onChange" in cmd, false);
+  assert.equal("onChange" in asset, false);
+  assert.equal("runLocal" in cmd, false);
 
   // 4. Idiomatic Promise once() + callback once() + safe async return of Data (not Thenable!)
   const returnedNode = await (async () => node)();
@@ -577,7 +579,7 @@ test("text formats omit JSON container markers and preserve scalar content", () 
   }
 });
 
-test("unregistering a prefix preserves nested commands and remote lookup only retries missing commands", async () => {
+test("unregistering a prefix preserves nested commands and registry stays pure local", async () => {
   const root = new Data();
   const registry = new CommandRegistry(() => root);
   registry.reg("a", () => 0);
@@ -593,27 +595,11 @@ test("unregistering a prefix preserves nested commands and remote lookup only re
   registry.unreg("a.b");
   assert.equal(root.find("ve/factory/cmd/a"), null);
 
-  const calls = [];
-  const first = async (key) => {
-    calls.push("first");
-    return Result.fail("remote", key === "invalid" ? -2 : -3);
-  };
-  _regRemoteCommand(registry, { name: "moved" }, "first", first);
-  _setRemoteFallback(registry, "first", first);
-  _setRemoteFallback(registry, "second", async () => {
-    calls.push("second");
-    return Result.ok(12);
-  });
   ve.registerBuiltins(registry);
-  _regRemoteCommand(registry, { name: "search" }, "first", first);
-  assert.deepEqual(registry.keys("", true), ["search"]);
-  assert.deepEqual(registry.keys(), ["search", "moved"]);
+  assert.deepEqual(registry.keys(), ["search"]);
+  assert.equal("origin" in registry.describe("search"), false);
   assert.equal((await registry.run("search", { pattern: "a" })).code, 0);
-  assert.deepEqual(calls, []);
-  assert.equal((await registry.run("moved")).data, 12);
-  assert.equal((await registry.run("unknown")).data, 12);
-  assert.equal((await registry.run("invalid")).code, -2);
-  assert.deepEqual(calls, ["first", "second", "first", "second", "first"]);
+  assert.equal((await registry.run("missing")).code, -3);
 });
 
 test("MessagePack rejects incomplete values and treats special keys as ordinary data", async () => {
@@ -810,4 +796,46 @@ test("CommandRegistry Asset instruction mount, $ref expansion, Data overlay & un
   registry.reg("robot.move", () => "ok3", "");
   assert.equal(registry.describe("robot.move")?.description, "Static Asset description");
   assert.equal(registry.unmount(), true);
+});
+
+test("raw command adapts at registration without _raw child node and custom factory namespaces stay isolated", async () => {
+  const root = new Data("");
+  const assets = new AssetMountTable();
+  const registry = new CommandRegistry(() => root, assets);
+
+  registry.reg("raw.echo", (_ctx, inD, outD) => {
+    outD.set("got", inD.toNative());
+  }, { raw: true });
+  const rawNode = root.find("ve/factory/cmd/raw/echo");
+  assert.ok(rawNode);
+  assert.equal(rawNode.find("_raw"), null);
+  assert.equal(rawNode.count(), 0);
+  assert.deepEqual((await registry.run("raw.echo", { x: 3 })).data, { got: { x: 3 } });
+  assert.deepEqual((await registry.run("raw.echo", [4, 5])).data, { got: [4, 5] });
+
+  // Updating description preserves wrapped raw handler
+  assert.equal(registry.update("raw.echo", undefined, "Raw echo"), true);
+  assert.equal(registry.describe("raw.echo")?.description, "Raw echo");
+  assert.deepEqual((await registry.run("raw.echo", { ok: true })).data, { got: { ok: true } });
+
+  // Returning explicit Result with outD populated attaches outD data
+  registry.reg("raw.res", (_ctx, inD, outD) => {
+    outD.set("v", inD.get("n"));
+    return Result.ok();
+  }, { raw: true });
+  assert.equal(root.find("ve/factory/cmd/raw/res/_raw"), null);
+  assert.deepEqual((await registry.run("raw.res", { n: 9 })).data, { v: 9 });
+
+  // Custom factory namespace maps cleanly under ve/factory/<name>
+  const opReg = new CommandRegistry(() => root, assets, "service/op");
+  assert.equal(opReg.assetPath("get"), "ve/factory/service/op/get");
+  opReg.reg("ping", () => "pong", "Ping op");
+  assert.equal(typeof root.get("ve/factory/service/op/ping"), "function");
+  assert.equal(registry.has("ping"), false);
+  assert.equal((await opReg.run("ping")).data, "pong");
+
+  // registerBuiltins does not overwrite an existing local search handler
+  registry.reg("search", () => "custom-search");
+  ve.registerBuiltins(registry);
+  assert.equal((await registry.run("search", { pattern: "x" })).data, "custom-search");
 });

@@ -32,7 +32,7 @@ async def main():
 
         stop = tick.on_changed(report)
         try:
-            result = await ve.cmd.run("system.advance")
+            result = await ve.rpc.run("system.advance")
             if not result.is_success():
                 raise RuntimeError(result.message)
             await asyncio.wait_for(changed.wait(), timeout=5)

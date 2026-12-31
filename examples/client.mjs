@@ -20,7 +20,7 @@ try {
   await link.subscribe("system/tick", {depth: 0});
   const tick = ve.d("system/tick");
   const changed = tick.once();
-  const result = await ve.cmd.run("system.advance");
+  const result = await ve.rpc.run("system.advance");
   if (!result.isSuccess()) throw new Error(result.message);
   const event = await changed;
   console.log("tick", event.oldValue, "->", event.value);

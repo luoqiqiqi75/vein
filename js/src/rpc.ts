@@ -8,16 +8,7 @@
  */
 
 import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
-import {
-  type CommandMeta,
-  type _RemoteRunner,
-  CommandRegistry,
-  Result,
-  _clearRemoteOrigin,
-  _regRemoteCommand,
-  _setRemoteFallback,
-  command as globalCommand,
-} from "./command.js";
+import { type CommandMeta, Result } from "./command.js";
 import {
   COPY_DEFAULT,
   COPY_INSERT,
@@ -162,17 +153,17 @@ export interface ConnectOptions {
   socketFactory?: (url: string) => SocketAdapter;
   rootGetter?: () => Data;
   assets?: AssetMountTable;
-  registry?: CommandRegistry;
+}
+
+export interface RpcRunOptions extends AsyncCallOptions {
+  mount?: string;
 }
 
 export class NodeClient {
-  readonly registry: CommandRegistry;
-
   #mountPath: string;
   #socketFactory?: (url: string) => SocketAdapter;
   #rootGetter: () => Data;
   #assets: AssetMountTable;
-  #cmd: CommandRegistry;
   #linkPath: string;
   #origin: string;
   #service?: VeClient;
@@ -192,17 +183,11 @@ export class NodeClient {
     this.#mountPath = normPath(mountPath);
     this.#rootGetter = options.rootGetter ?? globalData.root;
     this.#assets = options.assets ?? globalAsset;
-    this.#cmd =
-      options.registry ??
-      (this.#mountPath || this.#rootGetter !== globalData.root
-        ? new CommandRegistry(() => this.#mountNode(), this.#assets)
-        : globalCommand);
-    this.registry = this.#cmd;
-    this.#socketFactory = options.socketFactory;
-    this.#initialTargets = options.subscribePaths;
     const linkKey = this.#mountPath || "root";
     this.#linkPath = `ve/service/node/client/${linkKey}`;
     this.#origin = `link:${linkKey}:${Math.random().toString(36).slice(2, 8)}`;
+    this.#socketFactory = options.socketFactory;
+    this.#initialTargets = options.subscribePaths;
 
     const cfg = this.#configNode();
     const resolvedUrl = url || cfg.get<string>("url") || "";
@@ -346,6 +331,10 @@ export class NodeClient {
     }
   }
 
+  #clearRemoteCommands(): void {
+    this.#runtimeNode().erase("commands");
+  }
+
   #watchConfigUrl(): void {
     if (this.#urlUnsub) return;
     this.#urlUnsub = this.#configNode().at("url").onChanged((ev) => {
@@ -356,7 +345,7 @@ export class NodeClient {
       const old = this.#service;
       this.#service = undefined;
       old?.close();
-      _clearRemoteOrigin(this.#cmd, this.#origin);
+      this.#clearRemoteCommands();
       this.#setStatus("connecting");
       if (this.#closed) return;
       if (this.#reconnectTimer) {
@@ -461,7 +450,7 @@ export class NodeClient {
       } catch (error) {
         service.close();
         if (gen === this.#generation) {
-          _clearRemoteOrigin(this.#cmd, this.#origin);
+          this.#clearRemoteCommands();
           this.#runtimeNode().update("last_error", String(error));
           if (this.#status === "connecting" && !(autoReconnect && this.#reconnectEnabled())) {
             this.#setStatus("failed");
@@ -471,7 +460,7 @@ export class NodeClient {
       }
       service.onDisconnect = (error) => {
         if (gen !== this.#generation) return;
-        _clearRemoteOrigin(this.#cmd, this.#origin);
+        this.#clearRemoteCommands();
         if (this.#closed) {
           this.#setStatus("disconnected");
           return;
@@ -510,7 +499,7 @@ export class NodeClient {
     this.#subscriptions.clear();
     this.#service?.close();
     this.#service = undefined;
-    _clearRemoteOrigin(this.#cmd, this.#origin);
+    this.#clearRemoteCommands();
     this.#setStatus("disconnected");
   }
 
@@ -765,20 +754,14 @@ export class NodeClient {
     if (resp.code !== 0) throw new Error(String(resp.message ?? "Command discovery failed"));
     const data = resp.data as { commands?: Array<{ name: string; help?: string }> } | undefined;
     const list = Array.isArray(data?.commands) ? data.commands : [];
-    _clearRemoteOrigin(this.#cmd, this.#origin);
-    const runner: _RemoteRunner = (key, params) => this.call(key, params);
-    _setRemoteFallback(this.#cmd, this.#origin, runner);
-    for (const item of list) {
-      if (!item?.name) continue;
-      const meta: CommandMeta = {
-        name: item.name,
-        description: item.help ?? "",
-        input_schema: { type: "object", properties: {} },
-        output_schema: { type: "object" },
-        origin: this.#origin,
-      };
-      _regRemoteCommand(this.#cmd, meta, this.#origin, runner);
-    }
+    const cmds = this.#runtimeNode().at("commands").reserve(0, 0);
+    batch(() => {
+      cmds.clear();
+      for (const item of list) {
+        if (!item?.name) continue;
+        cmds.append(item.name).set(item.help ?? "");
+      }
+    }, this.#origin);
     return list.map((c) => ({ name: c.name, help: c.help ?? "" }));
   }
 
@@ -882,4 +865,15 @@ export function unmount(mountPath: string = ""): void {
     client.close();
     activeClients.delete(norm);
   }
+}
+
+export function run<T = unknown>(
+  key: string,
+  params: unknown = {},
+  options: RpcRunOptions = {}
+): Promise<Result<T>> {
+  const { mount: mountPath = "", ...callOpts } = options;
+  const client = activeClients.get(normPath(mountPath));
+  if (!client) return Promise.reject(new Error("Not connected"));
+  return client.call<T>(key, params, callOpts);
 }

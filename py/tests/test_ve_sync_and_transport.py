@@ -555,14 +555,12 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
             return item
 
     client_root = Data("")
-    client_cmd = CommandRegistry(root_getter=lambda: client_root)
 
     async def _run() -> None:
         client = NodeClient(
             "ws://fake/ws",
             reconnect=False,
             root_getter=lambda: client_root,
-            registry=client_cmd,
         )
         states = []
         phases = []
@@ -635,7 +633,9 @@ def test_python_node_client_typed_returns_and_get_default(monkeypatch) -> None:
         server_cmd.reg("sum", lambda x, y: x + y)
         server_cmd.reg("busy", lambda: Result.fail("busy", -9, {"retry": 2}))
         await client.connect()
-        assert (await client.registry.run("sum", [2, 3])).data == 5
+        assert client.data().find("runtime/commands/sum") is not None
+        assert client_root.find("ve/factory") is None
+        assert (await client.call("sum", [2, 3])).data == 5
         assert await client.batch([]) == []
         with pytest.raises(RuntimeError, match="busy") as failed:
             await client.batch([{"cmd": "sum", "params": [2, 3]}, {"cmd": "busy"}])
@@ -791,28 +791,13 @@ def test_batch_contextvar_cross_thread_subscribe_and_local_only_isolation() -> N
         assert ev == {"event": "data.changed", "path": "sensor/val", "data": 42}
         hub.on_disconnect("p1")
 
-        # 3. SyncHub only exposes/executes local commands (never forwards remote mirrored commands)
+        # 3. SyncHub exposes/executes commands from its local CommandRegistry only
         registry.reg("local.ping", lambda: {"ok": True}, desc="Local ping")
-        remote_calls = []
-
-        async def remote_runner(key: str, params: dict) -> Result:
-            remote_calls.append((key, params))
-            return Result.ok({"relayed": True})
-
-        registry._reg_remote({"name": "remote.only", "description": "Remote"}, "link:peer", remote_runner)
-        registry._set_remote_fallback("link:peer", remote_runner)
-
-        assert registry.has("remote.only") is True
-        assert registry.has("remote.only", local_only=True) is False
-        assert (await registry.run_local("remote.only")).code == -3
-
         cmds_rep = await hub.handle_message(None, {"op": "commands"})
         assert [c["name"] for c in cmds_rep["data"]["commands"]] == ["local.ping"]
-        assert (await hub.handle_message(None, {"op": "describe", "params": {"name": "remote.only"}}))["code"] == -3
-        assert (await hub.handle_message(None, {"cmd": "remote.only"}))["code"] == -3
-        assert (await hub.handle_message(None, {"cmd": "unknown.fallback"}))["code"] == -3
+        assert (await hub.handle_message(None, {"op": "describe", "params": {"name": "unknown.cmd"}}))["code"] == -3
+        assert (await hub.handle_message(None, {"cmd": "unknown.cmd"}))["code"] == -3
         assert (await hub.handle_message(None, {"cmd": "local.ping"})) == {"code": 0, "data": {"ok": True}}
-        assert remote_calls == []
 
     asyncio.run(_run())
 
@@ -862,7 +847,7 @@ def test_subscription_alias_and_restore(monkeypatch):
             return ws
 
         monkeypatch.setattr(AsyncVeClient, "_open_socket", connect)
-        client = NodeClient("ws://example", root_getter=lambda: local, registry=CommandRegistry(lambda: local),
+        client = NodeClient("ws://example", root_getter=lambda: local,
                             reconnect_ms=10, max_reconnect_attempts=5)
         await client.connect()
         try:
@@ -1054,3 +1039,117 @@ def test_regression_sync_global_root_vebn_empty_xml_bool_and_invalid_path():
         resp = client.put("/data/brand/new/a%23bad", json=1)
         assert resp.status_code == 400
     assert r.find("brand") is None
+
+
+def test_mounted_node_client_isolation_and_synchub_service_op_factory(monkeypatch):
+    import asyncio
+    import json
+    from ve import CommandRegistry, NodeClient
+    from veservice import AsyncVeClient
+
+    async def run():
+        # 1. Mounted NodeClients stay pure client wrappers without touching ve/factory or <mountPath>/ve
+        import ve
+        root = Data("")
+
+        class MockSocket:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+                self.queue: asyncio.Queue = asyncio.Queue()
+
+            async def send(self, text: str) -> None:
+                msg = json.loads(text)
+                if msg.get("op") == "commands":
+                    reply = {"id": msg["id"], "code": 0, "data": {"commands": [{"name": "shared.cmd", "help": "h"}]}}
+                else:
+                    reply = {"id": msg["id"], "code": 0, "data": {"echo": self.tag}}
+                await self.queue.put(json.dumps(reply))
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                item = await self.queue.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+            async def close(self) -> None:
+                await self.queue.put(None)
+
+        async def open_socket(self, url: str):
+            return MockSocket("from-r1" if "r1" in url else "from-r2")
+
+        monkeypatch.setattr(AsyncVeClient, "_open_socket", open_socket)
+        c1 = NodeClient("ws://r1/ws", "robot1", root_getter=lambda: root, reconnect=False)
+        c2 = NodeClient("ws://r2/ws", "robot2", root_getter=lambda: root, reconnect=False)
+        assert not hasattr(c1, "registry")
+        await c1.connect()
+        await c2.connect()
+        try:
+            assert root.find("robot1") is None
+            assert root.find("robot2") is None
+            assert root.find("ve/factory") is None
+            assert c1.data().get("runtime/commands/shared.cmd") == "h"
+            assert c2.data().get("runtime/commands/shared.cmd") == "h"
+            assert (await c1.call("shared.cmd")).data == {"echo": "from-r1"}
+            assert (await c2.call("shared.cmd")).data == {"echo": "from-r2"}
+        finally:
+            await c1.close()
+            await c2.close()
+        assert c1.data().find("runtime/commands") is None
+        assert c2.data().find("runtime/commands") is None
+
+        # ve.rpc.mount + ve.rpc.run(mount=...) routes cleanly and rejects after unmount
+        await ve.rpc.mount("arm", "ws://r2/ws", reconnect=False)
+        try:
+            assert (await ve.rpc.run("shared.cmd", mount="arm")).data == {"echo": "from-r2"}
+        finally:
+            await ve.rpc.unmount("arm")
+        with pytest.raises(ConnectionError):
+            await ve.rpc.run("shared.cmd", mount="arm")
+
+        # 2. SyncHub registers built-in ops in ve/factory/service/op and dispatches live
+        srv_root = Data("")
+        srv_root.at("sensor/v").set(None)
+        reg1 = CommandRegistry(lambda: srv_root)
+        reg1.reg("only.one", lambda: 1, desc="One")
+        hub1 = SyncHub(root_getter=lambda: srv_root, registry=reg1)
+
+        assert srv_root.find("ve/factory/service/op") is not None
+        assert hub1.ops.keys() == [
+            "get", "set", "pull", "push", "meta", "children", "erase", "reorder",
+            "trigger", "subscribe", "unsubscribe", "commands", "describe",
+        ]
+
+        srv_root.at("ve/factory/service/op/get/_instruction/description").set("Live py op doc")
+        desc = await hub1.handle_message(None, {"op": "describe", "params": {"name": "get"}})
+        assert desc["code"] == 0 and desc["data"]["description"] == "Live py op doc"
+
+        hub1.ops.reg("ping", lambda n=1: {"pong": n}, desc="Custom ping")
+        assert await hub1.handle_message(None, {"op": "ping", "params": {"n": 7}}) == {"code": 0, "data": {"pong": 7}}
+        assert (await hub1.handle_message(None, {"op": "describe", "params": {"name": "ping"}}))["data"]["description"] == "Custom ping"
+        hub1.ops.unreg("ping")
+        assert (await hub1.handle_message(None, {"op": "ping"}))["code"] == -3
+
+        # Two SyncHubs on one root keep independent registries and peer sessions
+        root2 = Data("")
+        reg2 = CommandRegistry(lambda: root2)
+        reg2.reg("only.two", lambda: 2, desc="Two")
+        hub2 = SyncHub(root_getter=lambda: srv_root, registry=reg2)
+        assert [c["name"] for c in (await hub1.handle_message(None, {"op": "commands"}))["data"]["commands"]] == ["only.one"]
+        assert [c["name"] for c in (await hub2.handle_message(None, {"op": "commands"}))["data"]["commands"]] == ["only.two"]
+
+        # subscribe with immediate=True on a None-valued node keeps explicit data=None
+        class Peer:
+            peer_id = "p-null"
+
+            async def send_json(self, _payload):
+                pass
+
+        await hub1.on_connect(Peer())
+        sub = await hub1.handle_message("p-null", {"op": "subscribe", "params": {"path": "sensor/v", "depth": 0, "immediate": True}})
+        assert sub == {"code": 0, "data": None}
+        hub1.on_disconnect("p-null")
+
+    asyncio.run(run())

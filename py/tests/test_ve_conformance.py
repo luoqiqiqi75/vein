@@ -200,9 +200,11 @@ def test_text_formats_omit_container_markers_and_preserve_scalars():
         assert "item" in text and "0" in text
         assert "{}" not in text and "[]" not in text
 
-def test_command_prefix_and_remote_lookup():
+def test_command_prefix_and_local_registry():
     root = ve.Data()
     registry = ve.CommandRegistry(lambda: root)
+    assert not hasattr(registry, "run_local")
+    assert not hasattr(registry, "_reg_remote")
     registry.reg("a", lambda: 0)
     registry.reg("a.b", lambda: 1)
     child = root.find("ve/factory/cmd/a/b")
@@ -216,29 +218,11 @@ def test_command_prefix_and_remote_lookup():
     registry.unreg("a.b")
     assert root.find("ve/factory/cmd/a") is None
 
-    calls = []
-
-    async def first(key, params):
-        calls.append("first")
-        return ve.Result.fail("remote", -2 if key == "invalid" else -3)
-
-    async def second(key, params):
-        calls.append("second")
-        return ve.Result.ok(12)
-
-    registry._reg_remote({"name": "moved"}, "first", first)
-    registry._set_remote_fallback("first", first)
-    registry._set_remote_fallback("second", second)
     ve.register_builtins(registry)
-    registry._reg_remote({"name": "search"}, "first", first)
-    assert registry.keys(local_only=True) == ["search"]
-    assert registry.keys() == ["search", "moved"]
+    assert registry.keys() == ["search"]
+    assert "origin" not in registry.describe("search")
     assert (asyncio.run(registry.run("search", pattern="a"))).code == 0
-    assert not calls
-    assert (asyncio.run(registry.run("moved"))).data == 12
-    assert (asyncio.run(registry.run("unknown"))).data == 12
-    assert (asyncio.run(registry.run("invalid"))).code == -2
-    assert calls == ["first", "second", "first", "second", "first"]
+    assert (asyncio.run(registry.run("missing"))).code == -3
 
 
 def test_lazy_containers_direct_asset_ops_and_strict_keys():
@@ -388,3 +372,51 @@ def test_command_asset_instruction_overlay_and_unreg_isolation():
     registry.reg("robot.move", lambda x=0: x, desc="")
     assert registry.describe("robot.move")["description"] == "Static Asset description"
     assert registry.unmount() is True
+
+
+def test_raw_command_no_child_node_custom_factory_and_builtins():
+    root = ve.Data("")
+    assets = ve.AssetMountTable()
+    registry = ve.CommandRegistry(lambda: root, assets)
+
+    def raw_echo(_ctx, in_d, out_d):
+        """Raw echo doc."""
+        out_d.set("got", in_d.to_native())
+
+    registry.reg("raw.echo", raw_echo, raw=True)
+    raw_node = root.find("ve/factory/cmd/raw/echo")
+    assert raw_node is not None
+    assert raw_node.find("_raw") is None
+    assert raw_node.count() == 0
+    meta = registry.describe("raw.echo")
+    assert meta["description"] == "Raw echo doc."
+    assert meta["input_schema"]["properties"] == {}
+    assert asyncio.run(registry.run("raw.echo", {"x": 3})).data == {"got": {"x": 3}}
+    assert asyncio.run(registry.run("raw.echo", [4, 5])).data == {"got": [4, 5]}
+
+    # Updating description keeps wrapped raw handler intact
+    assert registry.update("raw.echo", desc="Updated raw") is True
+    assert registry.describe("raw.echo")["description"] == "Updated raw"
+    assert asyncio.run(registry.run("raw.echo", ok=True)).data == {"got": {"ok": True}}
+
+    # Returning Result.ok() with populated out_d attaches out_d data
+    def raw_res(_ctx, in_d, out_d):
+        out_d.set("v", in_d.get("n"))
+        return ve.Result.ok()
+
+    registry.reg("raw.res", raw_res, raw=True)
+    assert root.find("ve/factory/cmd/raw/res/_raw") is None
+    assert asyncio.run(registry.run("raw.res", {"n": 9})).data == {"v": 9}
+
+    # Custom factory namespace lives under ve/factory/<name>
+    op_reg = ve.CommandRegistry(lambda: root, assets, factory="service/op")
+    assert op_reg.asset_path("get") == "ve/factory/service/op/get"
+    op_reg.reg("ping", lambda: "pong", desc="Ping op")
+    assert callable(root.get("ve/factory/service/op/ping"))
+    assert registry.has("ping") is False
+    assert asyncio.run(op_reg.run("ping")).data == "pong"
+
+    # register_builtins preserves existing local search
+    registry.reg("search", lambda **_: "custom-search")
+    ve.register_builtins(registry)
+    assert asyncio.run(registry.run("search", pattern="x")).data == "custom-search"

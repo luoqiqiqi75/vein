@@ -1,9 +1,8 @@
 import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
-import { COPY_STRICT, Data, data as globalData, type Unsub } from "./data.js";
+import { COPY_STRICT, Data, data as globalData, splitPath } from "./data.js";
 
 export const CMD_SEP = ".";
-const CMD_ROOT = "ve/factory/cmd";
-const REMOTE_ROOT = `${CMD_ROOT}/_remote`;
+const FACTORY_PREFIX = "ve/factory";
 
 export class Result<T = unknown> {
   static readonly SUCCESS = 0;
@@ -62,7 +61,6 @@ export interface CommandMeta {
   usage?: string;
   input_schema: Record<string, unknown>;
   output_schema: Record<string, unknown>;
-  origin: string;
   definitions?: Record<string, unknown>;
 }
 
@@ -83,21 +81,7 @@ export type BatchCommandItem =
   | [cmd: string, params?: CommandParams];
 
 /** @internal */
-export type _RemoteRunner = (key: string, params: CommandParams) => Promise<Result>;
-
-/** @internal */
-export let _regRemoteCommand!: (
-  reg: CommandRegistry,
-  meta: CommandMeta,
-  origin: string,
-  runner: _RemoteRunner
-) => void;
-/** @internal */
-export let _clearRemoteOrigin!: (reg: CommandRegistry, origin: string) => void;
-/** @internal */
-export let _setRemoteFallback!: (reg: CommandRegistry, origin: string, runner: _RemoteRunner) => void;
-/** @internal */
-export let _listCommandMeta!: (reg: CommandRegistry, localOnly?: boolean) => CommandMeta[];
+export let _listCommandMeta!: (reg: CommandRegistry) => CommandMeta[];
 
 function keyToPath(key: string): string {
   return key
@@ -171,7 +155,6 @@ function writeInstruction(node: Data, opts: CommandRegOptions): void {
 function* commandKeys(root: Data, prefix = ""): IterableIterator<string> {
   for (const { key: segment, data: node } of root.childEntries()) {
     const name = node.name();
-    if (!prefix && name === "_remote") continue;
     if (name === "_instruction" || name === "_loop") continue;
     if (segment.includes(CMD_SEP)) continue;
     const key = prefix + segment;
@@ -180,24 +163,41 @@ function* commandKeys(root: Data, prefix = ""): IterableIterator<string> {
   }
 }
 
+function wrapRawHandler(fn: RawCommandHandler): CommandHandler<CommandParams> {
+  return async (params: CommandParams) => {
+    const ctx = new Data("_ctx");
+    const inD = new Data("_in");
+    inD.fromNative(params);
+    const outD = new Data("_out");
+    const ret = await fn(ctx, inD, outD);
+    if (ret instanceof Result) {
+      if (ret.data === null && (outD.get() !== null || outD.count() > 0)) {
+        ret.data = outD.toNative();
+      }
+      return ret;
+    }
+    return ret === undefined ? outD.toNative() : ret;
+  };
+}
+
 export class CommandRegistry {
   #rootGetter: () => Data;
   #assets: AssetMountTable;
-  #listeners: Array<(op: "reg" | "update" | "unreg", name: string, meta?: CommandMeta) => void> = [];
+  #rootPath: string;
 
   static {
-    _regRemoteCommand = (reg, meta, origin, runner) => reg.#regRemote(meta, origin, runner);
-    _clearRemoteOrigin = (reg, origin) => reg.#clearRemoteOrigin(origin);
-    _setRemoteFallback = (reg, origin, runner) => reg.#peer(origin).set(runner);
-    _listCommandMeta = (reg, localOnly = false) => reg.#listMeta(localOnly);
+    _listCommandMeta = (reg) => reg.#listMeta();
   }
 
   constructor(
     rootGetter: () => Data = globalData.root,
-    assets: AssetMountTable = globalAsset
+    assets: AssetMountTable = globalAsset,
+    factory: string = "cmd"
   ) {
     this.#rootGetter = rootGetter;
     this.#assets = assets;
+    const norm = splitPath(factory).join("/") || "cmd";
+    this.#rootPath = `${FACTORY_PREFIX}/${norm}`;
   }
 
   root(): Data {
@@ -206,7 +206,7 @@ export class CommandRegistry {
 
   assetPath(key = ""): string {
     const path = keyToPath(key);
-    return path ? `${CMD_ROOT}/${path}` : CMD_ROOT;
+    return path ? `${this.#rootPath}/${path}` : this.#rootPath;
   }
 
   mount(pack: Asset): boolean;
@@ -252,20 +252,6 @@ export class CommandRegistry {
     return out;
   }
 
-  #notify(op: "reg" | "update" | "unreg", name: string): void {
-    if (!this.#listeners.length) return;
-    const meta = op === "unreg" ? undefined : this.describe(name) ?? undefined;
-    for (const fn of [...this.#listeners]) fn(op, name, meta);
-  }
-
-  onChange(fn: (op: "reg" | "update" | "unreg", name: string, meta?: CommandMeta) => void): Unsub {
-    this.#listeners.push(fn);
-    return () => {
-      const idx = this.#listeners.indexOf(fn);
-      if (idx >= 0) this.#listeners.splice(idx, 1);
-    };
-  }
-
   // --- CRUD ---
 
   reg<P = Record<string, any>>(
@@ -280,19 +266,15 @@ export class CommandRegistry {
     opts?: CommandRegOptions | string
   ): this {
     const options: CommandRegOptions = typeof opts === "string" ? { description: opts } : (opts ?? {});
-    const node = this.root().at(CMD_ROOT).at(keyToPath(key));
-    const existed = typeof node.get() === "function";
-    if (existed) node.erase("_instruction");
-    if (options.raw) node.set("_raw", true);
-    else node.erase("_raw");
+    const node = this.root().at(this.#rootPath).at(keyToPath(key));
+    if (typeof node.get() === "function") node.erase("_instruction");
     writeInstruction(node, {
       description: (options.description ?? options.desc) || undefined,
       usage: options.usage || undefined,
       input_schema: options.input_schema,
       output_schema: options.output_schema,
     });
-    node.set(fn);
-    this.#notify(existed ? "update" : "reg", key);
+    node.set(options.raw ? wrapRawHandler(fn as RawCommandHandler) : fn);
     return this;
   }
 
@@ -301,104 +283,63 @@ export class CommandRegistry {
     fn?: CommandHandler<P> | RawCommandHandler,
     opts: CommandRegOptions | string = {}
   ): boolean {
-    const node = this.#resolve(key, true)?.node;
+    const node = this.#resolve(key);
     if (!node) {
       if (!fn) return false;
       this.reg(key, fn as CommandHandler<P>, opts as Omit<CommandRegOptions, "raw"> | string);
       return true;
     }
     const options: CommandRegOptions = typeof opts === "string" ? { description: opts } : opts;
-    if (options.raw) node.set("_raw", true);
-    else if (options.raw === false) node.erase("_raw");
     writeInstruction(node, options);
-    if (fn) node.set(fn);
-    this.#notify("update", key);
+    if (fn) node.set(options.raw ? wrapRawHandler(fn as RawCommandHandler) : fn);
     return true;
   }
 
   unreg(key: string): boolean {
-    const node = this.#resolve(key, true)?.node;
+    const node = this.#resolve(key);
     if (!node) return false;
-    node.erase("_raw");
     node.erase("_instruction");
     node.set(null);
     this.#prune(node);
-    this.#notify("unreg", key);
     return true;
   }
 
   #prune(node: Data): void {
-    const root = this.root().find(CMD_ROOT);
+    const root = this.root().find(this.#rootPath);
     while (node !== root && node.empty() && node.get() === null) {
-      const parent = node.parent()!;
+      const parent = node.parent();
+      if (!parent) break;
       parent.take(node);
       node = parent;
     }
   }
 
-  #peer(origin: string): Data {
-    const peers = this.root().at(REMOTE_ROOT);
-    return peers.child(origin) ?? peers.append(origin);
-  }
-
-  #regRemote(meta: CommandMeta, origin: string, runner: _RemoteRunner): void {
-    const node = this.#peer(origin).at(keyToPath(meta.name));
-    const existed = typeof node.get() === "function";
-    node.erase("_instruction");
-    writeInstruction(node, meta);
-    node.set(runner);
-    this.#notify(existed ? "update" : "reg", meta.name);
-  }
-
-  #clearRemoteOrigin(origin: string): void {
-    const peer = this.root().find(REMOTE_ROOT)?.take(origin);
-    if (peer && this.#listeners.length) {
-      for (const key of commandKeys(peer)) this.#notify("unreg", key);
-    }
-  }
-
-  #resolve(key: string, localOnly = false): { node: Data; origin: string } | null {
-    const root = this.root().find(CMD_ROOT);
+  #resolve(key: string): Data | null {
+    const root = this.root().find(this.#rootPath);
     const path = keyToPath(key);
     if (!root || !path) return null;
-    const peers = root.child("_remote");
-    const local = root.find(path);
-    if (local && typeof local.get() === "function" && !peers?.isAncestorOf(local)) {
-      return { node: local, origin: "local" };
-    }
-    if (!localOnly && peers) {
-      for (const peer of peers) {
-        const node = peer.find(path);
-        if (node && typeof node.get() === "function") return { node, origin: peer.name() };
-      }
-    }
-    return null;
+    const node = root.find(path);
+    return node && typeof node.get() === "function" ? node : null;
   }
 
-  #listMeta(localOnly: boolean = false): CommandMeta[] {
-    return this.keys("", localOnly).map(key => this.describe(key)!);
+  #listMeta(): CommandMeta[] {
+    return this.keys().map(key => this.describe(key)!);
   }
 
-  has(key: string, localOnly = false): boolean {
-    return this.#resolve(key, localOnly) !== null;
+  has(key: string): boolean {
+    return this.#resolve(key) !== null;
   }
 
-  keys(prefix: string = "", localOnly: boolean = false): string[] {
-    const root = this.root().find(CMD_ROOT);
+  keys(prefix: string = ""): string[] {
+    const root = this.root().find(this.#rootPath);
     if (!root) return [];
-    const keys = new Set(commandKeys(root));
-    if (!localOnly) {
-      for (const peer of root.child("_remote") ?? []) {
-        for (const key of commandKeys(peer)) keys.add(key);
-      }
-    }
-    return [...keys].filter(key => key.startsWith(prefix));
+    const out = [...commandKeys(root)];
+    return prefix ? out.filter(key => key.startsWith(prefix)) : out;
   }
 
   describe(key: string): CommandMeta | null {
-    const entry = this.#resolve(key);
-    if (!entry) return null;
-    const { node, origin } = entry;
+    const node = this.#resolve(key);
+    if (!node) return null;
 
     const asset = this.#readAssetInstruction(key);
     const instruction = node.child("_instruction");
@@ -414,38 +355,25 @@ export class CommandRegistry {
       input_schema: isPlainObject(input) ? input : { type: "object", properties: {} },
       output_schema: isPlainObject(output) ? output : { type: "object" },
       ...(isPlainObject(definitions) ? { definitions } : {}),
-      origin,
     };
   }
 
   clear(): void {
-    this.root().erase(CMD_ROOT);
-  }
-
-  async runLocal<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
-    const entry = this.#resolve(key, true);
-    if (entry) return this.#runLocal<T>(entry.node, params);
-    return Result.fail<T>("command not found: " + key, -3);
+    this.root().erase(this.#rootPath);
   }
 
   async run<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
-    const local = this.#resolve(key, true);
-    if (local) return this.#runLocal<T>(local.node, params);
-
-    const path = keyToPath(key);
-    const runners: _RemoteRunner[] = [];
-    const fallbacks: _RemoteRunner[] = [];
-    for (const peer of this.root().find(REMOTE_ROOT) ?? []) {
-      const runner = peer.get<_RemoteRunner>(path);
-      if (typeof runner === "function") runners.push(runner);
-      else if (typeof peer.get() === "function") fallbacks.push(peer.get<_RemoteRunner>());
+    const node = this.#resolve(key);
+    if (!node) return Result.fail<T>("command not found: " + key, -3);
+    const fn = node.get<CommandHandler<CommandParams>>();
+    try {
+      const ret = await fn(params);
+      if (ret instanceof Result) return ret as Result<T>;
+      return Result.ok<T>((ret === undefined ? null : ret) as T);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return Result.fail<T>(msg);
     }
-    let result = Result.fail<T>("command not found: " + key, -3);
-    for (const runner of [...runners, ...fallbacks]) {
-      result = (await runner(key, params)) as Result<T>;
-      if (result.code !== -3) break;
-    }
-    return result;
   }
 
   async batch(items: readonly BatchCommandItem[]): Promise<Result[]> {
@@ -456,32 +384,6 @@ export class CommandRegistry {
       results.push(await this.run(key, params));
     }
     return results;
-  }
-
-  async #runLocal<T>(node: Data, params: CommandParams): Promise<Result<T>> {
-    const fn = node.get<CommandHandler<CommandParams> | RawCommandHandler>();
-    try {
-      if (node.get("_raw")) {
-        const ctx = new Data("_ctx");
-        const inD = new Data("_in");
-        inD.fromNative(params);
-        const outD = new Data("_out");
-        const ret = await (fn as RawCommandHandler)(ctx, inD, outD);
-        if (ret instanceof Result) {
-          if (ret.data === null && (outD.get() !== null || outD.count() > 0)) {
-            ret.data = outD.toNative();
-          }
-          return ret as Result<T>;
-        }
-        return Result.ok<T>((ret === undefined ? outD.toNative() : ret) as T);
-      }
-      const ret = await (fn as CommandHandler<CommandParams>)(params);
-      if (ret instanceof Result) return ret as Result<T>;
-      return Result.ok<T>((ret === undefined ? null : ret) as T);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return Result.fail<T>(msg);
-    }
   }
 }
 
@@ -503,26 +405,26 @@ export const command = new CommandRegistry();
 export const cmd = command;
 
 export function registerBuiltins(registry: CommandRegistry = command): void {
-  if (registry.has("search", true)) return;
+  if (!registry.has("search")) {
+    registry.reg("search", (params: CommandParams) => {
+      if (Array.isArray(params)) return Result.fail("search requires named params", -2);
+      const pattern = typeof params.pattern === "string" ? params.pattern : "";
+      const rootPath = typeof params.root === "string" ? params.root : "";
+      const mode = (params.mode ?? "contains") as "contains" | "glob" | "exact";
+      const target = (params.target ?? "key") as "key" | "value";
+      const caseSensitive = Boolean(params.case_sensitive ?? params.caseSensitive ?? false);
+      const top = typeof params.top === "number" ? params.top : 100;
 
-  registry.reg("search", (params: CommandParams) => {
-    if (Array.isArray(params)) return Result.fail("search requires named params", -2);
-    const pattern = typeof params.pattern === "string" ? params.pattern : "";
-    const rootPath = typeof params.root === "string" ? params.root : "";
-    const mode = (params.mode ?? "contains") as "contains" | "glob" | "exact";
-    const target = (params.target ?? "key") as "key" | "value";
-    const caseSensitive = Boolean(params.case_sensitive ?? params.caseSensitive ?? false);
-    const top = typeof params.top === "number" ? params.top : 100;
-
-    const baseRoot = registry.root();
-    const startNode = rootPath ? baseRoot.find(rootPath) : baseRoot;
-    if (!startNode) return Result.fail(`not found: ${rootPath}`, -3);
-    try {
-      const matches = startNode.search(pattern, { mode, target, caseSensitive, top });
-      return Result.ok({ matches, count: matches.length });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return Result.fail(msg, -2);
-    }
-  }, "Search the data tree");
+      const baseRoot = registry.root();
+      const startNode = rootPath ? baseRoot.find(rootPath) : baseRoot;
+      if (!startNode) return Result.fail(`not found: ${rootPath}`, -3);
+      try {
+        const matches = startNode.search(pattern, { mode, target, caseSensitive, top });
+        return Result.ok({ matches, count: matches.length });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return Result.fail(msg, -2);
+      }
+    }, "Search the data tree");
+  }
 }

@@ -40,7 +40,7 @@
     tick.onChanged(event => demo.show(event.value));
     demo.show(tick.get());
     demo.ready(async () => {
-      const result = await ve.cmd.run("system.advance");
+      const result = await ve.rpc.run("system.advance");
       if (!result.isSuccess()) throw new Error(result.message);
     });
   } catch (error) {

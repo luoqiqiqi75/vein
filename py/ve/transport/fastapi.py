@@ -18,7 +18,7 @@ from ..asset import Asset, AssetMountTable, asset as global_asset
 from ..command import CommandRegistry, command as global_command, register_builtins
 from ..data import COPY_DEFAULT, COPY_STRICT, Data, batch, data as global_data, split_path
 from ..schema import schema
-from ..sync import SyncHub, default_hub
+from ..sync import SyncHub
 
 _DEFAULT_PAYLOAD = 16 * 1024 * 1024
 
@@ -106,8 +106,7 @@ def attach_to(
         if registry is None:
             registry = global_command if root_getter is global_data.root else CommandRegistry(root_getter, assets)
             register_builtins(registry)
-        hub = (default_hub if root_getter is global_data.root and registry is global_command
-               else SyncHub(root_getter, registry))
+        hub = SyncHub(root_getter, registry)
     start_mono = time.monotonic()
     root0 = root_getter()
     http_d = root0.at("ve/service/node/server/http")

@@ -89,13 +89,13 @@ const client = await ve.rpc.connect("ws://127.0.0.1:12199/ws")
 try {
   await client.pull("system")
   await client.fetchAsset("catalog")
-  const result = await ve.cmd.run("job.compute", { x: 21 })
+  const result = await ve.rpc.run("job.compute", { x: 21 })
   console.log(ve.d("system/status").get(), ve.a("catalog/models/arm6/dof").get(), result.data)
 } finally {
   ve.rpc.unmount()
 }
 ```
 
-`ve.connect` is a shortcut for `ve.rpc.connect`. `ve.rpc.mount("remote", url)` places remote data under `remote/`. `get` reads a value, `pull` imports a snapshot and `subscribe` updates the same local nodes on each event. `push` accepts a Data node or a plain value. `client.call` targets that connection and `ve.cmd.run` prefers local handlers. Both return a `Result`. Provide `httpUrl` if the HTTP asset endpoint uses a different port.
+`ve.connect` is a shortcut for `ve.rpc.connect`. `ve.rpc.mount("remote", url)` places remote data under `remote/`. `get` reads a value, `pull` imports a snapshot and `subscribe` updates the same local nodes on each event. `push` accepts a Data node or a plain value. `client.call` targets that connection, `ve.rpc.run` targets the connected client (or `{ mount }` for a named mount), and `ve.cmd.run` executes local commands. All return a `Result`. Provide `httpUrl` if the HTTP asset endpoint uses a different port.
 
 Use `@vein/core/react` with React 18+ for component subscriptions.

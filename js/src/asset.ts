@@ -10,7 +10,7 @@
  */
 
 import { BIN_HASH_THRESHOLD, EMPTY_DICT, EMPTY_LIST, decodeBinRecords, encodeBinTree } from "./bin-format.js";
-import { Data, KEY_SEP, PATH_SEP, parseKey, splitPath, toKey, type Unsub } from "./data.js";
+import { Data, KEY_SEP, PATH_SEP, parseKey, splitPath, toKey } from "./data.js";
 import {
   type SearchOptions,
   formatTreeDump,
@@ -563,28 +563,20 @@ function normMountPath(path: string): string {
 
 export class AssetMountTable {
   #mounts = new Map<string, Asset>();
-  #listeners: Array<(op: "mount" | "unmount", mountPath: string) => void> = [];
 
   mount(mountPath: string, shard: Asset): boolean {
     const norm = normMountPath(mountPath);
     this.#mounts.set(norm, shard);
-    for (const fn of [...this.#listeners]) fn("mount", norm);
     return true;
   }
 
   unmount(mountPath: string): boolean {
     const norm = normMountPath(mountPath);
-    if (!this.#mounts.delete(norm)) return false;
-    for (const fn of [...this.#listeners]) fn("unmount", norm);
-    return true;
+    return this.#mounts.delete(norm);
   }
 
   unmountAll(): void {
-    const keys = [...this.#mounts.keys()];
     this.#mounts.clear();
-    for (const k of keys) {
-      for (const fn of [...this.#listeners]) fn("unmount", k);
-    }
   }
 
   mounted(mountPath: string): boolean {
@@ -620,14 +612,6 @@ export class AssetMountTable {
     if (bestPrefix === null) return null;
     const shard = this.#mounts.get(bestPrefix)!;
     return bestRel ? shard.find(bestRel, "/", keySep) : shard;
-  }
-
-  onChange(fn: (op: "mount" | "unmount", mountPath: string) => void): Unsub {
-    this.#listeners.push(fn);
-    return () => {
-      const idx = this.#listeners.indexOf(fn);
-      if (idx >= 0) this.#listeners.splice(idx, 1);
-    };
   }
 }
 
