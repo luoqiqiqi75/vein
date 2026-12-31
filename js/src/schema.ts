@@ -12,13 +12,13 @@
  * Built-in formats (zero third-party dependencies):
  *   - "json" : aligns with C++ schema::JsonS
  *   - "bin"  : byte-for-byte unified with C++ schema::BinS and ve::Asset
- *              (VEBN v1 flat indexed binary tree, optional transparent RFC 1952 GZIP)
+ *              (VE bin v1 flat indexed binary tree, optional transparent RFC 1952 GZIP)
  *   - "xml"  : aligns with C++ schema::XmlS (`@attr` children <-> XML attributes, value <-> text)
  *   - "md"   : aligns with C++ schema::MdS (ATX headings <-> child hierarchy, `_title` / `_level`)
  */
 
 import { Asset } from "./asset.js";
-import { EMPTY_DICT, EMPTY_LIST, encodeBinTree } from "./bin-format.js";
+import { BIN_NODE_DICT, BIN_NODE_LIST, encodeBinTree } from "./bin-format.js";
 import { COPY_DEFAULT, Data } from "./data.js";
 import {
   type MdSchemaOptions,
@@ -87,21 +87,9 @@ export interface BinSchemaOptions {
   checksum?: boolean;
 }
 
-function binEncodeValue(node: Data | Asset, autoIgnore: boolean): unknown {
-  const val = node.get();
-  if (node instanceof Data) {
-    if (val !== null) return val;
-    for (const c of node) {
-      if (autoIgnore && c.name().startsWith("_")) continue;
-      return null;
-    }
-  } else if (node.count()) {
-    return val;
-  }
+function nodeBinFlags(node: Data | Asset): number {
   const [cc, nc] = node.capacity();
-  if (nc >= 0) return EMPTY_DICT;
-  if (cc >= 0) return EMPTY_LIST;
-  return val;
+  return (cc >= 0 || nc >= 0 ? BIN_NODE_LIST : 0) | (nc >= 0 ? BIN_NODE_DICT : 0);
 }
 
 class BinFormat implements SchemaFormat<Uint8Array, BinSchemaOptions> {
@@ -110,12 +98,13 @@ class BinFormat implements SchemaFormat<Uint8Array, BinSchemaOptions> {
     return encodeBinTree<Data | Asset>(
       node,
       (n) => n.name(),
-      (n) => binEncodeValue(n, autoIgnore),
+      (n) => n.get(),
       (n) => n.children(),
       {
         autoIgnore,
         compress: opts.compress ?? false,
         checksum: opts.checksum ?? false,
+        getFlags: nodeBinFlags,
       }
     );
   }

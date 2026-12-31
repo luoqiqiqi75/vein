@@ -379,16 +379,6 @@ void Data::reserve(int child_count, int unique_name_count)
     }
 }
 
-// A strict copy rebuilds the container type from the source. clear() keeps it.
-void Data::releaseEmptyStorage()
-{
-    Private::UniqueLock lk(_p->children_mtx);
-    if (_p->children && _p->children->empty()) {
-        delete std::exchange(_p->indices, nullptr);
-        delete std::exchange(_p->children, nullptr);
-    }
-}
-
 // Returns {children capacity, indices bucket_count}; -1 means not yet lazily allocated.
 std::pair<int, int> Data::capacity() const
 {
@@ -785,11 +775,7 @@ void Data::copy(const Data* other, int copy_flags, int depth)
             });
 
         // 2. reserve matching capacity when inserting, then copy children recursively
-        if (do_insert) {
-            if (do_remove && do_replace) releaseEmptyStorage();
-            const auto [cc, nc] = other->capacity();
-            reserve(cc, nc);
-        }
+        if (do_insert) reserve(other->capacity());
         const auto other_children = other->children();
         forEachKeyed(other_children, [&, next = depth > 0 ? depth - 1 : -1] (Data* s, const std::string& name, int overlap, int index) {
             auto* d = name.empty() ? child(index) : child(name, overlap);

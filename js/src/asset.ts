@@ -1,7 +1,7 @@
 /**
  * Pure TypeScript VE Asset layer — immutable read-only tree shards & mount table.
  *
- * Mirrors C++ ve::Asset BIN_HASH_THRESHOLD = 12 and unified VEBN v1 binary format:
+ * Mirrors C++ ve::Asset BIN_HASH_THRESHOLD = 12 and unified VE bin v1 format:
  *   - All internal fields/helpers use native ES2022 `#private` slots (zero prototype leakage).
  *   - Leaves (0 children): zero array, zero Map.
  *   - Small nodes (1..12 children): pure { name, value, children[] } with zero Map (linear scan).
@@ -9,7 +9,7 @@
  *   - AssetMountTable is a pure longest-prefix mount lookup matching C++ `ve::asset`.
  */
 
-import { BIN_HASH_THRESHOLD, EMPTY_DICT, EMPTY_LIST, decodeBinRecords, encodeBinTree } from "./bin-format.js";
+import { BIN_HASH_THRESHOLD, BIN_NODE_DICT, BIN_NODE_LIST, decodeBinRecords, encodeBinTree } from "./bin-format.js";
 import { Data, KEY_SEP, PATH_SEP, parseKey, splitPath, toKey } from "./data.js";
 import {
   type SearchOptions,
@@ -31,38 +31,43 @@ export interface AssetExportOptions {
 
 type AssetNameSlot = Asset | Asset[];
 const EMPTY_ASSETS: readonly Asset[] = Object.freeze([]);
-const LIST_VALUE = Object.freeze([]);
-const DICT_VALUE = Object.freeze({});
 const ASSET_HASH_THRESHOLD = BIN_HASH_THRESHOLD;
 const NODE_INSPECT = Symbol.for("nodejs.util.inspect.custom");
 
 export class Asset {
   readonly #name: string;
   readonly #value: unknown;
+  readonly #flags: number;
   #parent: Asset | null = null;
   readonly #children: readonly Asset[];
   readonly #named: Map<string, AssetNameSlot> | null;
   readonly #hasOverlap: boolean;
 
-  constructor(name: string, value: unknown, children: Asset[]) {
+  constructor(name: string, value: unknown, children: Asset[], flags: number = 0) {
     this.#name = name;
     this.#value = value === undefined ? null : value;
 
+    let nodeFlags = flags;
     const len = children.length;
     if (len === 0) {
+      if ((nodeFlags & BIN_NODE_DICT) !== 0) nodeFlags |= BIN_NODE_LIST;
+      this.#flags = nodeFlags;
       this.#children = EMPTY_ASSETS;
       this.#named = null;
       this.#hasOverlap = false;
       return;
     }
 
+    nodeFlags |= BIN_NODE_LIST;
     const frozen = Object.freeze([...children]);
     this.#children = frozen;
 
     if (len <= ASSET_HASH_THRESHOLD) {
       for (let i = 0; i < len; i++) {
         frozen[i].#parent = this;
+        if (frozen[i].#name) nodeFlags |= BIN_NODE_DICT;
       }
+      this.#flags = nodeFlags;
       this.#named = null;
       this.#hasOverlap = false;
       return;
@@ -85,6 +90,8 @@ export class Asset {
         }
       }
     }
+    if (map.size > 0) nodeFlags |= BIN_NODE_DICT;
+    this.#flags = nodeFlags;
     this.#named = map.size > 0 ? map : null;
     this.#hasOverlap = hasOverlap;
   }
@@ -98,13 +105,9 @@ export class Asset {
         if (autoIgnore && c.name().startsWith("_")) continue;
         ch.push(build(c));
       }
-      let val = node.get();
-      if (ch.length === 0 && val === null) {
-        const [cc, nc] = node.capacity();
-        if (nc >= 0) val = EMPTY_DICT;
-        else if (cc >= 0) val = EMPTY_LIST;
-      }
-      return new Asset(node.name(), val, ch);
+      const [cc, nc] = node.capacity();
+      const flags = (cc >= 0 || nc >= 0 ? BIN_NODE_LIST : 0) | (nc >= 0 ? BIN_NODE_DICT : 0);
+      return new Asset(node.name(), node.get(), ch, flags);
     };
     return build(root);
   }
@@ -116,7 +119,7 @@ export class Asset {
         if (autoIgnore && c.#name.startsWith("_")) continue;
         ch.push(build(c));
       }
-      return new Asset(node.#name, node.#value, ch);
+      return new Asset(node.#name, node.#value, ch, node.#flags);
     };
     return build(root);
   }
@@ -124,7 +127,7 @@ export class Asset {
   static fromNative(obj: unknown, name: string = ""): Asset {
     if (Array.isArray(obj)) {
       const ch = obj.map((item) => Asset.fromNative(item, ""));
-      return new Asset(name, ch.length === 0 ? EMPTY_LIST : null, ch);
+      return new Asset(name, null, ch, BIN_NODE_LIST);
     }
     if (obj !== null && typeof obj === "object" && !(obj instanceof Uint8Array)) {
       let value: unknown = null;
@@ -140,8 +143,7 @@ export class Asset {
           ch.push(Asset.fromNative(v, k));
         }
       }
-      if (ch.length === 0 && value === null) value = EMPTY_DICT;
-      return new Asset(name, value, ch);
+      return new Asset(name, value, ch, BIN_NODE_LIST | BIN_NODE_DICT);
     }
     return new Asset(name, obj === undefined ? null : obj, []);
   }
@@ -156,7 +158,7 @@ export class Asset {
       for (let i = 0; i < rec.childCount; i++) {
         ch[i] = built[rec.childStart + i];
       }
-      built[idx] = new Asset(rec.name, rec.value, ch);
+      built[idx] = new Asset(rec.name, rec.value, ch, rec.flags);
     }
     return built[0];
   }
@@ -176,7 +178,7 @@ export class Asset {
       (n) => n.#name,
       (n) => n.#value,
       (n) => n.#children,
-      { autoIgnore: false, compress, checksum }
+      { autoIgnore: false, compress, checksum, getFlags: (n) => n.#flags }
     );
   }
 
@@ -262,9 +264,10 @@ export class Asset {
   }
 
   capacity(): [number, number] {
-    if (this.#value === EMPTY_DICT) return [0, 0];
-    if (this.#value === EMPTY_LIST) return [0, -1];
-    return [this.#children.length || -1, this.#named?.size ?? -1];
+    const len = this.#children.length;
+    const cc = len > 0 || (this.#flags & (BIN_NODE_LIST | BIN_NODE_DICT)) !== 0 ? len : -1;
+    const nc = this.#named !== null ? this.#named.size : ((this.#flags & BIN_NODE_DICT) !== 0 ? len : -1);
+    return [cc, nc];
   }
 
   count(name?: string): number {
@@ -494,8 +497,7 @@ export class Asset {
   get<T = unknown>(path?: string | number, defaultValue?: T): T {
     const fallback = (defaultValue === undefined ? null : defaultValue) as T;
     const ch = path === undefined ? this : typeof path === "number" ? this.child(path) : this.find(path);
-    const v = ch ? ch.#value : null;
-    return (v === EMPTY_LIST ? LIST_VALUE : v === EMPTY_DICT ? DICT_VALUE : v ?? fallback) as T;
+    return ((ch ? ch.#value : null) ?? fallback) as T;
   }
 
   toNative(depth: number = -1, autoIgnore: boolean = true): unknown {

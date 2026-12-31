@@ -244,7 +244,7 @@ struct NodeHttpServer::Private
         if ((method == HTTP_PUT || method == HTTP_POST) && matchPrefix(path, "/asset") && path.size() > 6) {
             auto sv = subPath(path, 6);
             const auto& body = req.body;
-            const bool isBin = (body.size() >= 4 && std::memcmp(body.data(), "VEBN", 4) == 0)
+            const bool isBin = (body.size() >= 4 && std::memcmp(body.data(), "VEIN", 4) == 0)
                             || (body.size() >= 2 && static_cast<uint8_t>(body[0]) == 0x1F && static_cast<uint8_t>(body[1]) == 0x8B);
             auto fmt = queryParam(req.query(), "format");
             const std::string fmtStr(fmt);

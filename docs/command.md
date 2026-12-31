@@ -107,11 +107,11 @@ The [node service](../cpp/include/ve/service/node_service.h) dispatches the same
 | Transport | C++ service | Message boundaries |
 | --- | --- | --- |
 | HTTP | `NodeHttpServer` | `POST /ve` accepts one encoded envelope. Command routes use the configured encoding for parameters and replies. Data and asset routes retain their own representations. |
-| WebSocket | `NodeWsServer` | One envelope per message. JSON uses text frames. MessagePack and VEBN use binary frames. |
+| WebSocket | `NodeWsServer` | One envelope per message. JSON uses text frames. MessagePack and `bin` use binary frames. |
 | TCP | `NodeTcpServer` | JSON uses one line per envelope. Binary payloads use a one-byte flag followed by a four-byte little-endian payload length and the encoded value. |
 | UDP | `NodeUdpServer` | One envelope per datagram. Subscriptions are unavailable. |
 
-`json` selects `JsonS`, `msgpack` selects the node service's `MessagePackS` and `bin` selects `BinS` (VEBN). TCP framing is independent of payload serialization. Use `BinTcpClient` from `node_service.h` or a `msgpack://` client for MessagePack over TCP.
+`json` selects `JsonS`, `msgpack` selects the node service's `MessagePackS` and `bin` selects `BinS`. TCP framing is independent of payload serialization. Use `BinTcpClient` from `node_service.h` or a `msgpack://` client for MessagePack over TCP.
 
 The [terminal service](entry.md#enabling-a-terminal) uses its own session protocol. Select the console with `/ve/service/terminal/client/mode` and enable listeners under `/ve/service/terminal/server/{repl,ai}`. Use `command::reg` to add commands.
 

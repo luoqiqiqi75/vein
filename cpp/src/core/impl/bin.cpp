@@ -1,7 +1,7 @@
 // ----------------------------------------------------------------------------
-// bin.cpp — Binary serialization for Var (MessagePack) and Data tree (VEBN)
+// bin.cpp — Binary serialization for Var (MessagePack) and Data tree (VE bin)
 // ----------------------------------------------------------------------------
-// Tree format ("bin") and ve::Asset share the exact same flat indexed VEBN v1
+// Tree format ("bin") and ve::Asset share the exact same flat indexed VE bin v1
 // layout (with optional transparent RFC 1952 GZIP outer compression).
 // ----------------------------------------------------------------------------
 #include "ve/core/impl/bin.h"

@@ -10,7 +10,7 @@
  *  3. Explicit parent `trigger()` notification for dynamic subtree add/remove (`tasks`)
  *  4. Client -> Server Data mutation (`op: "set"`) & flat `batch` execution
  *  5. Dynamic Command CRUD + `async: true` two-stage (`accepted: true` -> completion) execution
- *  6. Cross-language binary Asset (Python VEBN bytes over HTTP -> JS Asset.fromBytes -> ve.a())
+ *  6. Cross-language binary Asset (Python bin bytes over HTTP -> JS Asset.fromBytes -> ve.a())
  */
 
 import test from "node:test";

@@ -478,7 +478,7 @@ VE_TEST(asset_and_bins_unified_with_compression)
     opts_raw.checksum = true;
     const Bytes raw_bin = schema::fromData<schema::BinS>(&src, opts_raw);
     VE_ASSERT(raw_bin.size() > 128);
-    VE_ASSERT(raw_bin[0] == 'V' && raw_bin[1] == 'E' && raw_bin[2] == 'B' && raw_bin[3] == 'N');
+    VE_ASSERT(raw_bin[0] == 'V' && raw_bin[1] == 'E' && raw_bin[2] == 'I' && raw_bin[3] == 'N');
 
     auto pack_from_bins = Asset::fromBytes(raw_bin.data(), raw_bin.size());
     VE_ASSERT(pack_from_bins.valid());
@@ -643,15 +643,25 @@ VE_TEST(asset_empty_containers_and_anonymous_count)
     VE_ASSERT(pack.valid());
     const Asset* r = pack.root();
 
-    // Empty containers in immutable Asset use Asset::type() (Var::DICT / Var::LIST) directly with null get().
-    VE_ASSERT_EQ(r->find("obj")->type(), Var::DICT);
+    // Empty containers in immutable Asset keep clean null own-value and expose shape via capacity().
+    VE_ASSERT(r->find("obj")->isNull());
+    VE_ASSERT_EQ(r->find("obj")->type(), Var::NONE);
     VE_ASSERT(r->find("obj")->get().isNull());
-    VE_ASSERT_EQ(r->find("arr")->type(), Var::LIST);
+    VE_ASSERT_EQ(r->find("obj")->capacity().first, 0);
+    VE_ASSERT_EQ(r->find("obj")->capacity().second, 0);
+    VE_ASSERT(r->find("arr")->isNull());
+    VE_ASSERT_EQ(r->find("arr")->type(), Var::NONE);
     VE_ASSERT(r->find("arr")->get().isNull());
+    VE_ASSERT_EQ(r->find("arr")->capacity().first, 0);
+    VE_ASSERT_EQ(r->find("arr")->capacity().second, -1);
     VE_ASSERT(r->find("nil")->isNull());
     VE_ASSERT_EQ(r->find("nil")->type(), Var::NONE);
-    // Non-empty Asset nodes keep clean null own-value.
+    VE_ASSERT_EQ(r->find("nil")->capacity().first, -1);
+    VE_ASSERT_EQ(r->find("nil")->capacity().second, -1);
+    // Non-empty Asset nodes keep clean null own-value and non-negative capacity.
     VE_ASSERT(r->find("mixed")->isNull());
+    VE_ASSERT_EQ(r->find("mixed")->capacity().first, 3);
+    VE_ASSERT(r->find("mixed")->capacity().second >= 0);
 
     // count("") / children("") return anonymous children only; count() / children() return all.
     const Asset* mixed = r->find("mixed");

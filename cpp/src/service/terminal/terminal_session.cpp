@@ -174,7 +174,7 @@ static std::string inferSchemaFormat(const std::string& file)
     std::string ext = file.substr(dot + 1);
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    if (ext == "bin" || ext == "vebn" || ext == "gz") return "bin";
+    if (ext == "bin" || ext == "gz") return "bin";
     if (schema::hasSchemaFormat(ext)) return ext;
     return {};
 }

@@ -100,6 +100,7 @@ public:
     Strings childNames() const; // unique non-empty names, insertion order
 
     void reserve(int child_count, int unique_name_count = -1);
+    void reserve(std::pair<int, int> cap) { reserve(cap.first, cap.second); }
     std::pair<int, int> capacity() const;
 
     // --- child management (by name, no # no /) ---
@@ -398,7 +399,6 @@ protected:
     [[nodiscard]] Var value() const;
 
 private:
-    void releaseEmptyStorage();
     VE_DECLARE_UNIQUE_PRIVATE
 };
 

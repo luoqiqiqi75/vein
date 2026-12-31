@@ -1033,8 +1033,7 @@ class Data:
         do_replace = bool(copy_flags & COPY_REPLACE)
 
         cc, nc = other.capacity()
-        # Asset.get() projects structural leaves as containers. Data stores only their capacity.
-        other_val = None if not isinstance(other, Data) and cc == 0 else other.get()
+        other_val = other.get()
 
         if depth != 0:
             if do_remove and self._children:
@@ -1050,8 +1049,6 @@ class Data:
                         self.take(ch)
 
             if do_insert:
-                if do_remove and do_replace and not self._children:
-                    self._children = self._name_index = None
                 self.reserve(cc, nc)
 
             next_depth = -1 if depth < 0 else depth - 1

@@ -229,11 +229,9 @@ static Var nodeToVarImpl(const NodeT* d, const VarS::ExportOptions& options, int
                 return nm.empty() ? Var(Var::ListV{}) : Var(Var::DictV{});
             }
         }
-        Var::Type t;
-        if constexpr (std::is_same_v<NodeT, Data>) t = VarS::containerType(d);
-        else t = d->type();
-        if (t == Var::DICT) return Var(Var::DictV{});
-        if (t == Var::LIST) return Var(Var::ListV{});
+        const auto [cc, nc] = d->capacity();
+        if (nc >= 0) return Var(Var::DictV{});
+        if (cc >= 0) return Var(Var::ListV{});
         return Var();
     };
 
@@ -492,7 +490,7 @@ static struct BuiltinFormatRegistrar {
             [](const Asset* a, const Data* o) { return a->dump(o ? o->get("depth").toInt(-1) : -1); },
             {}
         });
-        // bin: unified VEBN flat indexed binary (optional transparent gzip)
+        // bin: unified flat indexed binary (optional transparent gzip)
         registerSchemaFormat("bin", {
             [](const Data* n, const Data* o) {
                 auto bytes = BinS::fromData(n, BinS::ExportOptions::fromData(o));

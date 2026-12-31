@@ -27,9 +27,9 @@ def test_unified_bin_schema_and_asset_with_gzip_and_checksum() -> None:
     src.at("meta/list").set([1, "two", True, {"k": 2.5}])
     src.at("meta/bytes").set(b"\x00\x01\xfe\xff")
 
-    # 1. Uncompressed schema("bin") -> magic "VEBN" -> directly readable by Asset.from_bytes!
+    # 1. Uncompressed schema("bin") -> magic "VEIN" -> directly readable by Asset.from_bytes!
     raw = schema.from_data("bin", src, auto_ignore=True, compress=False, checksum=True)
-    assert raw[:4] == b"VEBN"
+    assert raw[:4] == b"VEIN"
     a_raw = Asset.from_bytes(raw)
     assert a_raw.get() == "root-val"
     assert a_raw.find("_hidden") is None
@@ -195,11 +195,11 @@ def test_fastapi_http_and_ws_adapter() -> None:
     assert client.get("/a").json() == ["hw/arm"]
     assert client.get("/a/hw/arm").json() == {"name": "arm6", "dof": 6}
     assert client.get("/a/hw/arm/dof").json() == 6
-    assert client.get("/a/hw/arm?format=bin").content[:4] == b"VEBN"
+    assert client.get("/a/hw/arm?format=bin").content[:4] == b"VEIN"
     assert client.post("/a/hw/arm", json={"x": 1}).status_code == 405
 
     raw = client.get("/asset/hw/arm").content
-    assert raw[:4] == b"VEBN"
+    assert raw[:4] == b"VEIN"
     reloaded = Asset.from_bytes(raw)
     assert reloaded.get("name") == "arm6"
     assert reloaded.get("dof") == 6
@@ -988,10 +988,10 @@ def test_gzip_asset_output_is_bounded():
             Asset.from_bytes(compressed[:-4] + n.to_bytes(4, "little"))
 
 
-def test_regression_sync_global_root_vebn_empty_xml_bool_and_invalid_path():
+def test_regression_sync_global_root_bin_empty_xml_bool_and_invalid_path():
     import struct
     from fastapi.testclient import TestClient
-    from ve.bin_format import BIN_HEADER_SIZE, BIN_INVALID_IDX, BIN_RECORD_SIZE
+    from ve.bin_format import BIN_HEADER_SIZE, BIN_NODE_DICT, BIN_NODE_LIST, BIN_NONE, BIN_RECORD_SIZE
     from ve.rpc import _sync_global_root
 
     # 1. _sync_global_root with COPY_REMOVE removes all unmatched keys without skipping
@@ -1007,15 +1007,19 @@ def test_regression_sync_global_root_vebn_empty_xml_bool_and_invalid_path():
     assert target.get("ve/local") == "keep"
     assert target.get("d") == 4
 
-    # 2. VEBN empty containers emit BIN_INVALID_IDX payload (C++/JS/Py parity)
+    # 2. bin empty containers store shape in record flags and keep BIN_NONE value (C++/JS/Py parity)
     empty_src = Data("")
     empty_src.at("obj").reserve(0, 0)
     empty_src.at("arr").reserve(0)
     raw = schema.from_data("bin", empty_src)
-    # Node 1 (obj) and Node 2 (arr) val_payload u64 sits at record offset +32
-    for nid in (1, 2):
-        (payload_val,) = struct.unpack_from("<Q", raw, BIN_HEADER_SIZE + nid * BIN_RECORD_SIZE + 32)
-        assert payload_val == BIN_INVALID_IDX
+    # Record layout: val_type u8 at +28, flags u8 at +29, val_payload u64 at +32
+    for nid, expected_flags in ((1, BIN_NODE_LIST | BIN_NODE_DICT), (2, BIN_NODE_LIST)):
+        base = BIN_HEADER_SIZE + nid * BIN_RECORD_SIZE
+        val_type, rec_flags = struct.unpack_from("<BB", raw, base + 28)
+        (payload_val,) = struct.unpack_from("<Q", raw, base + 32)
+        assert val_type == BIN_NONE
+        assert rec_flags == expected_flags
+        assert payload_val == 0
     restored = Data("")
     assert schema.to_data("bin", restored, raw) is True
     assert restored.to_native() == {"obj": {}, "arr": []}

@@ -150,15 +150,9 @@ static void nodeToJsonImpl(const NodeT* d, std::string& out, const JsonOpts& opt
                 return;
             }
         }
-        if constexpr (std::is_same_v<NodeT, Data>) {
-            const auto [cc, nc] = d->capacity();
-            if (nc >= 0) { out += "{}"; return; }
-            if (cc >= 0) { out += "[]"; return; }
-        } else {
-            const Var::Type t = d->type();
-            if (t == Var::DICT) { out += "{}"; return; }
-            if (t == Var::LIST) { out += "[]"; return; }
-        }
+        const auto [cc, nc] = d->capacity();
+        if (nc >= 0) { out += "{}"; return; }
+        if (cc >= 0) { out += "[]"; return; }
         out += "null";
     };
 

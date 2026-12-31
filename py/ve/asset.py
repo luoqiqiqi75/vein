@@ -1,6 +1,6 @@
 """Pure Python VE Asset layer — immutable read-only tree shards and mount table.
 
-Mirrors C++ ve::Asset BIN_HASH_THRESHOLD = 12 and unified VEBN v1 binary format:
+Mirrors C++ ve::Asset BIN_HASH_THRESHOLD = 12 and unified VE bin v1 format:
   - Leaf nodes (0 children): zero dict (_named = None, _children = ()).
   - Small nodes (1..12 children): zero dict (_named = None), linear scan over tuple.
   - Large nodes (> 12 children): dict mapping name -> child Asset (or tuple on overlap).
@@ -13,7 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union, overload
 
-from .bin_format import BIN_HASH_THRESHOLD, EMPTY_DICT, EMPTY_LIST, decode_bin_records, encode_bin_tree
+from .bin_format import BIN_HASH_THRESHOLD, BIN_NODE_DICT, BIN_NODE_LIST, decode_bin_records, encode_bin_tree
 from .data import Data, KEY_SEP, PATH_SEP, parse_key, split_path, to_key
 from .tree_util import (
     format_tree_dump,
@@ -34,7 +34,7 @@ ASSET_HASH_THRESHOLD = BIN_HASH_THRESHOLD
 class Asset:
     """Immutable read-only tree node matching the read surface of ve::Asset / ve::Data."""
 
-    __slots__ = ("_name", "_value", "_parent", "_children", "_named")
+    __slots__ = ("_name", "_value", "_flags", "_parent", "_children", "_named")
 
     def __init__(
         self,
@@ -42,18 +42,27 @@ class Asset:
         value: Any,
         children: Tuple["Asset", ...],
         parent: Optional["Asset"] = None,
+        flags: int = 0,
     ) -> None:
         self._name: str = name
         self._value: Any = value
         self._parent: Optional[Asset] = parent
         self._children: Tuple[Asset, ...] = children
+        node_flags = flags
         n = len(children)
         if n == 0:
+            if node_flags & BIN_NODE_DICT:
+                node_flags |= BIN_NODE_LIST
+            self._flags: int = node_flags
             self._named: Optional[Dict[str, AssetNameSlot]] = None
             return
+        node_flags |= BIN_NODE_LIST
         if n <= ASSET_HASH_THRESHOLD:
             for ch in children:
                 ch._parent = self
+                if ch._name:
+                    node_flags |= BIN_NODE_DICT
+            self._flags = node_flags
             self._named = None
             return
         idx: Dict[str, Any] = {}
@@ -71,6 +80,9 @@ class Asset:
         for k, v in idx.items():
             if type(v) is list:
                 idx[k] = tuple(v)
+        if idx:
+            node_flags |= BIN_NODE_DICT
+        self._flags = node_flags
         self._named = idx if idx else None
 
     # --- factories ---
@@ -83,14 +95,9 @@ class Asset:
                 for c in node
                 if not (auto_ignore and c.name().startswith("_"))
             )
-            val = node.get()
-            if not ch and val is None:
-                cc, nc = node.capacity()
-                if nc >= 0:
-                    val = EMPTY_DICT
-                elif cc >= 0:
-                    val = EMPTY_LIST
-            return cls(node.name(), val, ch)
+            cc, nc = node.capacity()
+            flags = (BIN_NODE_LIST if (cc >= 0 or nc >= 0) else 0) | (BIN_NODE_DICT if nc >= 0 else 0)
+            return cls(node.name(), node.get(), ch, flags=flags)
 
         return _build(root)
 
@@ -102,7 +109,7 @@ class Asset:
                 for c in node._children
                 if not (auto_ignore and c._name.startswith("_"))
             )
-            return cls(node._name, node._value, ch)
+            return cls(node._name, node._value, ch, flags=node._flags)
 
         return _build(root)
 
@@ -121,12 +128,10 @@ class Asset:
                             ch_list.append(cls.from_native(elem, ""))
                 else:
                     ch_list.append(cls.from_native(v, ks))
-            if not ch_list and own_val is None:
-                own_val = EMPTY_DICT
-            return cls(name, own_val, tuple(ch_list))
+            return cls(name, own_val, tuple(ch_list), flags=BIN_NODE_LIST | BIN_NODE_DICT)
         if isinstance(obj, list):
             ch_list = [cls.from_native(elem, "") for elem in obj]
-            return cls(name, EMPTY_LIST if not ch_list else None, tuple(ch_list))
+            return cls(name, None, tuple(ch_list), flags=BIN_NODE_LIST)
         return cls(name, obj, ())
 
     @classmethod
@@ -136,12 +141,12 @@ class Asset:
             return cls("", None, ())
         built: List[Optional[Asset]] = [None] * len(records)
         for idx in range(len(records) - 1, -1, -1):
-            nm, val, ch_start, ch_count = records[idx]
+            nm, val, ch_start, ch_count, rec_flags = records[idx]
             if ch_count > 0:
                 ch = tuple(built[ci] for ci in range(ch_start, ch_start + ch_count))  # type: ignore[misc]
             else:
                 ch = ()
-            built[idx] = cls(nm, val, ch)
+            built[idx] = cls(nm, val, ch, flags=rec_flags)
         return built[0]  # type: ignore[return-value]
 
     @classmethod
@@ -154,6 +159,7 @@ class Asset:
             lambda n: n._name,
             lambda n: n._value,
             lambda n: n._children,
+            get_flags=lambda n: n._flags,
             auto_ignore=False,
             compress=compress,
             checksum=checksum,
@@ -241,11 +247,10 @@ class Asset:
         return nm if total <= 1 else to_key(nm, rank, key_sep)
 
     def capacity(self) -> Tuple[int, int]:
-        if self._value is EMPTY_DICT:
-            return 0, 0
-        if self._value is EMPTY_LIST:
-            return 0, -1
-        return len(self._children) or -1, len(self._named) if self._named is not None else -1
+        n = len(self._children)
+        cc = n if (n > 0 or (self._flags & (BIN_NODE_LIST | BIN_NODE_DICT))) else -1
+        nc = len(self._named) if self._named is not None else (n if (self._flags & BIN_NODE_DICT) else -1)
+        return cc, nc
 
     def count(self, name: Optional[str] = None) -> int:
         children = self._children
@@ -463,10 +468,6 @@ class Asset:
         overlap: int = 0,
     ) -> Any:
         if path is None:
-            if self._value is EMPTY_LIST:
-                return []
-            if self._value is EMPTY_DICT:
-                return {}
             return default if self._value is None else self._value
         if isinstance(path, int) and not isinstance(path, bool):
             ch = self.child(path)

@@ -74,7 +74,7 @@ JSON and Var imports preserve the distinction between `null`, `[]` and `{}` usin
 | **JSON** (`JsonS`) | Leaf -> `Var` JSON. Non-leaf shape follows first child: named -> JSON object (optional `"_value"` if parent also holds a value; repeated sibling names export first only), anonymous -> JSON array. |
 | **XML** (`XmlS`) | Attributes become `@attr` child nodes; text content becomes node value; repeated elements keep `name#N`. |
 | **Markdown** (`MdS`) | Headings map to child nodes (`name` = cleaned heading, value = body text); modified titles store `_title`; skipped heading levels store `_level`. |
-| **Binary** (`BinS`) | Unified VEBN v1 flat indexed binary tree (40-byte BFS node records + string, payload, and hash pools, shared identically with `Asset`), with optional GZIP compression and FNV-1a checksum. |
+| **Binary** (`BinS`) | Unified flat indexed binary tree (40-byte BFS node records + string, payload, and hash pools, magic `"VEIN"`, shared identically with `Asset`), with optional GZIP compression and FNV-1a checksum. |
 | **Var / Native** (`VarS`) | Converts between `Data` subtrees and nested `Var` (`ListV`/`DictV`) or native JS/Python dicts & lists. |
 
 #### C++ Serialization Chain: `Schema -> Node -> Var -> Convert`

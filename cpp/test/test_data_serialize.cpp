@@ -589,7 +589,7 @@ VE_TEST(data_serialize_json_root_values_and_copy_flags) {
         VE_ASSERT(schema::JsonS::toData(&dst, json, Data::COPY_STRICT));
         VE_ASSERT(dst.get() == value && dst.empty());
     }
-    // Empty root containers [] and {} keep null value on Data (reserve/capacity) and type() on Asset.
+    // Empty root containers [] and {} keep null value and use capacity() on both Data and Asset.
     for (const auto& [json, expected_t] : {std::pair<std::string, Var::Type>{"[]", Var::LIST},
                                            std::pair<std::string, Var::Type>{"{}", Var::DICT}}) {
         const bool is_dict = (expected_t == Var::DICT);
@@ -600,7 +600,8 @@ VE_TEST(data_serialize_json_root_values_and_copy_flags) {
         VE_ASSERT(fresh.capacity().first >= 0 && (fresh.capacity().second >= 0) == is_dict);
         VE_ASSERT_EQ(schema::JsonS::fromNode(&fresh, schema::JsonS::compact()), json);
         auto pack = schema::JsonS::toAsset(padded);
-        VE_ASSERT(pack.valid() && pack.root()->type() == expected_t);
+        VE_ASSERT(pack.valid() && pack.root()->isNull());
+        VE_ASSERT(pack.root()->capacity().first >= 0 && (pack.root()->capacity().second >= 0) == is_dict);
         VE_ASSERT_EQ(schema::JsonS::fromNode(pack.root(), schema::JsonS::compact()), json);
 
         Data scalar;

@@ -104,6 +104,7 @@ public:
 
     int count() const;
     int count(std::string_view name) const;
+    std::pair<int, int> capacity() const;
 
     Assets       children() const;
     Assets       children(int offset, int limit) const;
@@ -240,7 +241,7 @@ private:
     uint32_t _child_count;  // number of direct children
     uint32_t _hash_off;     // start index in hash_entries[], or 0xFFFFFFFFu
     uint8_t  _val_type;     // VE bin wire value type
-    uint8_t  _flags;        // reserved (0)
+    uint8_t  _flags;        // bit 0 = list container, bit 1 = dict container
     uint16_t _hash_pow2;    // log2(hash slot count), 0 if linear scan
     uint64_t _val_payload;  // inline bool/int64/double bits, or byte offset into payload pool
 };

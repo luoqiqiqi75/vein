@@ -1,11 +1,11 @@
-"""Unified cross-language VE Binary Tree format ("bin" / magic "VEBN" v1).
+"""Unified cross-language VE Binary Tree format ("bin" / magic "VEIN" v1).
 
 Shared identically by C++ (ve::schema::BinS & ve::Asset), Python (ve.schema "bin" & ve.Asset),
 and TypeScript/JS (ve.schema "bin" & ve.Asset), with optional transparent RFC 1952 GZIP
 outer compression and automatic magic-byte detection on import.
 
 Layout (little-endian, 8-byte aligned, zero pointers):
-  - BinHeader (128 B): magic="VEBN", version=1, header_size=128, endian=1, record_size=40, ...
+  - BinHeader (128 B): magic="VEIN", version=1, header_size=128, endian=1, record_size=40, ...
   - BinNodeRecord[node_count] (40 B each, BFS order -> contiguous direct children)
   - BinHashEntry[hash_entry_count] (8 B each, FNV-1a32 open addressing for >12 children)
   - StringPool (deduplicated UTF-8 node names, 8-byte aligned)
@@ -18,22 +18,21 @@ from collections import deque
 import gzip
 import zlib
 import struct
-from typing import Any, Callable, Dict, List, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from veservice._msgpack import mp_pack, mp_unpack
 
 from .tree_util import native_value
 
-BIN_MAGIC = b"VEBN"
+BIN_MAGIC = b"VEIN"
 BIN_VERSION = 1
 BIN_HEADER_SIZE = 128
 BIN_ENDIAN_LE = 1
 BIN_RECORD_SIZE = 40
 BIN_FLAG_CHECKSUM = 0x0001
+BIN_NODE_LIST = 0x01
+BIN_NODE_DICT = 0x02
 BIN_INVALID_IDX = 0xFFFFFFFF
-# Only structural leaves use BIN_INVALID_IDX. Empty values have a MessagePack payload.
-EMPTY_LIST = object()
-EMPTY_DICT = object()
 BIN_HASH_THRESHOLD = 12
 
 BIN_NONE = 0
@@ -78,7 +77,7 @@ def hash_name_non_zero(name_bytes: bytes) -> int:
 
 
 # ============================================================================
-# Unified VEBN v1 Encoder & Decoder
+# Unified VE bin v1 Encoder & Decoder
 # ============================================================================
 
 
@@ -88,11 +87,12 @@ def encode_bin_tree(
     get_val: Callable[[Any], Any],
     get_children: Callable[[Any], Sequence[Any]],
     *,
+    get_flags: Optional[Callable[[Any], int]] = None,
     auto_ignore: bool = False,
     compress: bool = False,
     checksum: bool = False,
 ) -> bytes:
-    """Encode any VE node tree (Data or Asset) into a bit-exact VEBN v1 binary image."""
+    """Encode any VE node tree (Data or Asset) into a bit-exact VE bin v1 image."""
     string_pool = bytearray()
     payload_pool = bytearray()
     # name -> (offset, byte_len, non_zero_fnv1a32)
@@ -112,10 +112,6 @@ def encode_bin_tree(
     def encode_val(v: Any) -> Tuple[int, int]:
         if v is None:
             return BIN_NONE, 0
-        if v is EMPTY_LIST:
-            return BIN_LIST, BIN_INVALID_IDX
-        if v is EMPTY_DICT:
-            return BIN_DICT, BIN_INVALID_IDX
         if type(v) is bool:
             return BIN_BOOL, (1 if v else 0)
         if isinstance(v, int):
@@ -223,6 +219,15 @@ def encode_bin_tree(
                 hash_off = table_off
                 hash_pow2 = pow2
 
+        node_flags = get_flags(node_obj) if get_flags is not None else 0
+        if ch_count > 0 or (node_flags & BIN_NODE_DICT):
+            node_flags |= BIN_NODE_LIST
+        if not (node_flags & BIN_NODE_DICT):
+            for c in ch:
+                if get_name(c):
+                    node_flags |= BIN_NODE_DICT
+                    break
+
         _REC_STRUCT.pack_into(
             records_buf,
             nid * BIN_RECORD_SIZE,
@@ -234,7 +239,7 @@ def encode_bin_tree(
             ch_count,
             hash_off,
             val_type,
-            0,
+            node_flags,
             hash_pow2,
             val_payload,
         )
@@ -296,9 +301,9 @@ def encode_bin_tree(
 
 def decode_bin_records(
     raw: Union[bytes, bytearray, memoryview],
-) -> List[Tuple[str, Any, int, int]]:
-    """Validate and decode a VEBN v1 (or GZIP-wrapped VEBN v1) buffer into flat BFS tuples:
-    returns [(name, value, child_start, child_count), ...].
+) -> List[Tuple[str, Any, int, int, int]]:
+    """Validate and decode a VE bin v1 (or GZIP-wrapped) buffer into flat BFS tuples:
+    returns [(name, value, child_start, child_count, flags), ...].
     Raises ValueError on corrupt/invalid input.
     """
     if len(raw) == 0:
@@ -318,7 +323,7 @@ def decode_bin_records(
     mv = memoryview(raw)
     size = len(mv)
     if size < BIN_HEADER_SIZE:
-        raise ValueError("Invalid VEBN buffer: smaller than 128-byte header")
+        raise ValueError("Invalid bin buffer: smaller than 128-byte header")
 
     (
         magic,
@@ -340,37 +345,37 @@ def decode_bin_records(
     ) = _HDR_STRUCT.unpack_from(mv, 0)
 
     if magic != BIN_MAGIC:
-        raise ValueError(f"Invalid VEBN magic: {magic!r}")
+        raise ValueError(f"Invalid bin magic: {magic!r}")
     if version != BIN_VERSION or header_size != BIN_HEADER_SIZE:
-        raise ValueError(f"Unsupported VEBN version/header: v{version} ({header_size}B)")
+        raise ValueError(f"Unsupported bin version/header: v{version} ({header_size}B)")
     if endian != BIN_ENDIAN_LE or record_size != BIN_RECORD_SIZE:
-        raise ValueError(f"Unsupported VEBN endian/record_size: endian={endian} rec={record_size}")
+        raise ValueError(f"Unsupported bin endian/record_size: endian={endian} rec={record_size}")
     if file_size != size or node_count == 0:
-        raise ValueError("Truncated or mismatched VEBN file_size / node_count")
+        raise ValueError("Truncated or mismatched bin file_size / node_count")
 
     nodes_end = BIN_HEADER_SIZE + node_count * BIN_RECORD_SIZE
     if nodes_end > file_size:
-        raise ValueError("VEBN node records exceed file bounds")
+        raise ValueError("bin node records exceed file bounds")
     if (hash_table_off & 7) != 0 or hash_table_off < nodes_end or hash_table_off > file_size:
-        raise ValueError("Invalid VEBN hash_table_off")
+        raise ValueError("Invalid bin hash_table_off")
     hash_end = hash_table_off + hash_entry_count * 8
     if hash_end > file_size:
-        raise ValueError("VEBN hash table exceeds file bounds")
+        raise ValueError("bin hash table exceeds file bounds")
     if (str_off & 7) != 0 or str_off < hash_end or str_off + str_size > file_size:
-        raise ValueError("Invalid VEBN string pool bounds")
+        raise ValueError("Invalid bin string pool bounds")
     if (pay_off & 7) != 0 or pay_off < str_off + str_size or pay_off + pay_size > file_size:
-        raise ValueError("Invalid VEBN payload pool bounds")
+        raise ValueError("Invalid bin payload pool bounds")
 
     if flags & BIN_FLAG_CHECKSUM:
         actual_csum = fnv1a32(mv[BIN_HEADER_SIZE:file_size])
         if actual_csum != expected_checksum:
-            raise ValueError("VEBN FNV-1a checksum mismatch")
+            raise ValueError("bin FNV-1a checksum mismatch")
 
     str_pool = mv[str_off : str_off + str_size]
     pay_pool = mv[pay_off : pay_off + pay_size]
     name_decode_cache: Dict[Tuple[int, int], str] = {}
 
-    nodes: List[Tuple[str, Any, int, int]] = []
+    nodes: List[Tuple[str, Any, int, int, int]] = []
     rec_pos = BIN_HEADER_SIZE
 
     for expected_id in range(node_count):
@@ -383,24 +388,24 @@ def decode_bin_records(
             ch_count,
             _hash_off,
             val_type,
-            _rec_flags,
+            rec_flags,
             _hash_pow2,
             val_payload,
         ) = _REC_STRUCT.unpack_from(mv, rec_pos)
         rec_pos += BIN_RECORD_SIZE
 
         if self_id != expected_id:
-            raise ValueError("Corrupt VEBN record self_id")
+            raise ValueError("Corrupt bin record self_id")
         if expected_id == 0 and parent_id != BIN_INVALID_IDX:
-            raise ValueError("Corrupt VEBN root parent_id")
+            raise ValueError("Corrupt bin root parent_id")
         if ch_count > 0 and (ch_start <= expected_id or ch_start + ch_count > node_count):
-            raise ValueError("Corrupt VEBN child range")
+            raise ValueError("Corrupt bin child range")
 
         if name_len == 0:
             name = ""
         else:
             if name_off + name_len > str_size:
-                raise ValueError("Corrupt VEBN name offset")
+                raise ValueError("Corrupt bin name offset")
             key = (name_off, name_len)
             cached_nm = name_decode_cache.get(key)
             if cached_nm is None:
@@ -418,36 +423,33 @@ def decode_bin_records(
             (val,) = _F64_STRUCT.unpack(_U64_STRUCT.pack(val_payload))
         elif val_type == BIN_STRING:
             if val_payload + 4 > pay_size:
-                raise ValueError("Corrupt VEBN string payload")
+                raise ValueError("Corrupt bin string payload")
             (slen,) = _U32_STRUCT.unpack_from(pay_pool, val_payload)
             s_start = val_payload + 4
             if s_start + slen > pay_size:
-                raise ValueError("Truncated VEBN string payload")
+                raise ValueError("Truncated bin string payload")
             val = bytes(pay_pool[s_start : s_start + slen]).decode("utf-8")
         elif val_type == BIN_BYTES:
             if val_payload + 4 > pay_size:
-                raise ValueError("Corrupt VEBN bytes payload")
+                raise ValueError("Corrupt bin bytes payload")
             (blen,) = _U32_STRUCT.unpack_from(pay_pool, val_payload)
             b_start = val_payload + 4
             if b_start + blen > pay_size:
-                raise ValueError("Truncated VEBN bytes payload")
+                raise ValueError("Truncated bin bytes payload")
             val = bytes(pay_pool[b_start : b_start + blen])
         elif val_type in (BIN_LIST, BIN_DICT):
-            if val_payload == BIN_INVALID_IDX:
-                val = EMPTY_DICT if val_type == BIN_DICT else EMPTY_LIST
-            else:
-                if val_payload + 4 > pay_size:
-                    raise ValueError("Corrupt VEBN container payload")
-                (mlen,) = _U32_STRUCT.unpack_from(pay_pool, val_payload)
-                m_start = val_payload + 4
-                if m_start + mlen > pay_size:
-                    raise ValueError("Truncated VEBN container payload")
-                val, end = mp_unpack(pay_pool[m_start : m_start + mlen], 0)
-                if end != mlen:
-                    raise ValueError("Trailing VEBN container bytes")
+            if val_payload + 4 > pay_size:
+                raise ValueError("Corrupt bin container payload")
+            (mlen,) = _U32_STRUCT.unpack_from(pay_pool, val_payload)
+            m_start = val_payload + 4
+            if m_start + mlen > pay_size:
+                raise ValueError("Truncated bin container payload")
+            val, end = mp_unpack(pay_pool[m_start : m_start + mlen], 0)
+            if end != mlen:
+                raise ValueError("Trailing bin container bytes")
         else:
-            raise ValueError(f"Unknown VEBN value type: {val_type}")
+            raise ValueError(f"Unknown bin value type: {val_type}")
 
-        nodes.append((name, val, ch_start, ch_count))
+        nodes.append((name, val, ch_start, ch_count, rec_flags))
 
     return nodes

@@ -250,7 +250,7 @@ def test_lazy_containers_direct_asset_ops_and_strict_keys():
     obj.take("k")
     assert obj.capacity() == (0, 0) and obj.to_native() == {}
 
-    # Round-trip empty {} / [] / null across Data, Asset, JSON, and VEBN bin
+    # Round-trip empty {} / [] / null across Data, Asset, JSON, and bin
     sample = {"obj": {}, "arr": [], "nil": None, "nonempty": {"a": 1}, "nums": [1, 2]}
     root = ve.Data("root").from_native(sample)
     assert root.find("obj").get() is None and root.find("obj").capacity()[1] >= 0
@@ -259,11 +259,11 @@ def test_lazy_containers_direct_asset_ops_and_strict_keys():
     assert root.to_native() == sample
 
     shard = Asset.from_native(sample, "root")
-    assert shard.find("obj").get() == {}
-    assert shard.find("arr").get() == []
-    assert shard.find("nil").get() is None
-    assert shard.find("nonempty").get() is None
-    assert shard.find("nums").get() is None
+    assert shard.find("obj").get() is None and shard.find("obj").capacity() == (0, 0)
+    assert shard.find("arr").get() is None and shard.find("arr").capacity() == (0, -1)
+    assert shard.find("nil").get() is None and shard.find("nil").capacity() == (-1, -1)
+    assert shard.find("nonempty").get() is None and shard.find("nonempty").capacity() == (1, 1)
+    assert shard.find("nums").get() is None and shard.find("nums").capacity() == (2, -1)
     assert shard.to_native() == sample
     assert Asset.from_asset(shard).to_native() == sample
 

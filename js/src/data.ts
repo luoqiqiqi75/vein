@@ -957,8 +957,7 @@ export class Data {
     const doReplace = (copyFlags & COPY_REPLACE) !== 0;
 
     const [cc, nc] = other.capacity();
-    // Asset.get() projects structural leaves as containers. Data stores only their capacity.
-    const otherVal = !(other instanceof Data) && cc === 0 ? null : other.get();
+    const otherVal = other.get();
 
     if (depth !== 0) {
       if (doRemove && this.#children && this.#children.length > 0) {
@@ -973,9 +972,6 @@ export class Data {
       }
 
       if (doInsert) {
-        if (doRemove && doReplace && !this.#children?.length) {
-          this.#children = this.#nameIndex = null;
-        }
         this.reserve(cc, nc);
       }
 

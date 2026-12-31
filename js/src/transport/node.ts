@@ -163,7 +163,7 @@ function requestHandler(hub: SyncHub, assets: AssetMountTable, limit: number) {
     if (!body) return json(res, {error: "payload too large"}, 413);
     if (route === "asset" && path) {
       try {
-        const binary = body.toString("ascii", 0, 4) === "VEBN" || (body[0] === 31 && body[1] === 139);
+        const binary = body.toString("ascii", 0, 4) === "VEIN" || (body[0] === 31 && body[1] === 139);
         const format = url.searchParams.get("format")?.toLowerCase();
         let shard: Asset | null;
         if (binary || format === "bin") {

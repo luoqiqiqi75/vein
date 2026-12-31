@@ -1,5 +1,5 @@
 // ----------------------------------------------------------------------------
-// asset.cpp — ve::Asset, unified VEBN binary tree codec, mount table, Data::fromAsset
+// asset.cpp — ve::Asset, unified VE bin tree codec, mount table, Data::fromAsset
 // ----------------------------------------------------------------------------
 // Copyright (c) 2023-present Thilo and VersatileEngine contributors.
 // SPDX-License-Identifier: MIT
@@ -24,15 +24,17 @@
 namespace ve {
 
 // ============================================================================
-// VEBN v1 wire format definitions (little-endian, 8-byte aligned, zero pointers)
+// VE bin v1 wire format definitions (little-endian, 8-byte aligned, zero pointers)
 // ============================================================================
 
 namespace {
 
-constexpr char     BIN_MAGIC[4]       = {'V', 'E', 'B', 'N'};
+constexpr char     BIN_MAGIC[4]       = {'V', 'E', 'I', 'N'};
 constexpr uint16_t BIN_VERSION        = 1;
 constexpr uint8_t  BIN_ENDIAN_LE      = 1;
 constexpr uint16_t BIN_FLAG_CHECKSUM  = 0x0001;
+constexpr uint8_t  BIN_NODE_LIST      = 0x01;
+constexpr uint8_t  BIN_NODE_DICT      = 0x02;
 constexpr uint32_t BIN_INVALID_IDX    = 0xFFFFFFFFu;
 constexpr uint32_t BIN_HASH_THRESHOLD = 12;
 
@@ -48,7 +50,7 @@ enum BinValType : uint8_t {
 };
 
 struct BinHeader {
-    char     magic[4];           //   0..3  : "VEBN"
+    char     magic[4];           //   0..3  : "VEIN"
     uint16_t version;            //   4..5  : 1
     uint16_t header_size;        //   6..7  : 128
     uint8_t  endian;             //   8     : 1 = little-endian
@@ -94,7 +96,7 @@ static_assert(sizeof(BinNodeRecord) == 40, "BinNodeRecord must be 40 bytes");
 static_assert(alignof(BinNodeRecord) == 8, "BinNodeRecord must be 8-byte aligned");
 static_assert(sizeof(BinHashEntry) == 8, "BinHashEntry must be 8 bytes");
 static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == 8,
-              "VEBN requires IEEE-754 64-bit double");
+              "VE bin requires IEEE-754 64-bit double");
 
 inline bool isHostLittleEndian() noexcept
 {
@@ -139,7 +141,7 @@ inline void appendBytes(Bytes& out, const void* src, std::size_t len)
 }
 
 // ============================================================================
-// VEBN image validator (O(1) header + root check + optional checksum)
+// VE bin image validator (O(1) header + root check + optional checksum)
 // ============================================================================
 
 bool validateBinImage(const uint8_t* buf, std::size_t size, bool mapped = false) noexcept
@@ -370,7 +372,7 @@ Asset::Pack Asset::open(const std::string& filepath, bool use_mmap)
                 pack._impl = std::move(impl);
                 return pack;
             }
-            // Mapped file exists but is invalid VEBN -> fail immediately (do not re-read)
+            // Mapped file exists but is invalid VE bin -> fail immediately (do not re-read)
             return pack;
         }
     }
@@ -591,36 +593,21 @@ static BuiltBinImage buildImageFromNode(const NodeT* root, bool with_checksum, b
         rec.child_count = ch_count;
         rec.hash_off    = BIN_INVALID_IDX;
         rec.hash_pow2   = 0;
-        rec.flags       = 0u;
-        internName(cur.node->name(), rec.name_off, rec.name_len);
-        const Var node_val = cur.node->get();
-        if (ch_count == 0 && node_val.isNull()) {
-            if constexpr (std::is_same_v<NodeT, Data>) {
-                const auto [cc, nc] = cur.node->capacity();
-                if (nc >= 0) {
-                    rec.val_type = BIN_DICT;
-                    rec.val_payload = BIN_INVALID_IDX;
-                } else if (cc >= 0) {
-                    rec.val_type = BIN_LIST;
-                    rec.val_payload = BIN_INVALID_IDX;
-                } else {
-                    encodeNodeValue(node_val, rec.val_type, rec.val_payload);
-                }
-            } else {
-                const Var::Type t = cur.node->type();
-                if (t == Var::DICT) {
-                    rec.val_type = BIN_DICT;
-                    rec.val_payload = BIN_INVALID_IDX;
-                } else if (t == Var::LIST) {
-                    rec.val_type = BIN_LIST;
-                    rec.val_payload = BIN_INVALID_IDX;
-                } else {
-                    encodeNodeValue(node_val, rec.val_type, rec.val_payload);
+        const auto [cc, nc] = cur.node->capacity();
+        uint8_t node_flags = 0u;
+        if (ch_count > 0 || cc >= 0 || nc >= 0) node_flags |= BIN_NODE_LIST;
+        if (nc >= 0) node_flags |= BIN_NODE_DICT;
+        if (!(node_flags & BIN_NODE_DICT)) {
+            for (const NodeT* c : ch) {
+                if (c && !c->name().empty()) {
+                    node_flags |= BIN_NODE_DICT;
+                    break;
                 }
             }
-        } else {
-            encodeNodeValue(node_val, rec.val_type, rec.val_payload);
         }
+        rec.flags = node_flags;
+        internName(cur.node->name(), rec.name_off, rec.name_len);
+        encodeNodeValue(cur.node->get(), rec.val_type, rec.val_payload);
 
         // Build per-node open-addressing child hash table when child_count > BIN_HASH_THRESHOLD
         if (ch_count > BIN_HASH_THRESHOLD) {
@@ -673,7 +660,7 @@ static BuiltBinImage buildImageFromNode(const NodeT* root, bool with_checksum, b
         }
     }
 
-    // 2. Assemble 8-byte aligned VEBN image
+    // 2. Assemble 8-byte aligned VE bin image
     const uint64_t nodes_bytes   = static_cast<uint64_t>(records.size()) * sizeof(BinNodeRecord);
     const uint64_t hash_off      = alignUp8(sizeof(BinHeader) + nodes_bytes);
     const uint64_t hash_bytes    = static_cast<uint64_t>(hash_entries.size()) * sizeof(BinHashEntry);
@@ -822,7 +809,6 @@ Var Asset::get() const
             return Var(getBin());
         case BIN_LIST:
         case BIN_DICT: {
-            if (_val_payload == BIN_INVALID_IDX) return Var();
             const uint8_t* base = assetBase(this, _self_id);
             const auto* hdr = reinterpret_cast<const BinHeader*>(base);
             const uint64_t pool_sz = hdr->payload_pool_size;
@@ -1056,6 +1042,20 @@ std::string Asset::keyOf(const Asset* child_a, int guess) const
 int Asset::count() const
 {
     return static_cast<int>(_child_count);
+}
+
+std::pair<int, int> Asset::capacity() const
+{
+    const int child_cap = (_child_count > 0 || (_flags & (BIN_NODE_LIST | BIN_NODE_DICT)))
+        ? static_cast<int>(_child_count)
+        : -1;
+    int name_cap = -1;
+    if (_hash_pow2 != 0 && _hash_pow2 <= 30 && _hash_off != BIN_INVALID_IDX) {
+        name_cap = 1 << _hash_pow2;
+    } else if (_flags & BIN_NODE_DICT) {
+        name_cap = static_cast<int>(_child_count);
+    }
+    return {child_cap, name_cap};
 }
 
 int Asset::count(std::string_view name) const
@@ -1481,17 +1481,7 @@ Data* Data::fromAsset(const Asset* src, int copy_flags, int depth)
         }
 
         // 2. Reserve child storage when inserting, then sync each child in insertion order
-        if (do_insert) {
-            if (do_remove && do_replace) releaseEmptyStorage();
-            const int src_cnt = src->count();
-            if (src_cnt > 0) {
-                reserve(src_cnt);
-            } else if (src_val.isNull()) {
-                const Var::Type src_t = src->type();
-                if (src_t == Var::DICT) reserve(0, 0);
-                else if (src_t == Var::LIST) reserve(0);
-            }
-        }
+        if (do_insert) reserve(src->capacity());
         const int next_depth = depth > 0 ? depth - 1 : -1;
         Hash<int> seen;
         int idx = 0;

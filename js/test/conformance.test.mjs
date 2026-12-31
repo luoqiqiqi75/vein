@@ -256,9 +256,9 @@ test("unified bin schema <-> Asset interop + GZIP compression & checksum auto-de
     return r;
   }
 
-  // 1. Uncompressed VEBN -> Asset.fromBytes directly
+  // 1. Uncompressed bin -> Asset.fromBytes directly
   const raw = schema.fromData("bin", src, { autoIgnore: true, compress: false, checksum: true });
-  assert.equal(String.fromCharCode(raw[0], raw[1], raw[2], raw[3]), "VEBN");
+  assert.equal(String.fromCharCode(raw[0], raw[1], raw[2], raw[3]), "VEIN");
   const aRaw = Asset.fromBytes(raw);
   assert.equal(aRaw.get(), "root-val");
   assert.equal(aRaw.find("_hidden"), null);
@@ -621,7 +621,7 @@ test("MessagePack rejects incomplete values and treats special keys as ordinary 
   assert.deepEqual(new Data().fromNative(input).toNative(-1, false), input);
 });
 
-test("VEBN shared name offsets respect the string length of each record", async () => {
+test("bin shared name offsets respect the string length of each record", async () => {
   const {BIN_HEADER_SIZE, BIN_RECORD_SIZE, decodeBinRecords} = await import("../dist/bin-format.js");
   const bytes = Asset.fromNative({alpha: 1, beta: 2}).toBytes({checksum: false});
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -671,7 +671,7 @@ test("reserve/capacity persistence, direct Asset schema ops, strict parseKey & c
   assert.deepEqual(dictNode.capacity(), [0, 0]);
   assert.deepEqual(dictNode.toNative(), {});
 
-  // Round-trip empty {} / [] / null across Data, Asset, JSON, and VEBN bin
+  // Round-trip empty {} / [] / null across Data, Asset, JSON, and bin
   const sample = { obj: {}, arr: [], nil: null, nonempty: { a: 1 }, nums: [1, 2] };
   const root = new Data("root").fromNative(sample);
   assert.equal(root.find("obj")?.get(), null);
@@ -683,11 +683,16 @@ test("reserve/capacity persistence, direct Asset schema ops, strict parseKey & c
   assert.deepEqual(root.toNative(), sample);
 
   const shard = Asset.fromNative(sample, "root");
-  assert.deepEqual(shard.find("obj")?.get(), {});
-  assert.deepEqual(shard.find("arr")?.get(), []);
+  assert.equal(shard.find("obj")?.get(), null);
+  assert.deepEqual(shard.find("obj")?.capacity(), [0, 0]);
+  assert.equal(shard.find("arr")?.get(), null);
+  assert.deepEqual(shard.find("arr")?.capacity(), [0, -1]);
   assert.equal(shard.find("nil")?.get(), null);
+  assert.deepEqual(shard.find("nil")?.capacity(), [-1, -1]);
   assert.equal(shard.find("nonempty")?.get(), null);
+  assert.deepEqual(shard.find("nonempty")?.capacity(), [1, 1]);
   assert.equal(shard.find("nums")?.get(), null);
+  assert.deepEqual(shard.find("nums")?.capacity(), [2, -1]);
   assert.deepEqual(shard.toNative(), sample);
   assert.deepEqual(Asset.fromAsset(shard).toNative(), sample);
 

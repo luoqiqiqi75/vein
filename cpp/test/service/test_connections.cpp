@@ -678,7 +678,7 @@ void checkHttpRoutes(uint16_t port, Gate& gate)
     peer.request("/a/http_cat/name", "", HTTP_GET);
     peer.expect("arm6");
     peer.request("/asset/http_cat", "", HTTP_GET);
-    peer.expect("VEBN");
+    peer.expect("VEIN");
     peer.request("/asset/http_cat", "", HTTP_DELETE);
     peer.request("/a/http_cat", "", HTTP_GET);
     peer.expect("asset not found");

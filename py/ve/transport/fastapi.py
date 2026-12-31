@@ -272,7 +272,7 @@ def attach_to(
         if not norm or not raw:
             return JSONResponse({"error": "invalid asset"}, status_code=400)
         fmt = req.query_params.get("format", "").lower()
-        is_bin = raw[:4] == b"VEBN" or raw[:2] == b"\x1f\x8b"
+        is_bin = raw[:4] == b"VEIN" or raw[:2] == b"\x1f\x8b"
         try:
             if fmt and schema.has(fmt):
                 shard = schema.to_asset(fmt, raw)

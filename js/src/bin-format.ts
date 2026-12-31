@@ -1,5 +1,5 @@
 /**
- * Unified cross-language VE Binary Tree format ("bin" / magic "VEBN" v1).
+ * Unified cross-language VE Binary Tree format ("bin" / magic "VEIN" v1).
  *
  * Shared identically by C++ (ve::schema::BinS & ve::Asset), Python (ve.schema "bin" & ve.Asset),
  * and TypeScript/JS (ve.schema "bin" & ve.Asset), with optional transparent RFC 1952 GZIP
@@ -13,16 +13,15 @@ import { nativeValue } from "./tree-util.js";
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-export const BIN_MAGIC = [0x56, 0x45, 0x42, 0x4e] as const; // "VEBN"
+export const BIN_MAGIC = [0x56, 0x45, 0x49, 0x4e] as const; // "VEIN"
 export const BIN_VERSION = 1;
 export const BIN_HEADER_SIZE = 128;
 export const BIN_ENDIAN_LE = 1;
 export const BIN_RECORD_SIZE = 40;
 export const BIN_FLAG_CHECKSUM = 0x0001;
+export const BIN_NODE_LIST = 0x01;
+export const BIN_NODE_DICT = 0x02;
 export const BIN_INVALID_IDX = 0xffffffff;
-// Structural leaves have no value payload. Explicit [] and {} use MessagePack.
-export const EMPTY_LIST = Symbol("empty list node");
-export const EMPTY_DICT = Symbol("empty dictionary node");
 export const BIN_HASH_THRESHOLD = 12;
 
 export const BIN_NONE = 0;
@@ -787,13 +786,14 @@ export function mpUnpack(buf: Uint8Array, dv: DataView, pos: number): [unknown, 
 }
 
 // ============================================================================
-// Unified VEBN v1 Encoder & Decoder
+// Unified VE bin v1 Encoder & Decoder
 // ============================================================================
 
-export interface BinEncodeOptions {
+export interface BinEncodeOptions<N = any> {
   autoIgnore?: boolean;
   compress?: boolean;
   checksum?: boolean;
+  getFlags?: (n: N) => number;
 }
 
 export interface DecodedBinRecord {
@@ -801,6 +801,7 @@ export interface DecodedBinRecord {
   value: unknown;
   childStart: number;
   childCount: number;
+  flags: number;
 }
 
 export function encodeBinTree<N>(
@@ -808,7 +809,7 @@ export function encodeBinTree<N>(
   getName: (n: N) => string,
   getVal: (n: N) => unknown,
   getChildren: (n: N) => readonly N[],
-  opts: BinEncodeOptions = {}
+  opts: BinEncodeOptions<N> = {}
 ): Uint8Array {
   const autoIgnore = opts.autoIgnore ?? false;
   const compress = opts.compress ?? false;
@@ -920,9 +921,6 @@ export function encodeBinTree<N>(
       valType = BIN_BYTES;
       const off = pushPayloadWithLen(v);
       recDv.setBigUint64(recOff + 32, BigInt(off), true);
-    } else if (v === EMPTY_LIST || v === EMPTY_DICT) {
-      valType = v === EMPTY_LIST ? BIN_LIST : BIN_DICT;
-      recDv.setBigUint64(recOff + 32, BigInt(BIN_INVALID_IDX), true);
     } else if (typeof v === "object") {
       valType = Array.isArray(v) ? BIN_LIST : BIN_DICT;
       const off = pushPayloadWithLen(mpEncode(v));
@@ -972,6 +970,17 @@ export function encodeBinTree<N>(
       }
     }
 
+    let nodeFlags = opts.getFlags ? opts.getFlags(nodeObj) : 0;
+    if (chCount > 0 || (nodeFlags & BIN_NODE_DICT) !== 0) nodeFlags |= BIN_NODE_LIST;
+    if ((nodeFlags & BIN_NODE_DICT) === 0) {
+      for (let i = 0; i < chCount; i++) {
+        if (getName(ch[i]).length > 0) {
+          nodeFlags |= BIN_NODE_DICT;
+          break;
+        }
+      }
+    }
+
     recDv.setUint32(recOff + 0, nid, true);
     recDv.setUint32(recOff + 4, parentId, true);
     recDv.setUint32(recOff + 8, nameOff, true);
@@ -980,7 +989,7 @@ export function encodeBinTree<N>(
     recDv.setUint32(recOff + 20, chCount, true);
     recDv.setUint32(recOff + 24, hashOff, true);
     recDv.setUint8(recOff + 28, valType);
-    recDv.setUint8(recOff + 29, 0);
+    recDv.setUint8(recOff + 29, nodeFlags);
     recDv.setUint16(recOff + 30, hashPow2, true);
   }
 
@@ -1045,12 +1054,12 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
   }
   const size = raw.byteLength;
   if (size < BIN_HEADER_SIZE) {
-    throw new Error("Invalid VEBN buffer: smaller than 128-byte header");
+    throw new Error("Invalid bin buffer: smaller than 128-byte header");
   }
 
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   for (let i = 0; i < 4; i++) {
-    if (raw[i] !== BIN_MAGIC[i]) throw new Error("Invalid VEBN magic");
+    if (raw[i] !== BIN_MAGIC[i]) throw new Error("Invalid bin magic");
   }
   const version = dv.getUint16(4, true);
   const headerSize = dv.getUint16(6, true);
@@ -1068,33 +1077,33 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
   const paySize = Number(dv.getBigUint64(64, true));
 
   if (version !== BIN_VERSION || headerSize !== BIN_HEADER_SIZE) {
-    throw new Error(`Unsupported VEBN version/header: v${version} (${headerSize}B)`);
+    throw new Error(`Unsupported bin version/header: v${version} (${headerSize}B)`);
   }
   if (endian !== BIN_ENDIAN_LE || recordSize !== BIN_RECORD_SIZE) {
-    throw new Error(`Unsupported VEBN endian/record_size: endian=${endian} rec=${recordSize}`);
+    throw new Error(`Unsupported bin endian/record_size: endian=${endian} rec=${recordSize}`);
   }
   if (fileSize !== size || nodeCount === 0) {
-    throw new Error("Truncated or mismatched VEBN file_size / node_count");
+    throw new Error("Truncated or mismatched bin file_size / node_count");
   }
 
   const nodesEnd = BIN_HEADER_SIZE + nodeCount * BIN_RECORD_SIZE;
-  if (nodesEnd > fileSize) throw new Error("VEBN node records exceed file bounds");
+  if (nodesEnd > fileSize) throw new Error("bin node records exceed file bounds");
   if ((hashTableOff & 7) !== 0 || hashTableOff < nodesEnd || hashTableOff > fileSize) {
-    throw new Error("Invalid VEBN hash_table_off");
+    throw new Error("Invalid bin hash_table_off");
   }
   const hashEnd = hashTableOff + hashEntryCount * 8;
-  if (hashEnd > fileSize) throw new Error("VEBN hash table exceeds file bounds");
+  if (hashEnd > fileSize) throw new Error("bin hash table exceeds file bounds");
   if ((strOff & 7) !== 0 || strOff < hashEnd || strOff + strSize > fileSize) {
-    throw new Error("Invalid VEBN string pool bounds");
+    throw new Error("Invalid bin string pool bounds");
   }
   if ((payOff & 7) !== 0 || payOff < strOff + strSize || payOff + paySize > fileSize) {
-    throw new Error("Invalid VEBN payload pool bounds");
+    throw new Error("Invalid bin payload pool bounds");
   }
 
   if (flags & BIN_FLAG_CHECKSUM) {
     const actualChecksum = fnv1a32(raw.subarray(BIN_HEADER_SIZE, fileSize));
     if (actualChecksum !== expectedChecksum) {
-      throw new Error("VEBN FNV-1a checksum mismatch");
+      throw new Error("bin FNV-1a checksum mismatch");
     }
   }
 
@@ -1114,18 +1123,19 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
     const childStart = dv.getUint32(recOff + 16, true);
     const childCount = dv.getUint32(recOff + 20, true);
     const valType = dv.getUint8(recOff + 28);
+    const recFlags = dv.getUint8(recOff + 29);
 
-    if (selfId !== expectedId) throw new Error("Corrupt VEBN record self_id");
+    if (selfId !== expectedId) throw new Error("Corrupt bin record self_id");
     if (expectedId === 0 && parentId !== BIN_INVALID_IDX) {
-      throw new Error("Corrupt VEBN root parent_id");
+      throw new Error("Corrupt bin root parent_id");
     }
     if (childCount > 0 && (childStart <= expectedId || childStart + childCount > nodeCount)) {
-      throw new Error("Corrupt VEBN child range");
+      throw new Error("Corrupt bin child range");
     }
 
     let name = "";
     if (nameLen > 0) {
-      if (nameOff + nameLen > strSize) throw new Error("Corrupt VEBN name offset");
+      if (nameOff + nameLen > strSize) throw new Error("Corrupt bin name offset");
       const key = nameOff + ":" + nameLen;
       let cached = nameCache.get(key);
       if (cached === undefined) {
@@ -1153,42 +1163,38 @@ export function decodeBinRecords(input: Uint8Array | ArrayBuffer): DecodedBinRec
         break;
       case BIN_STRING: {
         const pOff = Number(dv.getBigUint64(recOff + 32, true));
-        if (pOff + 4 > paySize) throw new Error("Corrupt VEBN string payload");
+        if (pOff + 4 > paySize) throw new Error("Corrupt bin string payload");
         const slen = payDv.getUint32(pOff, true);
-        if (pOff + 4 + slen > paySize) throw new Error("Truncated VEBN string payload");
+        if (pOff + 4 + slen > paySize) throw new Error("Truncated bin string payload");
         value = textDecoder.decode(payPool.subarray(pOff + 4, pOff + 4 + slen));
         break;
       }
       case BIN_BYTES: {
         const pOff = Number(dv.getBigUint64(recOff + 32, true));
-        if (pOff + 4 > paySize) throw new Error("Corrupt VEBN bytes payload");
+        if (pOff + 4 > paySize) throw new Error("Corrupt bin bytes payload");
         const blen = payDv.getUint32(pOff, true);
-        if (pOff + 4 + blen > paySize) throw new Error("Truncated VEBN bytes payload");
+        if (pOff + 4 + blen > paySize) throw new Error("Truncated bin bytes payload");
         value = payPool.slice(pOff + 4, pOff + 4 + blen);
         break;
       }
       case BIN_LIST:
       case BIN_DICT: {
         const pOff = Number(dv.getBigUint64(recOff + 32, true));
-        if (pOff === BIN_INVALID_IDX) {
-          value = valType === BIN_DICT ? EMPTY_DICT : EMPTY_LIST;
-          break;
-        }
-        if (pOff + 4 > paySize) throw new Error("Corrupt VEBN container payload");
+        if (pOff + 4 > paySize) throw new Error("Corrupt bin container payload");
         const mlen = payDv.getUint32(pOff, true);
-        if (pOff + 4 + mlen > paySize) throw new Error("Truncated VEBN container payload");
+        if (pOff + 4 + mlen > paySize) throw new Error("Truncated bin container payload");
         const sub = payPool.subarray(pOff + 4, pOff + 4 + mlen);
         const subDv = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
         const [decoded, end] = mpUnpack(sub, subDv, 0);
-        if (end !== mlen) throw new Error("Trailing VEBN container bytes");
+        if (end !== mlen) throw new Error("Trailing bin container bytes");
         value = decoded;
         break;
       }
       default:
-        throw new Error(`Unknown VEBN value type: ${valType}`);
+        throw new Error(`Unknown bin value type: ${valType}`);
     }
 
-    out[expectedId] = { name, value, childStart, childCount };
+    out[expectedId] = { name, value, childStart, childCount, flags: recFlags };
   }
 
   return out;

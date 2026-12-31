@@ -11,7 +11,7 @@ Aligned with C++ cpp/include/ve/core/schema.h:
 Built-in formats (zero third-party dependencies):
   - "json" : aligns with C++ schema::JsonS
   - "bin"  : byte-for-byte unified with C++ schema::BinS and ve::Asset
-             (VEBN v1 flat indexed binary tree, optional transparent RFC 1952 GZIP)
+             (VE bin v1 flat indexed binary tree, optional transparent RFC 1952 GZIP)
   - "xml"  : aligns with C++ schema::XmlS (`@attr` children <-> XML attributes, value <-> text)
   - "md"   : aligns with C++ schema::MdS (ATX headings <-> child hierarchy, `_title` / `_level`)
 """
@@ -22,27 +22,14 @@ import json
 from typing import Any, Dict, List, Optional, Protocol, Union
 
 from .asset import Asset
-from .bin_format import EMPTY_DICT, EMPTY_LIST, encode_bin_tree
+from .bin_format import BIN_NODE_DICT, BIN_NODE_LIST, encode_bin_tree
 from .data import COPY_DEFAULT, Data
 from .text_formats import export_md_tree, export_xml_tree, import_md_tree, import_xml_tree
 
 
-def _bin_encode_val(node: Union[Data, Asset], auto_ignore: bool) -> Any:
-    val = node.get()
-    if isinstance(node, Asset):
-        return node._value
-    if val is not None:
-        return val
-    for c in node:
-        if auto_ignore and c.name().startswith("_"):
-            continue
-        return None
+def _node_bin_flags(node: Union[Data, Asset]) -> int:
     cc, nc = node.capacity()
-    if nc >= 0:
-        return EMPTY_DICT
-    if cc >= 0:
-        return EMPTY_LIST
-    return None
+    return (BIN_NODE_LIST if (cc >= 0 or nc >= 0) else 0) | (BIN_NODE_DICT if nc >= 0 else 0)
 
 
 class SchemaFormat(Protocol):
@@ -103,7 +90,7 @@ class _JsonFormat:
 
 
 class _BinFormat:
-    """Unified VEBN v1 binary schema shared by C++ BinS/Asset, Python, and JS (optional GZIP)."""
+    """Unified VE bin v1 schema shared by C++ BinS/Asset, Python, and JS (optional GZIP)."""
 
     def _from_node(
         self,
@@ -116,8 +103,9 @@ class _BinFormat:
         return encode_bin_tree(
             node,
             lambda n: n.name(),
-            lambda n: _bin_encode_val(n, auto_ignore),
+            lambda n: n.get(),
             lambda n: n.children(),
+            get_flags=_node_bin_flags,
             auto_ignore=auto_ignore,
             compress=compress,
             checksum=checksum,

@@ -1,4 +1,4 @@
-"""Shared MessagePack codec for binary requests and VEBN values."""
+"""Shared MessagePack codec for binary requests and VE bin values."""
 
 import struct
 from typing import Any, Tuple

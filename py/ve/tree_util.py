@@ -87,10 +87,6 @@ def node_to_native(node: Any, depth: int = -1, auto_ignore: bool = True) -> Any:
     def _leaf_value(truncated: bool) -> Any:
         val = native_value(node.get())
         if val is not None:
-            if isinstance(val, dict) and not val:
-                return {}
-            if isinstance(val, list) and not val:
-                return []
             return val
         if truncated and node.count() > 0:
             for c in node:

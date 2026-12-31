@@ -129,7 +129,7 @@ export function nativeValue(value: unknown): unknown {
 
 /**
  * Direct native projection for both Data and Asset (zero temporary Data allocation).
- * Data empty containers come from `capacity()`; immutable Asset empty containers carry `{}` / `[]`.
+ * Empty containers come from `capacity()` on both Data and Asset while keeping `get()` null.
  */
 export function nodeToNative<N extends TreeNode<any>>(
   node: N,
@@ -138,13 +138,7 @@ export function nodeToNative<N extends TreeNode<any>>(
 ): unknown {
   const leafValue = (truncated: boolean): unknown => {
     const v = nativeValue(node.get());
-    if (v !== null && v !== undefined) {
-      if (Array.isArray(v) && v.length === 0) return [];
-      if (typeof v === "object" && !(v instanceof Uint8Array) && Object.keys(v).length === 0) {
-        return {};
-      }
-      return v;
-    }
+    if (v !== null && v !== undefined) return v;
     if (truncated && node.count() > 0) {
       for (const c of node) {
         const nm = c.name();
