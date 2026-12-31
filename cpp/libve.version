@@ -18,9 +18,13 @@
 
 VE_1.0 {
   global:
-    # All symbols in namespace ve:: (Itanium ABI: _ZN2ve... / _ZNK2ve... for const)
+    # All symbols in namespace ve:: (Itanium ABI: optional CV + ref-qualifiers before 2ve)
     _ZN2ve*;
     _ZNK2ve*;
+    _ZNR2ve*;
+    _ZNKR2ve*;
+    _ZNO2ve*;
+    _ZNKO2ve*;
 
     # The public Module::State stream operator is declared in the global namespace.
     _Zls*N2ve6Module5StateE;

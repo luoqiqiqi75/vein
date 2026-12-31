@@ -110,6 +110,24 @@ inline int run_all() {
     return failed > 0 ? 1 : 0;
 }
 
+template<typename A, typename B>
+inline void assert_eq(const A& a, const B& b, const char* file, int line, const char* expr_a, const char* expr_b) {
+    if (!(a == b)) {
+        std::ostringstream oss;
+        oss << "ASSERT_EQ( " << expr_a << " == " << expr_b << " )  got: " << a << " vs " << b;
+        report_failure(file, line, oss.str());
+    }
+}
+
+template<typename A, typename B>
+inline void assert_ne(const A& a, const B& b, const char* file, int line, const char* expr_a, const char* expr_b) {
+    if (a == b) {
+        std::ostringstream oss;
+        oss << "ASSERT_NE( " << expr_a << " != " << expr_b << " )  both: " << a;
+        report_failure(file, line, oss.str());
+    }
+}
+
 } // namespace ve_test
 
 // --- Public macros ---
@@ -128,24 +146,10 @@ inline int run_all() {
     do { if (!(expr)) ve_test::report_failure(__FILE__, __LINE__, "ASSERT( " #expr " )"); } while(0)
 
 #define VE_ASSERT_EQ(a, b) \
-    do { \
-        auto&& _a = (a); auto&& _b = (b); \
-        if (!(_a == _b)) { \
-            std::ostringstream _oss; \
-            _oss << "ASSERT_EQ( " #a " == " #b " )  got: " << _a << " vs " << _b; \
-            ve_test::report_failure(__FILE__, __LINE__, _oss.str()); \
-        } \
-    } while(0)
+    ve_test::assert_eq((a), (b), __FILE__, __LINE__, #a, #b)
 
 #define VE_ASSERT_NE(a, b) \
-    do { \
-        auto&& _a = (a); auto&& _b = (b); \
-        if (_a == _b) { \
-            std::ostringstream _oss; \
-            _oss << "ASSERT_NE( " #a " != " #b " )  both: " << _a; \
-            ve_test::report_failure(__FILE__, __LINE__, _oss.str()); \
-        } \
-    } while(0)
+    ve_test::assert_ne((a), (b), __FILE__, __LINE__, #a, #b)
 
 #define VE_ASSERT_NEAR(a, b, eps) \
     do { \
