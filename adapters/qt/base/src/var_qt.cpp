@@ -1,4 +1,4 @@
-#include "ve/qt/var_qt.h"
+#include "ve/qt/var.h"
 
 #include <QJsonArray>
 #include <QtGlobal>
@@ -207,8 +207,8 @@ Var qJsonValueToVar(const QJsonValue& j)
     }
     if (j.isDouble()) {
         const double d = j.toDouble();
-        constexpr double kMaxExactInt = 9007199254740992.0; // 2^53
-        if (std::isfinite(d) && d >= -kMaxExactInt && d <= kMaxExactInt) {
+        constexpr double MAX_EXACT_INT = 9007199254740992.0; // 2^53
+        if (std::isfinite(d) && d >= -MAX_EXACT_INT && d <= MAX_EXACT_INT) {
             const auto i = static_cast<std::int64_t>(d);
             if (static_cast<double>(i) == d) {
                 return Var(i);

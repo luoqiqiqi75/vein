@@ -1,5 +1,5 @@
 // ----------------------------------------------------------------------------
-// qt_global.h — DLL export macro for libveqt (separate from core VE_API)
+// global.h — DLL export macro for libveqt (separate from core VE_API)
 // ----------------------------------------------------------------------------
 #pragma once
 

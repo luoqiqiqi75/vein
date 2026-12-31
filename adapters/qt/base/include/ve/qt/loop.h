@@ -1,17 +1,26 @@
 // ----------------------------------------------------------------------------
-// qt_loop.h - Qt Loop implementations
+// loop.h — Qt Loop implementations and QCoreApplication early setup
 // ----------------------------------------------------------------------------
 #pragma once
 
 #include "ve/core/loop.h"
-#include "ve/qt/qt_global.h"
+#include "ve/qt/global.h"
 
 class QCoreApplication;
 class QEventLoop;
 
+namespace ve {
+class Data;
+} // namespace ve
+
 namespace ve::qt {
 
-// QObject timerEvent scheduler shared by both Qt loops (defined in qt_module.cpp).
+/// Reads `cfg` if supplied, else `ve/qt/config` (never `ve/entry`), and applies
+/// Qt application attributes (before QCoreApplication exists), environment
+/// variables, and deduplicated PATH-style prepends.
+VE_QT_API void setupQCoreApplication(const Data* cfg = nullptr);
+
+// QObject timerEvent scheduler shared by both Qt loops (defined in qt_loop.cpp).
 class QtTimers;
 
 class VE_QT_API QtLoop : public Loop
@@ -27,8 +36,8 @@ public:
     bool        removeTimer(TimerHandle handle) override;
 
 private:
-    QEventLoop* loop_ = nullptr;
-    std::unique_ptr<QtTimers> timers_;
+    QEventLoop* _loop = nullptr;
+    std::unique_ptr<QtTimers> _timers;
 };
 
 class VE_QT_API QtMainLoop : public Loop
@@ -48,8 +57,8 @@ public:
     bool        removeTimer(TimerHandle handle) override;
 
 private:
-    QCoreApplication* app_ = nullptr;
-    std::unique_ptr<QtTimers> timers_;
+    QCoreApplication* _app = nullptr;
+    std::unique_ptr<QtTimers> _timers;
 };
 
 } // namespace ve::qt

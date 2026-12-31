@@ -1,0 +1,38 @@
+{
+  "instruction": {
+    "description": "Qt runtime integration commands."
+  },
+  "info": {
+    "instruction": {
+      "description": "Show Qt runtime status",
+      "usage": "qt.info",
+      "input_schema": {
+        "type": "object",
+        "properties": {}
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "app_type":                  { "type": "string",  "description": "Qt application type (gui, core, or external)" },
+          "owns_app":                  { "type": "boolean", "description": "whether ve.qt owns the QCoreApplication instance" },
+          "qt_version":                { "type": "string",  "description": "runtime Qt version string" },
+          "platform":                  { "type": "string",  "description": "active Qt platform plugin name, or core when headless" },
+          "message_handler_installed": { "type": "boolean", "description": "whether the Qt-to-veLog message handler is installed" }
+        }
+      }
+    }
+  },
+  "quit": {
+    "instruction": {
+      "description": "Quit the Qt application loop",
+      "usage": "qt.quit [code]",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "code": { "type": "integer", "default": 0, "description": "process exit code" }
+        },
+        "required": []
+      }
+    }
+  }
+}

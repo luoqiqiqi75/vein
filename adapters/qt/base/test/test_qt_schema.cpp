@@ -1,5 +1,5 @@
 #include "qt_test.h"
-#include "ve/qt/schema_qt.h"
+#include "ve/qt/schema.h"
 
 using namespace ve;
 
@@ -35,4 +35,16 @@ VE_TEST(qt_schema_data_and_asset) {
     VE_ASSERT(fromAsset<QVariantS>(first.root()) == variant);
     VE_ASSERT(fromNode<QJsonS>(first.root()) == fromData<QJsonS>(&data));
     VE_ASSERT(fromNode<QVariantS>(second.root()) == fromData<QVariantS>(&data));
+
+    Data json_roundtrip;
+    VE_ASSERT(toData<QJsonS>(&json_roundtrip, json));
+    VE_ASSERT_EQ(json_roundtrip.get("child/number").toInt(), 17);
+
+    Data variant_roundtrip;
+    VE_ASSERT(toData<QVariantS>(&variant_roundtrip, variant));
+    VE_ASSERT_EQ(variant_roundtrip.get("child/number").toInt(), 17);
+
+    // Qt schema formats are compile-time only (not registered as string runtime formats).
+    VE_ASSERT(!hasSchemaFormat("qjson"));
+    VE_ASSERT(!hasSchemaFormat("qvariant"));
 }

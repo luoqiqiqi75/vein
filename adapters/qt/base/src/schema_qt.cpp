@@ -1,5 +1,5 @@
 // schema_qt.cpp — QJsonS / QVariantS format implementation
-#include "ve/qt/schema_qt.h"
+#include "ve/qt/schema.h"
 
 namespace ve::schema {
 

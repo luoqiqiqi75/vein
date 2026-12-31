@@ -4,7 +4,7 @@
 
 #include "qt_test.h"
 
-#include "ve/qt/qt_loop.h"
+#include "ve/qt/loop.h"
 #include "ve/core/object.h"
 
 #include <QCoreApplication>

@@ -1,10 +1,10 @@
 // ----------------------------------------------------------------------------
-// var_qt.h — Var / QVariant / QJsonValue bridging (UTF-8 for QString)
+// var.h — Var / QVariant / QJsonValue bridging (UTF-8 for QString)
 // ----------------------------------------------------------------------------
 #pragma once
 
 #include "ve/core/var.h"
-#include "ve/qt/qt_global.h"
+#include "ve/qt/global.h"
 
 #include <QJsonArray>
 #include <QJsonObject>

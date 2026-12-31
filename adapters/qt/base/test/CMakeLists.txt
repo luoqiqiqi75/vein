@@ -1,21 +1,23 @@
 # =============================================================================
-# qt/test/CMakeLists.txt — veqt_test executable (Qt loop + timer scheduling)
+# adapters/qt/base/test/CMakeLists.txt — veqt_test (ve.qt unit tests)
 # =============================================================================
 
-message(STATUS "")
-message(STATUS "[veqt_test]  Qt unit tests")
+message(STATUS "    + veqt_test")
 
-file(GLOB_RECURSE _QT_TEST_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp)
+add_executable(veqt_test
+    main.cpp
+    test_qt_data_bridge.cpp
+    test_qt_loop.cpp
+    test_qt_module.cpp
+    test_qt_schema.cpp
+)
 
-add_executable(veqt_test ${_QT_TEST_SOURCES})
-
-# ve_test.h is shared with the core test target
 target_include_directories(veqt_test PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${PROJECT_SOURCE_DIR}/cpp/test
 )
 
-target_link_libraries(veqt_test PRIVATE ${VE_QT_LIBRARY})
+target_link_libraries(veqt_test PRIVATE Vein::veqt)
 add_test(NAME veqt_test COMMAND veqt_test)
 
 if(UNIX AND NOT ANDROID)
@@ -23,5 +25,3 @@ if(UNIX AND NOT ANDROID)
 elseif(ANDROID)
     target_link_libraries(veqt_test PRIVATE dl)
 endif()
-
-message(STATUS "")

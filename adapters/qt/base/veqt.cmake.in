@@ -1,26 +1,19 @@
-# Installed by adapters/qt/CMakeLists.txt — creates imported target Vein::veqt.
+# Installed by adapters/qt/base/CMakeLists.txt — creates imported target Vein::veqt.
 if(NOT TARGET Vein::veqt)
   if(DEFINED PACKAGE_PREFIX_DIR)
     set(_ve_qt_prefix "${PACKAGE_PREFIX_DIR}")
   else()
     get_filename_component(_ve_qt_prefix "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
   endif()
-  # Core-only consumers can still load Vein without a Qt SDK.
-  set(_ve_qt_components Core)
-  set(_ve_qt_links Qt@QT_VERSION_MAJOR@::Core)
-  if(@_VE_QT_HAS_QML@)
-    list(APPEND _ve_qt_components Qml)
-    list(APPEND _ve_qt_links Qt@QT_VERSION_MAJOR@::Qml)
-  endif()
-  find_package(Qt@QT_VERSION_MAJOR@ QUIET COMPONENTS ${_ve_qt_components})
+  find_package(Qt@QT_VERSION_MAJOR@ QUIET COMPONENTS Core)
   if(NOT Qt@QT_VERSION_MAJOR@_FOUND)
-    set(Vein_veqt_NOT_FOUND_MESSAGE "veqt requires Qt@QT_VERSION_MAJOR@ ${_ve_qt_components}")
+    set(Vein_veqt_NOT_FOUND_MESSAGE "veqt requires Qt@QT_VERSION_MAJOR@ Core")
     return()
   endif()
   add_library(Vein::veqt SHARED IMPORTED GLOBAL)
   set_target_properties(Vein::veqt PROPERTIES
     INTERFACE_INCLUDE_DIRECTORIES "${_ve_qt_prefix}/include"
-    INTERFACE_LINK_LIBRARIES "Vein::ve;${_ve_qt_links}"
+    INTERFACE_LINK_LIBRARIES "Vein::ve;Qt@QT_VERSION_MAJOR@::Core"
   )
   if(WIN32)
     set_target_properties(Vein::veqt PROPERTIES
@@ -32,7 +25,5 @@ if(NOT TARGET Vein::veqt)
       IMPORTED_LOCATION "${_ve_qt_prefix}/lib/@CMAKE_SHARED_LIBRARY_PREFIX@@VE_QT_LIBRARY@@CMAKE_SHARED_LIBRARY_SUFFIX@"
     )
   endif()
-  unset(_ve_qt_components)
-  unset(_ve_qt_links)
   unset(_ve_qt_prefix)
 endif()
