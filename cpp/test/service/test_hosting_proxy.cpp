@@ -346,7 +346,23 @@ public:
         return code;
     }
 
-    TestHttpResponse readResponse(bool headOnly = false)
+    void setRecvBuf(int bytes)
+    {
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+    }
+
+    void readSome(std::size_t min_bytes)
+    {
+        while (rxBuf_.size() < min_bytes) {
+            char tmp[1024];
+            int n = static_cast<int>(::recv(fd_, tmp, sizeof(tmp), 0));
+            require(n > 0, "socket read failed waiting for initial bytes");
+            rxBuf_.append(tmp, static_cast<std::size_t>(n));
+        }
+    }
+
+    TestHttpResponse readResponse(bool headOnly = false, int recv_chunk = 16384,
+                                  std::chrono::milliseconds pace = 0ms)
     {
         struct ParseCtx {
             TestHttpResponse resp;
@@ -407,13 +423,16 @@ public:
                 require(parser.http_errno == HPE_OK, "HTTP response parse error");
             }
             char tmp[16384];
-            int n = static_cast<int>(::recv(fd_, tmp, sizeof(tmp), 0));
+            const int want = (recv_chunk > 0 && recv_chunk < static_cast<int>(sizeof(tmp)))
+                ? recv_chunk : static_cast<int>(sizeof(tmp));
+            int n = static_cast<int>(::recv(fd_, tmp, want, 0));
             if (n == 0) {
                 http_parser_execute(&parser, &settings, "", 0);
                 break;
             }
             require(n > 0, "proxy request failed at transport");
             rxBuf_.append(tmp, static_cast<std::size_t>(n));
+            if (pace.count() > 0) std::this_thread::sleep_for(pace);
         }
         require(ctx.complete, "incomplete HTTP response");
         return std::move(ctx.resp);
@@ -640,13 +659,143 @@ int main(int argc, char** argv)
         if (madeIndex) std::filesystem::remove("index.html");
         require(missing.status == HTTP_STATUS_NOT_FOUND, "rootless SPA mount served working directory");
         std::cout << "PASS rootless SPA mount returns 404\n";
+
+        {
+            // Dynamic mount + trailing-slash prefix + empty->set->updated->cleared proxy target
+            auto sub_root = root / "trail_dir";
+            std::filesystem::create_directory(sub_root);
+            std::ofstream(sub_root / "home.html") << "trail-home";
+
+            auto mounts_d = d("ve/service/hosting/server/http/config/mounts");
+            auto trail = mounts_d->append();
+            trail->set("prefix", "/trail/");
+            trail->set("root", sub_root.string());
+            trail->set("default_file", "home.html");
+            trail->set("spa_fallback", true);
+            auto trail_rule = trail->at("proxy")->append();
+            trail_rule->set("prefix", "/api/");
+            trail_rule->set("target", "");
+
+            // Empty target disables proxy and falls back to SPA static file.
+            auto spa = request(port, "/trail/api/echo");
+            require(spa.status == HTTP_STATUS_OK && spa.body == "trail-home",
+                    "empty dynamic target did not fall back to static SPA");
+
+            // Populating target enables proxying immediately even with trailing slashes.
+            trail_rule->set("target", "http://127.0.0.1:" + std::to_string(upstream.port()) + "/v2");
+            auto p1 = request(port, "/trail/api/echo");
+            require(p1.status == HTTP_STATUS_OK && p1.body.find("/v2/echo") == 0,
+                    "trailing-slash dynamic target enable failed");
+
+            // Updating target live takes effect without external bindings.
+            trail_rule->set("target", "http://127.0.0.1:" + std::to_string(upstream.port()) + "/v3");
+            auto p2 = request(port, "/trail/api/echo");
+            require(p2.status == HTTP_STATUS_OK && p2.body.find("/v3/echo") == 0,
+                    "trailing-slash dynamic target update failed");
+
+            // Removing the mount live stops routing immediately.
+            mounts_d->remove(trail);
+            auto gone = request(port, "/trail/api/echo");
+            require(gone.status == HTTP_STATUS_NOT_FOUND, "removed mount still served requests");
+            std::cout << "PASS dynamic mounts, trailing-slash prefixes, and live proxy updates\n";
+        }
+
+        {
+            // Standalone HostingServer reads config/mounts directly with no HostingModule.
+            auto standalone_port = unusedPort();
+            Data standalone_node("http");
+            standalone_node.set("config/port", standalone_port);
+            standalone_node.set("config/max_retry", 0);
+            auto sm = standalone_node.at("config/mounts")->append();
+            sm->set("prefix", "/");
+            sm->set("root", root.string());
+            auto sr = sm->at("proxy")->append();
+            sr->set("prefix", "/dyn/");
+            sr->set("target", "http://127.0.0.1:" + std::to_string(upstream.port()) + "/v1");
+
+            service::HostingServer standalone(&standalone_node);
+            require(standalone.start(), "standalone HostingServer failed to start");
+            require(request(standalone_port, "/dyn/echo").body.find("/v1/echo") == 0,
+                    "standalone HostingServer initial proxy failed");
+            sr->set("target", "http://127.0.0.1:" + std::to_string(upstream.port()) + "/v9");
+            require(request(standalone_port, "/dyn/echo").body.find("/v9/echo") == 0,
+                    "standalone HostingServer dynamic target update failed");
+            standalone.stop();
+            std::cout << "PASS standalone HostingServer reads config/mounts live\n";
+        }
+
+        {
+            // HTTP/1.1 pipelined static (large + HEAD + 404) and proxy requests never interleave.
+            std::string large(300 * 1024, '\0');
+            for (std::size_t i = 0; i < large.size(); ++i) large[i] = static_cast<char>((i * 31) & 0xFF);
+
+            BlockingSocket sock;
+            sock.connect(port);
+            sock.writeAll(
+                "GET /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "HEAD /big.bin HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /does-not-exist HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                "GET /api/echo HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+            auto r1 = sock.readResponse();
+            require(r1.status == HTTP_STATUS_OK && r1.body == large,
+                    "pipelined large static response corrupted");
+            auto r2 = sock.readResponse(true);
+            require(r2.status == HTTP_STATUS_OK && r2.body.empty(),
+                    "pipelined HEAD static response failed");
+            auto r3 = sock.readResponse();
+            require(r3.status == HTTP_STATUS_NOT_FOUND,
+                    "pipelined 404 static response failed");
+            auto r4 = sock.readResponse();
+            require(r4.status == HTTP_STATUS_OK && r4.body.find("/v2/echo") == 0,
+                    "pipelined proxy response after static failed or interleaved");
+            std::cout << "PASS pipelined static + HEAD + 404 + proxy keep-alive\n";
+        }
+
+        {
+            // Event-driven backpressure streaming: 2 MiB file (> 512 KiB high-water) to slow reader.
+            std::string huge(2 * 1024 * 1024, '\0');
+            for (std::size_t i = 0; i < huge.size(); ++i) huge[i] = static_cast<char>((i * 131 + 7) & 0xFF);
+            {
+                std::ofstream hf(root / "huge.bin", std::ios::binary);
+                hf.write(huge.data(), static_cast<std::streamsize>(huge.size()));
+            }
+
+            // Keep-alive slow download followed by another request on the same socket.
+            {
+                BlockingSocket sock;
+                sock.connect(port, 20s);
+                sock.setRecvBuf(8192);
+                sock.writeAll("GET /huge.bin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                auto r1 = sock.readResponse(false, 8192, 1ms);
+                require(r1.status == HTTP_STATUS_OK && r1.body == huge,
+                        "slow-reader keep-alive 2 MiB static download differed");
+                sock.writeAll("GET /probe.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                auto r2 = sock.readResponse();
+                require(r2.status == HTTP_STATUS_OK && r2.body == "static-ok",
+                        "follow-up request after backpressured static download failed");
+            }
+
+            // Connection: close slow download delivers all bytes before EOF.
+            {
+                BlockingSocket sock;
+                sock.connect(port, 20s);
+                sock.setRecvBuf(8192);
+                sock.writeAll("GET /huge.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+                auto r = sock.readResponse(false, 8192, 1ms);
+                require(r.status == HTTP_STATUS_OK && r.body == huge,
+                        "slow-reader Connection:close 2 MiB static download truncated");
+            }
+            std::cout << "PASS event-driven static backpressure (keep-alive and close)\n";
+        }
+
         if (argc == 2 && std::string(argv[1]) == "--long-timeout") {
             require(request(port, "/long/long-delay", {}, false, 40s).status == HTTP_STATUS_OK,
                     "request lasting more than 30 seconds failed");
             std::cout << "PASS 31-second upstream with configured 35-second deadline\n";
         }
-        // Stop with both a partial upload and an upstream request still active.
-        BlockingSocket upload, waiting;
+        // Stop with a partial upload, an upstream request, and a backpressured static download active.
+        BlockingSocket upload, waiting, stalled_static;
         std::size_t beforeBytes;
         int beforeRequests;
         {
@@ -656,8 +805,12 @@ int main(int argc, char** argv)
         }
         upload.connect(port);
         waiting.connect(port);
+        stalled_static.connect(port);
+        stalled_static.setRecvBuf(4096);
         upload.writeAll("POST /long/echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999\r\n\r\na");
         waiting.writeAll("GET /long/long-delay HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stalled_static.writeAll("GET /huge.bin HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        stalled_static.readSome(1024);
         {
             std::unique_lock<std::mutex> lock(upstream.seen.mutex);
             require(upstream.seen.changed.wait_for(lock, 2s, [&] {
@@ -666,8 +819,8 @@ int main(int argc, char** argv)
         }
         const auto start = std::chrono::steady_clock::now();
         entry::deinit();
-        require(std::chrono::steady_clock::now() - start < 3s, "proxy shutdown waited for upstream deadline");
-        std::cout << "PASS shutdown cancels active proxy operations\n";
+        require(std::chrono::steady_clock::now() - start < 3s, "proxy shutdown waited for active operations");
+        std::cout << "PASS shutdown cancels active proxy and backpressured static operations\n";
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         result = 1;

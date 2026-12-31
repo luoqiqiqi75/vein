@@ -145,30 +145,57 @@ public:
     bool isRunning() const noexcept { return _tcp.isRunning(); }
     uint16_t localPort() const noexcept { return _tcp.localPort(); }
 
-    void sendResponse(const std::weak_ptr<hv::SocketChannel>& weakCh,
-                      const HttpResponse& rep, bool keepAlive, bool headOnly = false)
+    void sendResponse(const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                      const HttpResponse& rep, bool keep_alive, bool head_only = false)
     {
-        _tcp.send(weakCh, rep.serialize(keepAlive, headOnly), !keepAlive);
+        sendStaticChunk(weak_ch, rep.serialize(keep_alive, head_only), true, keep_alive);
     }
 
-    std::size_t sendChunkSync(const std::weak_ptr<hv::SocketChannel>& weak_ch,
-                              std::string data, bool close_after = false)
+    void sendStaticChunk(const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                         std::string data, bool is_final, bool keep_alive,
+                         std::size_t high_water = 0, std::size_t low_water = 0,
+                         std::function<void()> on_ready = {})
     {
-        return runSync(_tcp.loop(), [weak_ch, data = std::move(data), close_after]() mutable -> std::size_t {
+        auto loop = _tcp.loop();
+        if (!loop || !loop->isRunning() || !_tcp.isRunning()) return;
+        loop->queueInLoop([weak_ch, data = std::move(data), is_final, keep_alive,
+                           high_water, low_water, on_ready = std::move(on_ready)]() mutable {
             auto ch = weak_ch.lock();
-            if (!ch || !ch->isConnected()) return (std::numeric_limits<std::size_t>::max)();
-            if (!data.empty()) ch->write(data.data(), static_cast<int>(data.size()));
-            if (close_after) ch->close(true);
-            return hio_write_bufsize(ch->io());
-        });
-    }
+            if (!ch || !ch->isConnected()) return;
+            auto conn = ch->getContextPtr<Conn>();
+            if (!conn || conn->mode != Conn::Mode::STATIC_STREAMING) return;
 
-    std::size_t writeBufSize(const std::weak_ptr<hv::SocketChannel>& weak_ch)
-    {
-        return runSync(_tcp.loop(), [weak_ch]() -> std::size_t {
-            auto ch = weak_ch.lock();
-            if (!ch || !ch->isConnected()) return (std::numeric_limits<std::size_t>::max)();
-            return hio_write_bufsize(ch->io());
+            if (!data.empty()) {
+                if (ch->write(data.data(), static_cast<int>(data.size())) < 0) {
+                    return;
+                }
+            }
+
+            if (is_final) {
+                conn->finishExchange(ch, keep_alive);
+                return;
+            }
+
+            if (!on_ready) return;
+
+            if (high_water == 0 || ch->writeBufsize() <= high_water) {
+                on_ready();
+                return;
+            }
+
+            ch->onwrite = [weak_ch, low_water, on_ready = std::move(on_ready)](hv::Buffer*) mutable {
+                auto c = weak_ch.lock();
+                if (!c) return;
+                if (!c->isConnected()) {
+                    c->onwrite = nullptr;
+                    return;
+                }
+                if (c->writeBufsize() <= low_water) {
+                    auto cb = std::move(on_ready);
+                    c->onwrite = nullptr;
+                    if (cb) cb();
+                }
+            };
         });
     }
 
@@ -183,6 +210,7 @@ private:
         enum class Mode {
             HEADERS,
             STATIC_DISCARD,
+            STATIC_STREAMING,
             PROXY_CONNECTING,
             PROXY_STREAMING,
             DRAIN_AND_CLOSE,
@@ -515,10 +543,14 @@ private:
             reqComplete = true;
 
             if (mode == Mode::STATIC_DISCARD) {
-                if (auto ch = weakCh.lock(); ch && owner->onStaticRequest) {
+                if (auto ch = weakCh.lock(); ch && ch->isConnected() && owner->onStaticRequest) {
+                    mode = Mode::STATIC_STREAMING;
+                    ch->stopRead();
+                    http_parser_pause(p, 1);
                     HttpRequest completed = std::move(req);
                     req = HttpRequest{};
                     owner->onStaticRequest(ch, std::move(completed));
+                    return 0;
                 }
                 mode = Mode::HEADERS;
                 return 0;
@@ -564,8 +596,34 @@ private:
         {
             mode = Mode::CLOSED;
             proxyFinished = true;
+            if (auto ch = weakCh.lock()) {
+                ch->onwrite = nullptr;
+            }
             cancelLinger();
             cleanupUpstream();
+        }
+
+        void finishExchange(const ChannelPtr& ch, bool keep_alive)
+        {
+            if (mode == Mode::CLOSED || mode == Mode::DRAIN_AND_CLOSE) return;
+            if (!ch || !ch->isConnected()) {
+                mode = Mode::CLOSED;
+                return;
+            }
+            ch->onwrite = nullptr;
+            if (!keep_alive) {
+                mode = Mode::CLOSED;
+                ch->close(false);
+                return;
+            }
+            mode = Mode::HEADERS;
+            resetReqParser();
+            ch->startRead();
+            if (!nextReqTail.empty()) {
+                std::string tail = std::move(nextReqTail);
+                nextReqTail.clear();
+                onDownstreamData(tail);
+            }
         }
 
         // ---- Upstream proxy exchange (all on owning hv::EventLoop thread) ----
@@ -903,27 +961,7 @@ private:
             }
 
             cleanupUpstream();
-
-            if (!ch || !ch->isConnected()) {
-                mode = Mode::CLOSED;
-                return 0;
-            }
-
-            if (!respKeepAlive) {
-                mode = Mode::CLOSED;
-                ch->close(false);
-                return 0;
-            }
-
-            // Reuse downstream keep-alive connection for the next request.
-            mode = Mode::HEADERS;
-            resetReqParser();
-            ch->startRead();
-            if (!nextReqTail.empty()) {
-                std::string tail = std::move(nextReqTail);
-                nextReqTail.clear();
-                onDownstreamData(tail);
-            }
+            finishExchange(ch, respKeepAlive);
             return 0;
         }
     };

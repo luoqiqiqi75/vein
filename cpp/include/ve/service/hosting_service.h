@@ -22,18 +22,6 @@ public:
     explicit HostingServer(Data* node);
     ~HostingServer();
 
-    void addMount(const std::string& prefix, const std::string& root,
-                  const std::string& defaultFile = "index.html",
-                  bool spaFallback = false);
-
-    void addMountProxy(const std::string& mountPrefix,
-                       const std::string& proxyPrefix,
-                       const std::string& target);
-
-    bool updateMountProxy(const std::string& mountPrefix,
-                          const std::string& proxyPrefix,
-                          const std::string& target);
-
     bool start();
     void stop(bool wait = true);
 

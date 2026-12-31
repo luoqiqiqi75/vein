@@ -34,7 +34,7 @@
 ## Concurrency & Runtime Hygiene
 
 - **No speculative locks**: Never introduce synchronization primitives where there is no genuine concurrent access.
-- **No polling or surprise timers**: Avoid application-layer polling and unrequested background timers or heartbeats; follow underlying transport defaults unless explicitly configured.
+- **No polling or surprise timers**: Strictly forbid polling loops—including sleep-based wait, retry, or backpressure loops—and unrequested background timers or heartbeats. Always drive progress through event-loop callbacks, completion hooks, or condition notifications, and follow underlying transport defaults unless explicitly configured.
 
 ## C++ Hygiene
 

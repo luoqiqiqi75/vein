@@ -170,6 +170,7 @@ public:
                 if (ch) active.push_back(ch);
             });
             for (auto& ch : active) {
+                ch->onwrite = nullptr;
                 ch->close(false);
             }
         });

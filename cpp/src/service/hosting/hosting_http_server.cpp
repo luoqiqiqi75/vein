@@ -135,63 +135,9 @@ static bool isWithinRoot(const std::filesystem::path& root_canon,
     return true;
 }
 
-// ============================================================================
-// Private
-// ============================================================================
-
-struct HostingServer::Private
-{
-    Data* node = nullptr;
-    std::string host = "0.0.0.0";
-    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
-    transport::HttpProxyServer server{runtime->nextLoop()};
-    uint64_t maxRequestBodyBytes = 64ull * 1024 * 1024;
-    ConnectionLoops<ExecutionConnection> connections{"hosting.http"};
-    std::mutex mountsMutex;
-
-    struct ProxyRule {
-        std::string prefix;
-        std::string targetHost;
-        std::string targetPort;
-        std::string targetPath;
-        bool        isHttps   = false;
-        uint32_t    timeoutMs = 30000;
-    };
-
-    struct Mount {
-        std::string prefix;
-        std::string root;
-        std::string defaultFile = "index.html";
-        bool spaFallback = false;
-        std::vector<ProxyRule> proxyRules;
-    };
-
-    std::vector<Mount> mounts; // sorted by prefix length descending (longest first)
-
-    static void fillRuleFromUrl(ProxyRule& rule, const std::string& target)
-    {
-        HUrl u;
-        u.parse(target);
-        rule.isHttps    = transport::iequals(u.scheme, "https");
-        rule.targetHost = u.host;
-        int port = u.port > 0 ? u.port : (rule.isHttps ? 443 : 80);
-        rule.targetPort = std::to_string(port);
-        rule.targetPath = u.path;
-        while (!rule.targetPath.empty() && rule.targetPath.back() == '/')
-            rule.targetPath.pop_back();
-    }
-
-    Mount* findMount(const std::string& reqPath);
-    void addMountProxy(const std::string& mountPrefix, const std::string& proxyPrefix,
-                       const std::string& target, uint32_t timeoutMs);
-    std::optional<transport::ProxyTarget> resolveProxy(std::string_view target);
-    bool resolveStaticFile(const Mount& mount, const std::string& raw_rel,
-                           std::filesystem::path& out_path, std::string& out_mime);
-    bool streamStaticFile(const std::filesystem::path& file_path, const std::string& mime,
-                          const std::weak_ptr<hv::SocketChannel>& weak_ch,
-                          const std::shared_ptr<ExecutionConnection>& st,
-                          bool keep_alive, bool head_only);
-};
+static constexpr std::size_t STATIC_CHUNK_BYTES = 64 * 1024;
+static constexpr std::size_t STATIC_HIGH_WATER  = 512 * 1024;
+static constexpr std::size_t STATIC_LOW_WATER   = 256 * 1024;
 
 static std::string normalizePrefix(std::string p)
 {
@@ -199,66 +145,132 @@ static std::string normalizePrefix(std::string p)
     return p;
 }
 
-HostingServer::Private::Mount* HostingServer::Private::findMount(const std::string& reqPath)
+struct StaticFileStream
 {
-    for (auto& m : mounts) {
-        if (m.prefix == "/" || m.prefix.empty()) continue; // root mount checked last
-        if (reqPath.size() >= m.prefix.size() &&
-            reqPath.substr(0, m.prefix.size()) == m.prefix &&
-            (reqPath.size() == m.prefix.size() || reqPath[m.prefix.size()] == '/')) {
-            return &m;
+    std::ifstream file;
+    uint64_t      remaining = 0;
+    bool          keep_alive = false;
+};
+
+struct HostingConnection : ExecutionConnection
+{
+    std::unique_ptr<StaticFileStream> stream;
+};
+
+// ============================================================================
+// Private
+// ============================================================================
+
+struct HostingServer::Private
+{
+    struct MatchedMount {
+        const Data* node = nullptr;
+        std::string prefix;
+    };
+
+    Data* node = nullptr;
+    std::shared_ptr<ServerRuntime> runtime{serverRuntime()};
+    transport::HttpProxyServer server{runtime->nextLoop()};
+    ConnectionLoops<HostingConnection> connections{"hosting.http"};
+
+    MatchedMount matchMount(const std::string& req_path) const;
+    std::optional<transport::ProxyTarget> resolveProxy(std::string_view target);
+    bool resolveStaticFile(const std::string& root, const std::string& default_file,
+                           const std::string& raw_rel,
+                           std::filesystem::path& out_path, std::string& out_mime);
+    bool streamStaticFile(const std::filesystem::path& file_path, const std::string& mime,
+                          const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                          const std::shared_ptr<HostingConnection>& st,
+                          bool keep_alive, bool head_only);
+    void scheduleStaticPump(const std::weak_ptr<HostingConnection>& weak_state,
+                            const std::weak_ptr<hv::SocketChannel>& weak_ch);
+    void pumpStaticStream(const std::shared_ptr<HostingConnection>& st,
+                          const std::weak_ptr<hv::SocketChannel>& weak_ch);
+};
+
+HostingServer::Private::MatchedMount HostingServer::Private::matchMount(const std::string& req_path) const
+{
+    const Data* mounts = node->find("config/mounts");
+    if (!mounts) return {};
+
+    MatchedMount best;
+    MatchedMount root_fallback;
+    for (const Data* mount : mounts->children()) {
+        std::string prefix = normalizePrefix(mount->get("prefix").toString("/"));
+        if (prefix == "/" || prefix.empty()) {
+            if (!root_fallback.node) {
+                root_fallback = {mount, std::move(prefix)};
+            }
+            continue;
+        }
+        if (req_path.size() >= prefix.size() &&
+            req_path.compare(0, prefix.size(), prefix) == 0 &&
+            (req_path.size() == prefix.size() || req_path[prefix.size()] == '/')) {
+            if (!best.node || prefix.size() > best.prefix.size()) {
+                best = {mount, std::move(prefix)};
+            }
         }
     }
-    for (auto& m : mounts) {
-        if (m.prefix == "/" || m.prefix.empty()) return &m;
-    }
-    return nullptr;
+    return best.node ? best : root_fallback;
 }
 
 std::optional<transport::ProxyTarget> HostingServer::Private::resolveProxy(std::string_view target)
 {
-    std::string reqTarget(target);
-    std::string reqPath = reqTarget.substr(0, reqTarget.find_first_of("?#"));
-    std::lock_guard<std::mutex> lock(mountsMutex);
-    auto mount = findMount(reqPath);
-    if (!mount) return std::nullopt;
-    std::string relPath = reqPath;
-    if (mount->prefix != "/" && !mount->prefix.empty())
-        relPath = reqPath.substr(mount->prefix.size());
-    for (const auto& rule : mount->proxyRules) {
-        if (rule.prefix != "/") {
-            if (relPath.size() < rule.prefix.size()) continue;
-            if (relPath.substr(0, rule.prefix.size()) != rule.prefix) continue;
-            if (relPath.size() > rule.prefix.size() && relPath[rule.prefix.size()] != '/') continue;
+    std::string req_target(target);
+    std::string req_path = req_target.substr(0, req_target.find_first_of("?#"));
+    auto matched = matchMount(req_path);
+    if (!matched.node) return std::nullopt;
+
+    const Data* proxy = matched.node->find("proxy");
+    if (!proxy) return std::nullopt;
+
+    const bool is_root_mount = (matched.prefix == "/" || matched.prefix.empty());
+    const std::string rel_path = is_root_mount ? req_path : req_path.substr(matched.prefix.size());
+
+    for (const Data* rule : proxy->children()) {
+        const std::string rule_prefix = normalizePrefix(rule->get("prefix").toString());
+        if (rule_prefix.empty()) continue;
+        if (rule_prefix != "/") {
+            if (rel_path.size() < rule_prefix.size()) continue;
+            if (rel_path.compare(0, rule_prefix.size(), rule_prefix) != 0) continue;
+            if (rel_path.size() > rule_prefix.size() && rel_path[rule_prefix.size()] != '/') continue;
         }
 
-        if (rule.targetHost.empty()) continue;
+        const std::string target_url = rule->get("target").toString();
+        if (target_url.empty()) continue;
 
-        std::string afterMount = reqTarget.substr(mount->prefix == "/" ? 0 : mount->prefix.size());
-        std::string remaining;
-        if (rule.prefix == "/") {
-            if (!rule.targetPath.empty() && rule.targetPath.back() == '/' && !afterMount.empty() && afterMount[0] == '/')
-                remaining = afterMount.substr(1);
-            else
-                remaining = afterMount;
-        } else {
-            remaining = afterMount.substr(rule.prefix.size());
+        HUrl u;
+        u.parse(target_url);
+        if (u.host.empty()) continue;
+
+        const bool is_https = transport::iequals(u.scheme, "https");
+        const int port = u.port > 0 ? u.port : (is_https ? 443 : 80);
+        std::string target_path = u.path;
+        while (!target_path.empty() && target_path.back() == '/') {
+            target_path.pop_back();
         }
-        std::string upstreamTarget = rule.targetPath + remaining;
-        if (upstreamTarget.empty() || upstreamTarget[0] != '/') upstreamTarget = "/" + upstreamTarget;
 
+        const std::string after_mount = is_root_mount ? req_target : req_target.substr(matched.prefix.size());
+        const std::string remaining = (rule_prefix == "/") ? after_mount : after_mount.substr(rule_prefix.size());
+        std::string upstream_target = target_path + remaining;
+        if (upstream_target.empty() || upstream_target[0] != '/') {
+            upstream_target.insert(upstream_target.begin(), '/');
+        }
+
+        const int timeout_ms = rule->get("timeout_ms").toInt(30000);
         return transport::ProxyTarget{
-            rule.targetHost, rule.targetPort, upstreamTarget,
-            rule.isHttps, rule.timeoutMs
+            u.host, std::to_string(port), std::move(upstream_target),
+            is_https, static_cast<uint32_t>((std::max)(1, timeout_ms))
         };
     }
     return std::nullopt;
 }
 
-bool HostingServer::Private::resolveStaticFile(const Mount& mount, const std::string& raw_rel,
-                                              std::filesystem::path& out_path, std::string& out_mime)
+bool HostingServer::Private::resolveStaticFile(const std::string& root, const std::string& default_file,
+                                               const std::string& raw_rel,
+                                               std::filesystem::path& out_path, std::string& out_mime)
 {
-    if (mount.root.empty()) return false;
+    if (root.empty()) return false;
 
     std::string_view sv(raw_rel);
     if (auto cut = sv.find_first_of("?#"); cut != std::string_view::npos) {
@@ -267,12 +279,12 @@ bool HostingServer::Private::resolveStaticFile(const Mount& mount, const std::st
     std::string rel;
     if (!percentDecode(sv, rel)) return false;
     while (!rel.empty() && rel[0] == '/') rel.erase(rel.begin());
-    if (rel.empty()) rel = mount.defaultFile;
+    if (rel.empty()) rel = default_file;
     if (!isPathSafe(rel)) return false;
 
     namespace fs = std::filesystem;
     std::error_code ec;
-    const fs::path root_canon = fs::canonical(fs::u8path(mount.root), ec);
+    const fs::path root_canon = fs::canonical(fs::u8path(root), ec);
     if (ec) return false;
 
     const fs::path full_canon = fs::canonical(root_canon / fs::u8path(rel), ec);
@@ -290,26 +302,21 @@ bool HostingServer::Private::resolveStaticFile(const Mount& mount, const std::st
 }
 
 bool HostingServer::Private::streamStaticFile(const std::filesystem::path& file_path,
-                                             const std::string& mime,
-                                             const std::weak_ptr<hv::SocketChannel>& weak_ch,
-                                             const std::shared_ptr<ExecutionConnection>& st,
-                                             bool keep_alive, bool head_only)
+                                              const std::string& mime,
+                                              const std::weak_ptr<hv::SocketChannel>& weak_ch,
+                                              const std::shared_ptr<HostingConnection>& st,
+                                              bool keep_alive, bool head_only)
 {
     namespace fs = std::filesystem;
     std::error_code ec;
     const uint64_t file_size = fs::file_size(file_path, ec);
     if (ec) return false;
 
-    std::ifstream f(file_path, std::ios::binary);
-    if (!f.is_open()) return false;
-
-    static constexpr std::size_t kChunkBytes = 64 * 1024;
-    static constexpr std::size_t kHighWater  = 512 * 1024;
-    static constexpr std::size_t kLowWater   = 256 * 1024;
-    constexpr std::size_t kClosed = (std::numeric_limits<std::size_t>::max)();
+    std::ifstream file(file_path, std::ios::binary);
+    if (!file.is_open()) return false;
 
     std::string hdr;
-    hdr.reserve(160 + (head_only ? 0 : (std::min)(file_size, static_cast<uint64_t>(kChunkBytes))));
+    hdr.reserve(160 + (head_only ? 0 : (std::min)(file_size, static_cast<uint64_t>(STATIC_CHUNK_BYTES))));
     hdr += "HTTP/1.1 200 OK\r\nContent-Type: ";
     hdr += mime;
     hdr += "\r\nContent-Length: ";
@@ -319,45 +326,84 @@ bool HostingServer::Private::streamStaticFile(const std::filesystem::path& file_
     hdr += "\r\n\r\n";
 
     if (head_only || file_size == 0) {
-        server.sendChunkSync(weak_ch, std::move(hdr), !keep_alive);
+        server.sendStaticChunk(weak_ch, std::move(hdr), true, keep_alive);
         return true;
     }
 
-    if (file_size <= kChunkBytes) {
-        const std::size_t hlen = hdr.size();
-        hdr.resize(hlen + static_cast<std::size_t>(file_size));
-        f.read(hdr.data() + hlen, static_cast<std::streamsize>(file_size));
-        if (static_cast<uint64_t>(f.gcount()) != file_size) return false;
-        server.sendChunkSync(weak_ch, std::move(hdr), !keep_alive);
+    const std::size_t hdr_len = hdr.size();
+    const std::size_t first_read = static_cast<std::size_t>(
+        (std::min)(file_size, static_cast<uint64_t>(STATIC_CHUNK_BYTES)));
+    hdr.resize(hdr_len + first_read);
+    file.read(hdr.data() + hdr_len, static_cast<std::streamsize>(first_read));
+    const std::size_t got = static_cast<std::size_t>(file.gcount());
+    if (got == 0 || (file_size <= STATIC_CHUNK_BYTES && got != first_read)) return false;
+    hdr.resize(hdr_len + got);
+
+    const uint64_t remaining = file_size - got;
+    if (remaining == 0) {
+        server.sendStaticChunk(weak_ch, std::move(hdr), true, keep_alive);
         return true;
     }
 
-    if (server.sendChunkSync(weak_ch, std::move(hdr), false) == kClosed) return true;
+    auto stream = std::make_unique<StaticFileStream>();
+    stream->file = std::move(file);
+    stream->remaining = remaining;
+    stream->keep_alive = keep_alive;
+    st->stream = std::move(stream);
 
-    uint64_t remaining = file_size;
-    while (remaining > 0 && st->connected.load(std::memory_order_acquire)) {
-        const std::size_t to_read = static_cast<std::size_t>(
-            (std::min)(remaining, static_cast<uint64_t>(kChunkBytes)));
-        std::string chunk(to_read, '\0');
-        f.read(chunk.data(), static_cast<std::streamsize>(to_read));
-        const std::size_t got = static_cast<std::size_t>(f.gcount());
-        if (got == 0) {
-            server.closeChannel(weak_ch);
-            return true;
-        }
-        chunk.resize(got);
-        remaining -= got;
-
-        std::size_t queued = server.sendChunkSync(weak_ch, std::move(chunk),
-                                                  remaining == 0 && !keep_alive);
-        if (queued == kClosed) return true;
-        while (remaining > 0 && queued > kHighWater && st->connected.load(std::memory_order_acquire)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            queued = server.writeBufSize(weak_ch);
-            if (queued == kClosed || queued <= kLowWater) break;
-        }
-    }
+    std::weak_ptr<HostingConnection> weak_state = st;
+    server.sendStaticChunk(weak_ch, std::move(hdr), false, keep_alive,
+                           STATIC_HIGH_WATER, STATIC_LOW_WATER,
+                           [this, weak_state, weak_ch]() {
+                               scheduleStaticPump(weak_state, weak_ch);
+                           });
     return true;
+}
+
+void HostingServer::Private::scheduleStaticPump(const std::weak_ptr<HostingConnection>& weak_state,
+                                                const std::weak_ptr<hv::SocketChannel>& weak_ch)
+{
+    auto st = weak_state.lock();
+    if (!st || !st->connected.load(std::memory_order_acquire)) return;
+    st->loop->post([this, weak_state, weak_ch]() {
+        auto conn = weak_state.lock();
+        if (!conn || !conn->connected.load(std::memory_order_acquire)) return;
+        pumpStaticStream(conn, weak_ch);
+    });
+}
+
+void HostingServer::Private::pumpStaticStream(const std::shared_ptr<HostingConnection>& st,
+                                              const std::weak_ptr<hv::SocketChannel>& weak_ch)
+{
+    if (!st->stream) return;
+
+    auto& stream = *st->stream;
+    const std::size_t to_read = static_cast<std::size_t>(
+        (std::min)(stream.remaining, static_cast<uint64_t>(STATIC_CHUNK_BYTES)));
+    std::string chunk(to_read, '\0');
+    stream.file.read(chunk.data(), static_cast<std::streamsize>(to_read));
+    const std::size_t got = static_cast<std::size_t>(stream.file.gcount());
+    if (got == 0) {
+        st->stream.reset();
+        server.closeChannel(weak_ch);
+        return;
+    }
+    chunk.resize(got);
+    stream.remaining -= got;
+
+    const bool keep_alive = stream.keep_alive;
+    if (stream.remaining == 0) {
+        st->stream.reset();
+        server.sendStaticChunk(weak_ch, std::move(chunk), true, keep_alive);
+        return;
+    }
+
+    std::weak_ptr<HostingConnection> weak_state = st;
+    server.sendStaticChunk(weak_ch, std::move(chunk), false, keep_alive,
+                           STATIC_HIGH_WATER, STATIC_LOW_WATER,
+                           [this, weak_state, weak_ch]() {
+                               scheduleStaticPump(weak_state, weak_ch);
+                           });
 }
 
 // ============================================================================
@@ -368,28 +414,6 @@ HostingServer::HostingServer(Data* node)
     : _p(std::make_unique<Private>())
 {
     _p->node = node;
-    _p->host = node->get("config/host").toString("0.0.0.0");
-    if (_p->host.empty()) _p->host = "0.0.0.0";
-    const auto max_body = node->get("config/max_request_body_bytes").toInt64(64ll * 1024 * 1024);
-    _p->maxRequestBodyBytes = static_cast<uint64_t>((std::max)(int64_t{0}, max_body));
-    if (const Data* mounts = node->find("config/mounts")) {
-        for (const Data* mount : mounts->children()) {
-            const auto prefix = mount->get("prefix").toString("/");
-            addMount(prefix, mount->get("root").toString(),
-                     mount->get("default_file").toString("index.html"),
-                     mount->get("spa_fallback").toBool(false));
-            if (const Data* proxy = mount->find("proxy")) {
-                for (const Data* rule : proxy->children()) {
-                    const auto proxyPrefix = rule->get("prefix").toString();
-                    const auto target = rule->get("target").toString();
-                    if (proxyPrefix.empty() || target.empty()) continue;
-                    const int timeoutMs = rule->get("timeout_ms").toInt(30000);
-                    _p->addMountProxy(prefix, proxyPrefix, target,
-                                      static_cast<uint32_t>((std::max)(1, timeoutMs)));
-                }
-            }
-        }
-    }
 }
 
 HostingServer::~HostingServer()
@@ -397,86 +421,18 @@ HostingServer::~HostingServer()
     stop();
 }
 
-void HostingServer::addMount(const std::string& prefix, const std::string& root,
-                            const std::string& defaultFile, bool spaFallback)
-{
-    std::lock_guard<std::mutex> lock(_p->mountsMutex);
-    Private::Mount m;
-    m.prefix      = normalizePrefix(prefix);
-    m.root        = root;
-    m.defaultFile = defaultFile.empty() ? "index.html" : defaultFile;
-    m.spaFallback = spaFallback;
-    _p->mounts.push_back(std::move(m));
-    std::stable_sort(_p->mounts.begin(), _p->mounts.end(),
-        [](const Private::Mount& a, const Private::Mount& b) {
-            if (a.prefix == "/" || a.prefix.empty()) return false;
-            if (b.prefix == "/" || b.prefix.empty()) return true;
-            return a.prefix.size() > b.prefix.size();
-        });
-    veLogDs("[hosting] mount:", prefix, "->", root);
-}
-
-void HostingServer::addMountProxy(const std::string& mountPrefix,
-                                 const std::string& proxyPrefix,
-                                 const std::string& target)
-{
-    _p->addMountProxy(mountPrefix, proxyPrefix, target, 30000);
-}
-
-void HostingServer::Private::addMountProxy(const std::string& mountPrefix,
-                                          const std::string& proxyPrefix,
-                                          const std::string& target, uint32_t timeoutMs)
-{
-    std::lock_guard<std::mutex> lock(mountsMutex);
-    const std::string normMount = normalizePrefix(mountPrefix);
-    const std::string normProxy = normalizePrefix(proxyPrefix);
-    for (auto& m : mounts) {
-        if (m.prefix != normMount) continue;
-        Private::ProxyRule rule;
-        rule.prefix    = normProxy;
-        rule.timeoutMs = (std::max)(uint32_t{1}, timeoutMs);
-        fillRuleFromUrl(rule, target);
-        veLogDs("[hosting proxy] mount", normMount, ":", normProxy, "->", target);
-        m.proxyRules.push_back(std::move(rule));
-        return;
-    }
-    veLogWs("[hosting proxy] mount not found:", normMount);
-}
-
-bool HostingServer::updateMountProxy(const std::string& mountPrefix,
-                                    const std::string& proxyPrefix,
-                                    const std::string& target)
-{
-    std::lock_guard<std::mutex> lock(_p->mountsMutex);
-    for (auto& m : _p->mounts) {
-        if (m.prefix != mountPrefix) continue;
-        for (auto& rule : m.proxyRules) {
-            if (rule.prefix != proxyPrefix) continue;
-            if (target.empty()) {
-                rule.targetHost.clear();
-                rule.targetPort.clear();
-                rule.targetPath.clear();
-                rule.isHttps = false;
-            } else {
-                Private::fillRuleFromUrl(rule, target);
-            }
-            veLogDs("[hosting proxy] target updated:", proxyPrefix, "->", target);
-            return true;
-        }
-        return false;
-    }
-    return false;
-}
-
 bool HostingServer::start()
 {
     if (_p->server.isRunning()) return false;
-    _p->server.maxRequestBodyBytes = _p->maxRequestBodyBytes;
+    std::string host = _p->node->get("config/host").toString("0.0.0.0");
+    if (host.empty()) host = "0.0.0.0";
+    const auto max_body = _p->node->get("config/max_request_body_bytes").toInt64(64ll * 1024 * 1024);
+    _p->server.maxRequestBodyBytes = static_cast<uint64_t>((std::max)(int64_t{0}, max_body));
     _p->server.resolveProxy = [this](std::string_view target) {
         return _p->resolveProxy(target);
     };
     _p->server.onConnect = [this](const hv::SocketChannelPtr& ch) {
-        if (!_p->connections.add(connectionKey(ch), std::make_shared<ExecutionConnection>())) {
+        if (!_p->connections.add(connectionKey(ch), std::make_shared<HostingConnection>())) {
             ch->close(false);
         }
     };
@@ -494,35 +450,33 @@ bool HostingServer::start()
             _p->server.sendResponse(weak_ch, rep, false, head_only);
             return;
         }
-        std::weak_ptr<ExecutionConnection> weak_state = state;
+        std::weak_ptr<HostingConnection> weak_state = state;
         state->loop->post([this, weak_state, weak_ch, req = std::move(req), keep_alive, head_only]() {
             auto st = weak_state.lock();
             if (!st || !st->connected.load(std::memory_order_acquire)) return;
 
             std::string req_path(req.path());
-            Private::Mount snapshot;
-            {
-                std::lock_guard<std::mutex> lock(_p->mountsMutex);
-                auto mount = _p->findMount(req_path);
-                if (!mount) {
-                    transport::HttpResponse rep;
-                    rep.fillText("Not Found", HTTP_STATUS_NOT_FOUND);
-                    _p->server.sendResponse(weak_ch, rep, keep_alive, head_only);
-                    return;
-                }
-                snapshot = *mount;
+            auto matched = _p->matchMount(req_path);
+            if (!matched.node) {
+                transport::HttpResponse rep;
+                rep.fillText("Not Found", HTTP_STATUS_NOT_FOUND);
+                _p->server.sendResponse(weak_ch, rep, keep_alive, head_only);
+                return;
             }
 
-            std::string rel_path = req_path;
-            if (snapshot.prefix != "/" && !snapshot.prefix.empty()) {
-                rel_path = req_path.substr(snapshot.prefix.size());
-            }
+            const std::string root = matched.node->get("root").toString();
+            std::string default_file = matched.node->get("default_file").toString("index.html");
+            if (default_file.empty()) default_file = "index.html";
+            const bool spa_fallback = matched.node->get("spa_fallback").toBool(false);
+
+            const bool is_root_mount = (matched.prefix == "/" || matched.prefix.empty());
+            std::string rel_path = is_root_mount ? req_path : req_path.substr(matched.prefix.size());
 
             std::filesystem::path resolved;
             std::string mime;
-            bool found = _p->resolveStaticFile(snapshot, rel_path, resolved, mime);
-            if (!found && snapshot.spaFallback && !snapshot.root.empty()) {
-                found = _p->resolveStaticFile(snapshot, snapshot.defaultFile, resolved, mime);
+            bool found = _p->resolveStaticFile(root, default_file, rel_path, resolved, mime);
+            if (!found && spa_fallback && !root.empty()) {
+                found = _p->resolveStaticFile(root, default_file, default_file, resolved, mime);
             }
             if (found && _p->streamStaticFile(resolved, mime, weak_ch, st, keep_alive, head_only)) {
                 return;
@@ -534,7 +488,7 @@ bool HostingServer::start()
         });
     };
 
-    return bindServer(_p->server, _p->node, _p->host, "HostingServer", 10);
+    return bindServer(_p->server, _p->node, host, "HostingServer", 10);
 }
 
 void HostingServer::stop(bool wait)
