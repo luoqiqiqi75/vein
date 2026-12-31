@@ -8,7 +8,7 @@
  */
 
 import { Asset, AssetMountTable, asset as globalAsset } from "./asset.js";
-import { type CommandMeta, Result } from "./command.js";
+import { VeError, type CommandMeta } from "./command.js";
 import {
   COPY_DEFAULT,
   COPY_INSERT,
@@ -599,6 +599,12 @@ export class NodeClient {
       return await fn(service);
     } catch (error) {
       this.#runtimeNode().update("last_error", String(error));
+      if (error instanceof Error && !(error instanceof VeError)) {
+        const errObj = error as Error & { code?: unknown; data?: unknown };
+        if (typeof errObj.code === "number" && Number.isInteger(errObj.code) && errObj.code < 0) {
+          throw new VeError(errObj.message, errObj.code, errObj.data);
+        }
+      }
       throw error;
     }
   }
@@ -772,27 +778,17 @@ export class NodeClient {
     key: string,
     params: unknown = {},
     options: AsyncCallOptions = {}
-  ): Promise<Result<T>> {
+  ): Promise<T> {
     const isAsync = Boolean(options.async);
     const waitResult = options.waitResult ?? true;
-    const payload: Record<string, unknown> = { cmd: key, params: params === undefined ? {} : params };
-    if (isAsync) payload.async = true;
-
-    const resp = await this.#track((s) =>
-      s.send(payload, {
+    return this.#track((s) =>
+      s.command(key, params, {
+        async: isAsync,
         waitAsyncResult: isAsync && waitResult,
         onAccepted: options.onAccepted,
         ...this.#reqOpts(options),
       })
-    );
-    if (resp.accepted === true && (!waitResult || this.#service?.httpOnly)) {
-      return Result.accept<T>();
-    }
-    return new Result<T>(
-      typeof resp.code === "number" ? resp.code : 0,
-      typeof resp.message === "string" ? resp.message : "",
-      (resp.data ?? null) as T
-    );
+    ) as Promise<T>;
   }
 
   async batch(
@@ -851,7 +847,7 @@ export function run<T = unknown>(
   key: string,
   params: unknown = {},
   options: RpcRunOptions = {}
-): Promise<Result<T>> {
+): Promise<T> {
   const { mount: mountPath = "", rootGetter, ...callOpts } = options;
   const client = clientSlot(mountPath, rootGetter)?.get();
   if (!(client instanceof NodeClient)) return Promise.reject(new Error("Not connected"));

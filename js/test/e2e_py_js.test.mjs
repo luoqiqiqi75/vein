@@ -196,7 +196,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     assert.ok(d("ve/service/node/client/root/runtime/commands/bench.burst", false));
     for (let tick = 1; tick <= ticks; tick++) {
       const r = await ve.rpc.run("bench.burst", { count: 50, tick });
-      assert.equal(r.isSuccess(), true);
+      assert.equal(r.tick, tick);
     }
     await waitUntil(() => d("system/tick").get() === ticks && d("devices/dev_0010/m0").get() === ticks * 100 + 10);
     const burstMs = performance.now() - burstStart;
@@ -243,10 +243,10 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     await link.commands();
     assert.ok(d("ve/service/node/client/root/runtime/commands/dynamic.ping", false));
     assert.equal(cmd.has("dynamic.ping"), false);
-    assert.deepEqual((await ve.rpc.run("dynamic.ping")).data, { v: 1 });
+    assert.deepEqual(await ve.rpc.run("dynamic.ping"), { v: 1 });
 
     await ve.rpc.run("cmd.demo_mutate", { action: "update", name: "dynamic.ping" });
-    assert.deepEqual((await ve.rpc.run("dynamic.ping")).data, { v: 2 });
+    assert.deepEqual(await ve.rpc.run("dynamic.ping"), { v: 2 });
 
     await ve.rpc.run("cmd.demo_mutate", { action: "unreg", name: "dynamic.ping" });
     await link.commands();
@@ -259,8 +259,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
       { async: true, onAccepted: () => acceptedCount++ }
     );
     assert.equal(acceptedCount, 1);
-    assert.equal(asyncRes.isSuccess(), true);
-    assert.deepEqual(asyncRes.data, { result: 42 });
+    assert.deepEqual(asyncRes, { result: 42 });
 
     // 6. Unified NodeClient handles Asset directly (fetchAsset / pushAsset / remoteAssets)
     assert.deepEqual(await link.remoteAssets(), ["catalog"]);
@@ -277,7 +276,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
     );
     await link.unmountRemoteAsset("calib");
 
-    // The HTTP adapter shares the same Data, Result and NodeClient implementation.
+    // The HTTP adapter shares the same Data and NodeClient implementation.
     const httpRoot = new ve.Data("");
     const http = new ve.rpc.NodeClient("http://127.0.0.1:" + port, "", {
       rootGetter: () => httpRoot,
@@ -287,8 +286,7 @@ test("E2E Python backend <-> JS frontend over pure C++ Envelope v2.2", async () 
       assert.ok(http.data().find("runtime/commands/job.compute"));
       assert.equal(httpRoot.find("ve/factory"), null);
       const result = await http.call("job.compute", {x: 21});
-      assert.ok(result instanceof ve.Result);
-      assert.equal(result.data.result, 42);
+      assert.equal(result.result, 42);
       await http.pull("config");
       const gain = httpRoot.at("config/gain");
       const patch = new ve.Data("config");

@@ -104,9 +104,9 @@ test("RPC directly reuses veservice and mirrors remote command summaries, events
   let accepted = 0;
   const result = await link.call("advance", {n: 6}, {async: true, onAccepted: () => accepted++});
   assert.equal(accepted, 1);
-  assert.equal(result.data.tick, 6);
+  assert.equal(result.tick, 6);
   assert.equal(tick.get(), 6);
-  assert.equal((await link.call("advance", {n: 9})).data.tick, 9);
+  assert.equal((await link.call("advance", {n: 9})).tick, 9);
   assert.equal(tick.get(), 9);
   assert.equal(root.get("system/tick"), 9);
   assert.deepEqual(await link.remoteAssets(), ["catalog"]);
@@ -201,7 +201,7 @@ async def run():
         assert not ve.cmd.has("advance")
         assert link.data().get("runtime/commands/advance") == "Advance the clock"
         result = await ve.rpc.run("advance", {"n": 10})
-        assert result.data == {"tick": 10}
+        assert result == {"tick": 10}
         assert tick.get() == 10
         await link.fetch_asset("catalog")
         assert ve.a("catalog/arm/dof").get() == 6
@@ -275,7 +275,7 @@ test("NodeClient tracks HTTP origin, encodes indexed paths and restores subscrip
   b.root.at("items").fromNative([{v: 7}, {v: 10}]);
   b.root.at("system/tick").set(8);
   b.registry.reg("sum", ([a, b]) => a + b);
-  b.registry.reg("busy", () => ve.Result.fail("busy", -9, {retry: 2}));
+  b.registry.reg("busy", () => { throw new ve.VeError("busy", -9, {retry: 2}); });
   const root = new ve.Data("");
   const link = new ve.rpc.NodeClient(a.server.wsUrl, "live", {rootGetter: () => root, reconnect: false});
   t.after(() => link.close());
@@ -292,12 +292,18 @@ test("NodeClient tracks HTTP origin, encodes indexed paths and restores subscrip
   assert.equal(root.find("ve/factory"), null);
   assert.ok(link.data().find("runtime/commands/sum"));
   assert.equal(await link.fetchData("items/#1/v"), 10);
-  assert.equal((await link.call("sum", [2, 3])).data, 5);
+  assert.equal(await link.call("sum", [2, 3]), 5);
+  await assert.rejects(
+    link.call("busy"),
+    (err) => err instanceof ve.VeError && err.code === -9 && err.message === "busy" && err.data?.retry === 2
+  );
   const sum = await fetch(b.server.httpUrl + "/command/sum", {method: "POST", body: "[3,4]"});
   assert.equal((await sum.json()).data, 7);
   assert.deepEqual(await link.batch([]), []);
-  await assert.rejects(link.batch([{cmd: "sum", params: [2, 3]}, {cmd: "busy"}], {async: true}),
-    {code: -9, message: "busy", data: {retry: 2}});
+  await assert.rejects(
+    link.batch([{cmd: "sum", params: [2, 3]}, {cmd: "busy"}], {async: true}),
+    (err) => err instanceof ve.VeError && err.code === -9 && err.message === "busy" && err.data?.retry === 2
+  );
   // An explicit override can equal the currently derived address.
   cfg.update("http_url", b.server.httpUrl);
   cfg.update("url", a.server.wsUrl);
@@ -388,8 +394,8 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   assert.equal(root.find("ve/factory"), null);
   assert.equal(c1.data().get("runtime/commands/shared.cmd"), "h");
   assert.equal(c2.data().get("runtime/commands/shared.cmd"), "h");
-  assert.equal((await c1.call("shared.cmd")).data.echo, "from-r1");
-  assert.equal((await c2.call("shared.cmd")).data.echo, "from-r2");
+  assert.equal((await c1.call("shared.cmd")).echo, "from-r1");
+  assert.equal((await c2.call("shared.cmd")).echo, "from-r2");
 
   // Drop connection and exhaust maxReconnectAttempts -> transitions reconnecting -> failed
   failNext = true;
@@ -411,7 +417,7 @@ test("NodeClient supports multi-endpoint registry isolation, deduped connect, ge
   failNext = false;
   await ve.rpc.mount("arm", "ws://r2", { rootGetter: () => root, reconnect: false, socketFactory: makeFactory("shared.cmd", "from-arm") });
   try {
-    assert.equal((await ve.rpc.run("shared.cmd", {}, { mount: "arm", rootGetter: () => root })).data.echo, "from-arm");
+    assert.equal((await ve.rpc.run("shared.cmd", {}, { mount: "arm", rootGetter: () => root })).echo, "from-arm");
     assert.ok(root.find("ve/service/node/client/arm/_client"));
     assert.equal("_client" in (root.find("ve/service/node/client/arm")?.toNative() ?? {}), false);
   } finally {
@@ -544,8 +550,10 @@ test("VeClient API parity, live subscribe_paths, named-mount ve/ mirroring, per-
   const {server, root} = await fixture(t);
   root.at("items").fromNative([{v: 1}]);
 
-  // 1. No batch() or DataEvent.origin dead code
+  // 1. No batch(), Result, or DataEvent.origin dead code; VeError exported
   assert.equal("batch" in ve, false);
+  assert.equal("Result" in ve, false);
+  assert.equal(typeof ve.VeError, "function");
   let seenEvent = null;
   const probe = new ve.Data("p");
   probe.onChanged((ev) => { seenEvent = ev; });
@@ -595,8 +603,8 @@ test("VeClient API parity, live subscribe_paths, named-mount ve/ mirroring, per-
   await ve.rpc.mount("arm", server.wsUrl, {rootGetter: () => rootA, reconnect: false});
   await ve.rpc.mount("arm", second.server.wsUrl, {rootGetter: () => rootB, reconnect: false});
   try {
-    assert.equal((await ve.rpc.run("advance", {n: 2}, {mount: "arm", rootGetter: () => rootA})).data.tick, 2);
-    assert.equal((await ve.rpc.run("whoami", {}, {mount: "arm", rootGetter: () => rootB})).data, "second");
+    assert.equal((await ve.rpc.run("advance", {n: 2}, {mount: "arm", rootGetter: () => rootA})).tick, 2);
+    assert.equal(await ve.rpc.run("whoami", {}, {mount: "arm", rootGetter: () => rootB}), "second");
   } finally {
     ve.rpc.unmount("arm", {rootGetter: () => rootA});
     ve.rpc.unmount("arm", {rootGetter: () => rootB});

@@ -16,7 +16,7 @@ import ve, {
   DATA_ADDED,
   DATA_REORDERED,
   Data,
-  Result,
+  VeError,
   a,
   asset,
   cmd,
@@ -195,10 +195,14 @@ for (const tc of spec.cases) {
           assert.deepEqual(cmd.keys(), step.expected);
           break;
         case "cmd_run": {
-          const res = await cmd.run(step.name, step.params);
-          assert.equal(res.isSuccess(), step.expect_ok);
           if (step.expect_ok) {
-            assert.equal(res.data.value, step.expect_value);
+            const out = await cmd.run(step.name, step.params);
+            assert.equal(out.value, step.expect_value);
+          } else {
+            await assert.rejects(
+              cmd.run(step.name, step.params),
+              (err) => err instanceof VeError && err.code < 0
+            );
           }
           break;
         }
@@ -362,10 +366,13 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
   assert.equal(d("ve/factory/cmd/demo", false), null);
 
   // 2. Concise API surface (no mechanical atKey/atPath/findKey/reserve bloat) + root/parent(level)/cd
-  assert.equal(Result.fail("not found", -3).code, -3);
-  assert.equal(Result.fail("not found", -3).message, "not found");
-  assert.equal(Result.fail("bad", -5, { k: 1 }).data.k, 1);
-  assert.equal(Result.accept("queued", 2).code, 2);
+  const notFoundErr = new VeError("not found", -3);
+  assert.ok(notFoundErr instanceof Error);
+  assert.equal(notFoundErr.code, -3);
+  assert.equal(notFoundErr.message, "not found");
+  const badErr = new VeError("bad", -5, { k: 1 });
+  assert.equal(badErr.code, -5);
+  assert.equal(badErr.data.k, 1);
 
   const navShard = Asset.fromNative({ a: 10, b: { sub: 25 }, c: 30 }, "nav");
   assert.equal(navShard.first()?.name(), "a");
@@ -506,8 +513,8 @@ test("C++ ve/... system tree alignment, Node<Asset>/Data parity, encapsulation &
     ["math.inc", { v: 10 }],
     { cmd: "search", params: { pattern: "*_port", mode: "glob" } },
   ]);
-  assert.equal(batchRes[0].data, 11);
-  assert.deepEqual(batchRes[1].data, { matches: ["cfg/http_port", "cfg/ws_port"], count: 2 });
+  assert.equal(batchRes[0], 11);
+  assert.deepEqual(batchRes[1], { matches: ["cfg/http_port", "cfg/ws_port"], count: 2 });
   cmd.unreg("math.inc");
 
   const shard = Asset.fromNative({ a: 1 }, "s");
@@ -591,15 +598,18 @@ test("unregistering a prefix preserves nested commands and registry stays pure l
   assert.equal(root.find("ve/factory/cmd/a").get(), null);
   assert.equal(root.find("ve/factory/cmd/a/b"), child);
   assert.equal(root.find("ve/factory/cmd/a/_instruction"), null);
-  assert.equal((await registry.run("a.b")).data, 1);
+  assert.equal(await registry.run("a.b"), 1);
   registry.unreg("a.b");
   assert.equal(root.find("ve/factory/cmd/a"), null);
 
   ve.registerBuiltins(registry);
   assert.deepEqual(registry.keys(), ["search"]);
   assert.equal("origin" in registry.describe("search"), false);
-  assert.equal((await registry.run("search", { pattern: "a" })).code, 0);
-  assert.equal((await registry.run("missing")).code, -3);
+  assert.ok((await registry.run("search", { pattern: "a" })).matches.includes("ve/factory/cmd/search"));
+  await assert.rejects(
+    registry.run("missing"),
+    (err) => err instanceof VeError && err.code === -3
+  );
 });
 
 test("MessagePack rejects incomplete values and treats special keys as ordinary data", async () => {
@@ -815,21 +825,27 @@ test("raw command adapts at registration without _raw child node and custom fact
   assert.ok(rawNode);
   assert.equal(rawNode.find("_raw"), null);
   assert.equal(rawNode.count(), 0);
-  assert.deepEqual((await registry.run("raw.echo", { x: 3 })).data, { got: { x: 3 } });
-  assert.deepEqual((await registry.run("raw.echo", [4, 5])).data, { got: [4, 5] });
+  assert.deepEqual(await registry.run("raw.echo", { x: 3 }), { got: { x: 3 } });
+  assert.deepEqual(await registry.run("raw.echo", [4, 5]), { got: [4, 5] });
 
   // Updating description preserves wrapped raw handler
   assert.equal(registry.update("raw.echo", undefined, "Raw echo"), true);
   assert.equal(registry.describe("raw.echo")?.description, "Raw echo");
-  assert.deepEqual((await registry.run("raw.echo", { ok: true })).data, { got: { ok: true } });
+  assert.deepEqual(await registry.run("raw.echo", { ok: true }), { got: { ok: true } });
 
-  // Returning explicit Result with outD populated attaches outD data
-  registry.reg("raw.res", (_ctx, inD, outD) => {
+  // Explicit return overrides outD; throwing VeError propagates code and data
+  registry.reg("raw.out", (_ctx, inD, outD) => {
     outD.set("v", inD.get("n"));
-    return Result.ok();
   }, { raw: true });
-  assert.equal(root.find("ve/factory/cmd/raw/res/_raw"), null);
-  assert.deepEqual((await registry.run("raw.res", { n: 9 })).data, { v: 9 });
+  assert.equal(root.find("ve/factory/cmd/raw/out/_raw"), null);
+  assert.deepEqual(await registry.run("raw.out", { n: 9 }), { v: 9 });
+  registry.reg("raw.fail", () => {
+    throw new VeError("bad raw", -2, { field: "n" });
+  }, { raw: true });
+  await assert.rejects(
+    registry.run("raw.fail"),
+    (err) => err instanceof VeError && err.code === -2 && err.data?.field === "n"
+  );
 
   // Custom factory namespace maps cleanly under ve/factory/<name>
   const opReg = new CommandRegistry(() => root, assets, "service/op");
@@ -837,10 +853,10 @@ test("raw command adapts at registration without _raw child node and custom fact
   opReg.reg("ping", () => "pong", "Ping op");
   assert.equal(typeof root.get("ve/factory/service/op/ping"), "function");
   assert.equal(registry.has("ping"), false);
-  assert.equal((await opReg.run("ping")).data, "pong");
+  assert.equal(await opReg.run("ping"), "pong");
 
   // registerBuiltins does not overwrite an existing local search handler
   registry.reg("search", () => "custom-search");
   ve.registerBuiltins(registry);
-  assert.equal((await registry.run("search", { pattern: "x" })).data, "custom-search");
+  assert.equal(await registry.run("search", { pattern: "x" }), "custom-search");
 });

@@ -33,7 +33,7 @@ export { Asset, AssetMountTable, a, asset, type AssetExportOptions } from "./ass
 export {
   CMD_SEP,
   CommandRegistry,
-  Result,
+  VeError,
   cmd,
   command,
   registerBuiltins,
@@ -75,7 +75,7 @@ export {
 } from "./rpc.js";
 
 import { Asset, a, asset } from "./asset.js";
-import { cmd, command, registerBuiltins, Result, version, type CommandParams } from "./command.js";
+import { cmd, command, registerBuiltins, VeError, version, type CommandParams } from "./command.js";
 import { Data, type SearchOptions, d, data } from "./data.js";
 import { schema } from "./schema.js";
 import * as rpc from "./rpc.js";
@@ -105,7 +105,7 @@ const ve = {
   registerBuiltins,
   version,
   schema,
-  Result,
+  VeError,
   search,
   connect,
   mount,

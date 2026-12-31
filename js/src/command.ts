@@ -4,54 +4,16 @@ import { COPY_STRICT, Data, data as globalData, splitPath } from "./data.js";
 export const CMD_SEP = ".";
 const FACTORY_PREFIX = "ve/factory";
 
-export class Result<T = unknown> {
-  static readonly SUCCESS = 0;
-  static readonly FAILED = -1;
-  static readonly ACCEPTED = 1;
+export class VeError extends Error {
+  readonly code: number;
+  readonly data?: unknown;
 
-  constructor(
-    public code: number = Result.SUCCESS,
-    public message: string = "",
-    public data: T = null as T
-  ) {}
-
-  isSuccess(): boolean {
-    return this.code === Result.SUCCESS;
-  }
-
-  isError(): boolean {
-    return this.code < 0;
-  }
-
-  isAccepted(): boolean {
-    return this.code > 0;
-  }
-
-  static ok<T = unknown>(data: T = null as T, message: string = ""): Result<T> {
-    return new Result(Result.SUCCESS, message, data);
-  }
-
-  static fail<T = unknown>(
-    message: string = "",
-    code: number = Result.FAILED,
-    data: T = null as T
-  ): Result<T> {
-    return new Result(code < 0 ? code : Result.FAILED, message, data);
-  }
-
-  static accept<T = unknown>(
-    message: string = "",
-    code: number = Result.ACCEPTED,
-    data: T = null as T
-  ): Result<T> {
-    return new Result(code > 0 ? code : Result.ACCEPTED, message, data);
-  }
-
-  toJSON(): Record<string, unknown> {
-    const out: Record<string, unknown> = { code: this.code };
-    if (this.message) out.message = this.message;
-    if (this.data !== null && this.data !== undefined) out.data = this.data;
-    return out;
+  constructor(message: string = "", code: number = -1, data?: unknown) {
+    const normalized = Number.isInteger(code) && code < 0 ? code : -1;
+    super(message || `Operation failed (${normalized})`);
+    this.name = "VeError";
+    this.code = normalized;
+    if (data !== undefined) this.data = data;
   }
 }
 
@@ -170,12 +132,6 @@ function wrapRawHandler(fn: RawCommandHandler): CommandHandler<CommandParams> {
     inD.fromNative(params);
     const outD = new Data("_out");
     const ret = await fn(ctx, inD, outD);
-    if (ret instanceof Result) {
-      if (ret.data === null && (outD.get() !== null || outD.count() > 0)) {
-        ret.data = outD.toNative();
-      }
-      return ret;
-    }
     return ret === undefined ? outD.toNative() : ret;
   };
 }
@@ -362,22 +318,15 @@ export class CommandRegistry {
     this.root().erase(this.#rootPath);
   }
 
-  async run<T = unknown>(key: string, params: CommandParams = {}): Promise<Result<T>> {
+  async run<T = unknown>(key: string, params: CommandParams = {}): Promise<T> {
     const node = this.#resolve(key);
-    if (!node) return Result.fail<T>("command not found: " + key, -3);
+    if (!node) throw new VeError("command not found: " + key, -3);
     const fn = node.get<CommandHandler<CommandParams>>();
-    try {
-      const ret = await fn(params);
-      if (ret instanceof Result) return ret as Result<T>;
-      return Result.ok<T>((ret === undefined ? null : ret) as T);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return Result.fail<T>(msg);
-    }
+    return (await fn(params)) as T;
   }
 
-  async batch(items: readonly BatchCommandItem[]): Promise<Result[]> {
-    const results: Result[] = [];
+  async batch(items: readonly BatchCommandItem[]): Promise<unknown[]> {
+    const results: unknown[] = [];
     for (const item of items) {
       const key = Array.isArray(item) ? item[0] : item.cmd;
       const params = (Array.isArray(item) ? item[1] : item.params) ?? {};
@@ -407,7 +356,7 @@ export const cmd = command;
 export function registerBuiltins(registry: CommandRegistry = command): void {
   if (!registry.has("search")) {
     registry.reg("search", (params: CommandParams) => {
-      if (Array.isArray(params)) return Result.fail("search requires named params", -2);
+      if (Array.isArray(params)) throw new VeError("search requires named params", -2);
       const pattern = typeof params.pattern === "string" ? params.pattern : "";
       const rootPath = typeof params.root === "string" ? params.root : "";
       const mode = (params.mode ?? "contains") as "contains" | "glob" | "exact";
@@ -417,13 +366,14 @@ export function registerBuiltins(registry: CommandRegistry = command): void {
 
       const baseRoot = registry.root();
       const startNode = rootPath ? baseRoot.find(rootPath) : baseRoot;
-      if (!startNode) return Result.fail(`not found: ${rootPath}`, -3);
+      if (!startNode) throw new VeError(`not found: ${rootPath}`, -3);
       try {
         const matches = startNode.search(pattern, { mode, target, caseSensitive, top });
-        return Result.ok({ matches, count: matches.length });
+        return { matches, count: matches.length };
       } catch (err) {
+        if (err instanceof VeError) throw err;
         const msg = err instanceof Error ? err.message : String(err);
-        return Result.fail(msg, -2);
+        throw new VeError(msg, -2);
       }
     }, "Search the data tree");
   }
