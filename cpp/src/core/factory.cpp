@@ -79,6 +79,54 @@ Data* Factory::reg(const std::string&, Data* node, Var callable, Loop* lr)
     return node;
 }
 
+namespace {
+
+void pruneEmptyAncestors(Data* node, const Data* root)
+{
+    while (node && node != root && node->empty() && !node->get().isCallable()) {
+        Data* parent = node->parent();
+        if (!parent) break;
+        parent->remove(node);
+        node = parent;
+    }
+}
+
+} // namespace
+
+bool Factory::unreg(std::string_view key, char sep)
+{
+    Data* node = entry(key, sep);
+    if (!node || !node->get().isCallable()) return false;
+
+    node->erase("_instruction");
+    node->erase("_loop");
+    node->set(Var{});
+    pruneEmptyAncestors(node, data());
+    return true;
+}
+
+bool Factory::unregAll(std::string_view key, char sep)
+{
+    Data* root = data();
+    const std::string norm = Data::normalize(key, sep);
+    if (norm.empty()) {
+        const bool had_data = !root->empty() || root->get().isCallable();
+        root->clear();
+        root->set(Var{});
+        return unmount() || had_data;
+    }
+
+    bool removed = false;
+    if (Data* node = find(norm)) {
+        Data* parent = node->parent();
+        if (parent && parent->remove(node)) {
+            removed = true;
+            pruneEmptyAncestors(parent, root);
+        }
+    }
+    return unmount(norm, '/') || removed;
+}
+
 
 // ============================================================================
 // factory:: namespace

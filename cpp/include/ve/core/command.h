@@ -284,6 +284,23 @@ inline Data* reg(const std::string& key, F&& fn, const std::string& description 
     return reg(factory(), key, std::forward<F>(fn), description, lr);
 }
 
+inline bool unreg(Factory& f, std::string_view key, char sep = VE_FACTORY_KEY_SEP)
+{
+    return f.unreg(key, sep);
+}
+inline bool unreg(std::string_view key, char sep = VE_FACTORY_KEY_SEP)
+{
+    return factory().unreg(key, sep);
+}
+inline bool unregAll(Factory& f, std::string_view key = {}, char sep = VE_FACTORY_KEY_SEP)
+{
+    return f.unregAll(key, sep);
+}
+inline bool unregAll(std::string_view key = {}, char sep = VE_FACTORY_KEY_SEP)
+{
+    return factory().unregAll(key, sep);
+}
+
 inline Command create(const Factory& factory, const std::string& key, Data* ctx = nullptr, Data* in = nullptr, Data* out = nullptr)
 { return Command(factory.entry(key), ctx, in, out); }
 inline Command create(const std::string& key, Data* ctx = nullptr, Data* in = nullptr, Data* out = nullptr)

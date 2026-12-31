@@ -66,6 +66,62 @@ VE_TEST(command_runtime_metadata_is_separate_from_subcommands)
     f.data()->clear();
 }
 
+VE_TEST(factory_unreg_and_unreg_all_asset_semantics)
+{
+    Factory f("_test_unreg");
+    Loop loop;
+
+    // Mount Asset instruction shard for group "grp" and child group "grp.sub".
+    VE_ASSERT(f.mount("grp", schema::JsonS::toAsset(R"({
+        "a": { "instruction": { "description": "Asset doc A" } },
+        "b": { "instruction": { "description": "Asset doc B" } }
+    })")));
+    VE_ASSERT(f.mount("grp.sub", schema::JsonS::toAsset(R"({
+        "c": { "instruction": { "description": "Asset doc C" } }
+    })")));
+
+    command::reg(f, "grp", [] { return 0; }, "Data override grp", &loop);
+    command::reg(f, "grp.a", [] { return 1; }, "", &loop);
+    command::reg(f, "grp.b", [] { return 2; });
+    command::reg(f, "grp.sub.c", [] { return 3; });
+
+    // Single unreg on parent command clears its callable/_instruction/_loop, keeps children and Asset.
+    VE_ASSERT(command::unreg(f, "grp"));
+    VE_ASSERT(!f.has("grp"));
+    VE_ASSERT(!f.entry("grp")->find("_instruction"));
+    VE_ASSERT(!f.entry("grp")->find("_loop"));
+    VE_ASSERT(f.has("grp.a") && f.has("grp.b") && f.has("grp.sub.c"));
+    VE_ASSERT(asset::mounted(f.assetPath("grp")));
+
+    // Single unreg on non-callable namespace returns false and does not touch children or Asset.
+    VE_ASSERT(!command::unreg(f, "grp"));
+    VE_ASSERT(f.has("grp.a"));
+
+    // Single unreg on leaf removes leaf, leaves sibling and Asset mounted.
+    VE_ASSERT(command::unreg(f, "grp.a"));
+    VE_ASSERT(!f.has("grp.a"));
+    VE_ASSERT(f.entry("grp.a") == nullptr);
+    VE_ASSERT(asset::mounted(f.assetPath("grp")));
+    // Re-registering grp.a still resolves untouched Asset description.
+    command::reg(f, "grp.a", [] { return 10; });
+    VE_ASSERT_EQ(command::description(f, "grp.a"), std::string("Asset doc A"));
+
+    // Group unregAll("grp.sub") erases Data subtree AND unmounts "grp.sub" Asset shard only.
+    VE_ASSERT(command::unregAll(f, "grp.sub"));
+    VE_ASSERT(!f.has("grp.sub.c"));
+    VE_ASSERT(f.entry("grp.sub") == nullptr);
+    VE_ASSERT(!asset::mounted(f.assetPath("grp.sub")));
+    VE_ASSERT(asset::mounted(f.assetPath("grp")));
+    VE_ASSERT(f.has("grp.a") && f.has("grp.b"));
+
+    // Group unregAll("grp") erases remaining subtree, prunes "grp", and unmounts "grp" Asset shard.
+    VE_ASSERT(command::unregAll(f, "grp"));
+    VE_ASSERT(!f.has("grp.a") && !f.has("grp.b"));
+    VE_ASSERT(f.entry("grp") == nullptr);
+    VE_ASSERT(!asset::mounted(f.assetPath("grp")));
+    VE_ASSERT(!command::unregAll(f, "grp"));
+}
+
 VE_TEST(module_registration_uses_the_latest_priority_and_explicit_version)
 {
     const std::string key = "_test_duplicate.driver";

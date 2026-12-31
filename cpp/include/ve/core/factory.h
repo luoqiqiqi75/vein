@@ -64,6 +64,12 @@ public:
         return reg(key, at(Data::normalize(key, sep)), std::move(callable), lr);
     }
 
+    // Unregister one callable entry and prune empty non-callable ancestors; Asset stays mounted.
+    bool unreg(std::string_view key, char sep = VE_FACTORY_KEY_SEP);
+
+    // Unregister an entire subtree (or whole factory when key is empty) and unmount its Asset shard.
+    bool unregAll(std::string_view key = {}, char sep = VE_FACTORY_KEY_SEP);
+
     // Typed call: Var::invoke owns argument packing, then unpack result.
     // Fallback: RetT{} when key not found or not callable.
     template<typename RetT = Var, typename... Params>
