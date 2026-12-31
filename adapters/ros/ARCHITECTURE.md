@@ -1,82 +1,63 @@
 # ve/ros Architecture
 
-`ve/ros` is the official ROS-facing layer for Vein.
+`adapters/ros` is the modular ROS integration layer for Vein. Modules are strictly isolated—each with its own `CMakeLists.txt`, `include/`, `src/`, `res/`, and `test/`—and communicate through Vein's reactive `Data` tree, `Command` factory, and `ve::factory::at("ros.backend")`.
 
-It is intentionally split into two concerns:
+## Module Layout
 
-1. Core ROS integration
-2. Project-specific protocol adapters
+- **`ve.ros`** (`adapters/ros/base/`, library `Vein::veros`, priority `40`):
+  - Pure C++ + Vein facade with **zero ROS/DDS dependencies** (`yaml-cpp` is linked strictly `PRIVATE` for `ve::schema::YamlS`). Builds on any platform where `yaml-cpp` is available.
+  - Owns the canonical `/ve/ros/{config, runtime}` tree, backend selection via `ve::factory::at("ros.backend")`, and all `ros.*` commands with standard JSON Schema metadata embedded from `base/res/cmd.json`.
+  - Public umbrella header: `<ve/ros.h>` (`ve/ros/{global,schema,types,backend}.h`).
+- **`ve.ros2.rclcpp`** (`adapters/ros/ros2/rclcpp/`, library `Vein::veros2rclcpp`, priority `35`):
+  - Primary ROS 2 backend built only when ROS 2 (`ament_cmake` + `rclcpp`) is present.
+  - Adapts across ROS 2 distributions by capability detection (`rclcpp >= 3` enables `GenericSubscription` / `GenericPublisher` + C dynamic typesupport; `rclcpp >= 28` / Jazzy enables `GenericClient` + C++ dynamic typesupport) rather than duplicating code per distro.
+  - Registers `"ros2.rclcpp"` (priority `20`) into `ve::factory::at("ros.backend")` in `init()` and unregisters in `deinit()`.
+  - Public C++ bridge header `<ve/ros2/rclcpp.h>` exposes the active `rclcpp::Context`, `rclcpp::Node`, `rclcpp::Executor`, QoS conversion, and parameter conversion so native C++ ROS 2 modules can share the runtime without coupling to peer business modules.
 
-## Core ROS Integration
+### Extending with Additional Backends
 
-The core layer belongs in `ve/ros` and should stay stable across projects.
+Additional generation/transport backends drop in as independent modules with zero edits to `base/` or `ros2/rclcpp/`:
 
-Responsibilities:
+- `ve.ros2.cyclonedds` / `ve.ros2.fastdds` / `ve.ros2.zenoh` (`adapters/ros/ros2/<transport>/`) for edge devices that speak ROS 2 DDS/CDR without installing ROS 2.
+- `ve.ros1.roscpp` (`adapters/ros/ros1/roscpp/`) for ROS 1 environments.
 
-- backend registry and runtime selection
-- ROS environment inspection and discovery helpers
-- official `RosModule` commands such as `ros.info`, `ros.backend.*`, `ros.env`
-- typed topic publish/subscribe support
-- typed service support and `ve::command` exposure
-- parser registry for common payload formats
+Each backend module registers a creator callable and metadata (`priority`, `display_name`, `transport`, `summary`) into `ve::factory::at("ros.backend")`. `ve.ros` selects `config/backend`, else `VE_ROS_BACKEND`, else the available backend with the lowest numeric `priority`.
 
-This layer should eventually support multiple backends:
+## Data Tree (`/ve/ros`)
 
-- `rclcpp` as the primary ROS2 backend
-- native Fast DDS as a performance-oriented backend
+```text
+/ve/ros
+├── config/
+│   ├── backend           string  ""      # explicit backend key; empty = auto by priority
+│   ├── domain_id         int     -1      # >= 0 passed to backend InitOptions; < 0 inherits ROS_DOMAIN_ID
+│   ├── node_name         string  ""      # empty = ve_ros_runtime_<pid>
+│   └── node_namespace    string  "/ve"
+└── runtime/
+    ├── state             string          # created | init | ready | error | stopped
+    ├── backend           string          # active backend key (e.g. "ros2.rclcpp")
+    ├── domain_id         int             # effective domain id
+    ├── node_full_name    string          # actual ROS node full name
+    ├── last_error        string
+    ├── env/              ROS environment variables
+    ├── backends/         registered backends keyed by backend key
+    ├── nodes/            discovered ROS graph nodes
+    ├── topics/           discovered ROS topics
+    ├── services/         discovered ROS services
+    ├── params/           mirrored remote node parameters
+    ├── subscriptions/    <name>/{name, topic, type, target_node, payload_format, messages_rx}
+    ├── messages/         <name>/{topic, type, payload_format, size, value, yaml|data}
+    ├── last_publish/
+    ├── last_once/
+    └── last_service_call/
+```
 
-## Project Adapters
+Backends receive `(const Data* config_d, Data* runtime_d, std::string& error)` in `start()` and write exclusively under `runtime_d`.
 
-Project-specific adapters should not live in the `ve/ros` core.
+## Dynamic Typesupport Boundaries (`ve.ros2.rclcpp`)
 
-Examples:
+- **Topic pub/sub/once** exchanges serialized CDR buffers: C messages are allocated via `rosidl_generator_c`, inspected via `rosidl_typesupport_introspection_c`, and serialized with the matching C typesupport.
+- **Service calls (`rclcpp::GenericClient`, rclcpp 28+)** exchange deserialized C++ request/response objects allocated from `rosidl_typesupport_introspection_cpp` (`size_of_`, `init_function`, `fini_function`). Never pass a C message directly to `GenericClient`.
 
-- string payloads that contain JSON or YAML
-- vendor-specific command naming
-- legacy ROS topics and services with inconsistent schemas
-- custom translation from ROS messages to a project's VE node model
+## Command Instructions
 
-These adapters should plug into `ve/ros` through parser registration and
-backend-neutral command/topic/service interfaces.
-
-## Current Incremental Refactor
-
-This repository currently ships:
-
-- backend-neutral public headers in `include/ve/ros/*.h`
-- a payload parser registry in `ve/ros/parser.h`
-- a runtime/backend registry in `ve/ros/backend.h` and `ve/ros/runtime.h`
-- a primary `rclcpp` backend in `src/backend/rclcpp`
-- a secondary Fast DDS backend in `src/backend/fastdds`
-- a single official `RosModule` in `src/module/ros_module.cpp`
-
-## Dynamic Typesupport Boundaries
-
-Dynamic topics and dynamic services use different native object contracts:
-
-- Topic publish/subscribe exchanges serialized messages. The bridge may create a
-  C message with `rosidl_generator_c`, inspect it with
-  `rosidl_typesupport_introspection_c`, and serialize it with the matching C
-  typesupport before passing the serialized buffer to rclcpp.
-- `rclcpp::GenericClient` exchanges deserialized C++ request and response
-  objects. The service bridge must allocate from the C++ introspection
-  `size_of_`, call its `init_function`, access fields through
-  `rosidl_typesupport_introspection_cpp`, and call `fini_function` before
-  releasing the object.
-
-Never pass a C message object directly to `GenericClient`. Numeric-only
-messages can appear layout-compatible, but fields such as `string`, sequences,
-and nested messages require constructed C++ objects. Generic service calls are
-therefore enabled only when rclcpp provides `GenericClient` (rclcpp 28+, ROS 2
-Jazzy), while older dynamic topic support remains available independently.
-
-## Command instructions
-
-CMake embeds `res/service/ros.json` in `libveros`. During command registration,
-`schema::JsonS::toAsset` converts the file to an immutable Asset. The command
-factory mounts it under `ros` once and keeps it available after `deinit()`.
-Keys in the file are relative to the mount point. For example, `ros.topic.info`
-reads `topic/info/instruction` from the file.
-
-The callables live in Data. The REPL uses `input_schema` to bind arguments,
-and `help` and `describe` read the command instructions from the Asset.
+`base/res/cmd.json` is embedded into `Vein::veros` as `ve/ros/cmd.json` and mounted on `command::factory()` at `"ros"` during `RosModule::init()`. `RosModule::deinit()` unregisters all `ros.*` commands and unmounts the `"ros"` Asset shard via `command::unregAll("ros")`.

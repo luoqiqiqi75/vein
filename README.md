@@ -109,12 +109,12 @@ The core builds without either adapter. Enable the ones you need when configurin
 | Source | CMake option | In-tree target | Requirements |
 | --- | --- | --- | --- |
 | [Qt](adapters/qt) | `-DVE_BUILD_QT=ON` | `Vein::veqt`, `Vein::veqtqml` | Qt Core (`ve.qt`, optional Gui). `ve.qt.qml` adds Qt Qml; `ve.qt.browser` adds Qt Quick and WebView. |
-| [ROS 2](adapters/ros/ARCHITECTURE.md) | `-DVE_BUILD_ROS=ON` | `Vein::veros` | yaml-cpp and either rclcpp with ament or Fast DDS 2.3+ with Fast CDR. |
+| [ROS](adapters/ros/ARCHITECTURE.md) | `-DVE_BUILD_ROS=ON` | `Vein::veros`, `Vein::veros2rclcpp` | `ve.ros` requires yaml-cpp (private, zero ROS deps); `ve.ros2.rclcpp` adds ROS 2 `rclcpp` + `ament_cmake`. |
 
 For an installed SDK, use `find_package(Vein CONFIG REQUIRED COMPONENTS veqt)`
-(or `veqtqml` for QML) and link `Vein::veqt` / `Vein::veqtqml`. Set `CMAKE_PREFIX_PATH`
-to include the Vein installation and the matching Qt SDK. `veqt` provides Qt Core;
-`veqtqml` adds Qt Qml. The `veros` component provides yaml-cpp. Applications using only `Vein::ve`
+(or `veqtqml` for QML, `veros` / `veros2rclcpp` for ROS) and link the matching `Vein::*` target. Set `CMAKE_PREFIX_PATH`
+to include the Vein installation and the matching adapter SDK. `veqt` provides Qt Core;
+`veqtqml` adds Qt Qml; `veros` is backend-neutral (`yaml-cpp` stays private) and `veros2rclcpp` provides the ROS 2 `rclcpp` bridge. Applications using only `Vein::ve`
 can load the package without either adapter SDK.
 
 The [`ve.qt.browser` module](adapters/qt/browser) pairs `ve.qt` and `ve.qt.qml` with Qt WebView as a decoupled shell plugin. The [ROS service examples](adapters/ros/SERVICE_CALL_USAGE.md) show JavaScript, Python and plain HTTP calls.
